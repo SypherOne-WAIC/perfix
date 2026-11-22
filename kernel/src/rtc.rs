@@ -121,10 +121,17 @@ fn add_minutes(
 
 /// Смещение локального времени относительно RTC в минутах.
 static mut TIMEZONE_MINUTES: i32 = 0;
+/// Удалось ли прочитать часовой пояс из `/etc/timezone`.
+static mut TIMEZONE_LOADED: bool = false;
 
 /// Текущий часовой пояс в минутах (например, 180 для GMT+3).
 pub fn timezone_minutes() -> i32 {
     unsafe { TIMEZONE_MINUTES }
+}
+
+/// Был ли часовой пояс загружен из файла или успешно сохранён.
+pub fn timezone_loaded() -> bool {
+    unsafe { TIMEZONE_LOADED }
 }
 
 /// Устанавливает смещение часового пояса в минутах.
@@ -132,6 +139,191 @@ pub fn set_timezone_minutes(minutes: i32) {
     unsafe {
         TIMEZONE_MINUTES = minutes.clamp(-12 * 60, 14 * 60);
     }
+}
+
+/// Файл с сохранённым часовым поясом.
+pub const TIMEZONE_PATH: &[u8] = b"/etc/timezone";
+
+fn push_timezone(out: &mut [u8], len: &mut usize, byte: u8) -> bool {
+    if *len >= out.len() {
+        return false;
+    }
+
+    out[*len] = byte;
+    *len += 1;
+    true
+}
+
+fn push_timezone_dec(out: &mut [u8], len: &mut usize, mut value: i32) -> bool {
+    let mut digits = [0u8; 10];
+    let mut count = 0usize;
+
+    if value == 0 {
+        digits[0] = b'0';
+        count = 1;
+    } else {
+        while value > 0 && count < digits.len() {
+            digits[count] = b'0' + (value % 10) as u8;
+            value /= 10;
+            count += 1;
+        }
+    }
+
+    while count > 0 {
+        count -= 1;
+
+        if !push_timezone(out, len, digits[count]) {
+            return false;
+        }
+    }
+
+    true
+}
+
+/// Записывает часовой пояс в виде `GMT+3:00`.
+pub fn format_timezone(minutes: i32, out: &mut [u8]) -> usize {
+    let minutes = minutes.clamp(-12 * 60, 14 * 60);
+    let mut len = 0usize;
+
+    for &byte in b"GMT" {
+        if !push_timezone(out, &mut len, byte) {
+            return len;
+        }
+    }
+
+    if !push_timezone(out, &mut len, if minutes < 0 { b'-' } else { b'+' }) {
+        return len;
+    }
+
+    let total = minutes.abs();
+    if !push_timezone_dec(out, &mut len, total / 60)
+        || !push_timezone(out, &mut len, b':')
+        || !push_timezone_dec(out, &mut len, (total % 60) / 10)
+        || !push_timezone_dec(out, &mut len, total % 10)
+    {
+        return len;
+    }
+
+    len
+}
+
+/// Разбирает часовой пояс: GMT+3, GMT-5, GMT+3:30, +2.
+pub fn parse_timezone(input: &[u8]) -> Option<i32> {
+    let mut start = 0usize;
+    let mut end = input.len();
+
+    while start < end && input[start].is_ascii_whitespace() {
+        start += 1;
+    }
+
+    while end > start && input[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+
+    let mut rest = &input[start..end];
+
+    if rest.len() >= 3 && rest[..3].eq_ignore_ascii_case(b"GMT") {
+        rest = &rest[3..];
+    }
+
+    if rest.is_empty() {
+        return None;
+    }
+
+    let sign = if rest[0] == b'-' { -1 } else { 1 };
+
+    if rest[0] == b'+' || rest[0] == b'-' {
+        rest = &rest[1..];
+    }
+
+    let mut hours = 0i32;
+    let mut minutes = 0i32;
+    let mut part = 0usize;
+    let mut digits = 0usize;
+
+    for &byte in rest {
+        if byte.is_ascii_digit() {
+            if part == 0 {
+                hours = hours
+                    .saturating_mul(10)
+                    .saturating_add((byte - b'0') as i32);
+            } else {
+                minutes = minutes
+                    .saturating_mul(10)
+                    .saturating_add((byte - b'0') as i32);
+            }
+
+            digits += 1;
+        } else if byte == b':' && part == 0 && digits > 0 {
+            part = 1;
+            digits = 0;
+        } else {
+            return None;
+        }
+    }
+
+    if digits == 0 || hours > 14 || minutes > 59 {
+        return None;
+    }
+
+    Some(sign * (hours * 60 + minutes))
+}
+
+/// Загружает `/etc/timezone`, если файл есть на выбранном томе.
+pub fn load_timezone() {
+    let mut text = [0u8; 64];
+
+    if let Ok((length, _)) = crate::tedit::load_text(TIMEZONE_PATH, &mut text) {
+        if let Some(minutes) = parse_timezone(&text[..length]) {
+            set_timezone_minutes(minutes);
+            unsafe {
+                TIMEZONE_LOADED = true;
+            }
+        }
+    }
+}
+
+/// Сохраняет часовой пояс в `/etc/timezone` на выбранном томе.
+///
+/// Возвращает `false`, если том только для чтения или недоступен:
+/// смещение всё равно остаётся применённым до перезагрузки.
+pub fn persist_timezone(minutes: i32) -> bool {
+    let mut text = [0u8; 32];
+    let mut length = format_timezone(minutes, &mut text);
+
+    if length < text.len() {
+        text[length] = b'\n';
+        length += 1;
+    }
+
+    let saved = match crate::disk::selected_kind() {
+        crate::disk::FsKind::Ext4 => {
+            let device = crate::fs::ext4::AtaDevice::selected();
+            let Ok(filesystem) = crate::fs::ext4::Ext4::mount_read_write(
+                &device,
+                crate::disk::selected_lba(),
+                crate::disk::selected_sectors(),
+            ) else {
+                return false;
+            };
+
+            filesystem
+                .write_file_path(TIMEZONE_PATH, &text[..length])
+                .is_ok()
+        }
+        crate::disk::FsKind::Exfat => {
+            crate::fs::exfat::save_file(TIMEZONE_PATH, &text[..length]).is_ok()
+        }
+        crate::disk::FsKind::Other => false,
+    };
+
+    if saved {
+        unsafe {
+            TIMEZONE_LOADED = true;
+        }
+    }
+
+    saved
 }
 
 /// Переводит локальное время в UTC для записи в RTC.

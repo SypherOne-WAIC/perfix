@@ -26,8 +26,12 @@ const FIELD_HEIGHT: i32 = 22;
 const FIELD_GAP: i32 = 30;
 const USERNAME_MAX: usize = 16;
 const PASSWORD_MAX: usize = 64;
+/// Поле часового пояса — после паролей.
+const TIMEZONE_TOP: i32 = 292;
+const TIMEZONE_HEIGHT: i32 = 22;
+const TIMEZONE_BUTTON: i32 = 22;
 /// Ни одно поле не выбрано: работают обычные горячие клавиши.
-const FOCUS_NONE: usize = 3;
+const FOCUS_NONE: usize = 4;
 
 const HEADER_COLOR: u32 = 0x00ffffff;
 const HINT_COLOR: u32 = 0x0090a0b0;
@@ -55,7 +59,10 @@ pub struct Installer {
     password_len: usize,
     super_password: [u8; PASSWORD_MAX],
     super_password_len: usize,
-    /// 0 — имя, 1 — пароль, 2 — пароль суперпользователя, 3 — ничего.
+    /// Часовой пояс в минутах относительно UTC.
+    timezone: i32,
+    /// 0 — имя, 1 — пароль, 2 — пароль суперпользователя,
+    /// 3 — часовой пояс, 4 — ничего.
     focus: usize,
 }
 
@@ -80,6 +87,7 @@ impl Installer {
             password_len: 0,
             super_password: [0; PASSWORD_MAX],
             super_password_len: 0,
+            timezone: 0,
             focus: FOCUS_NONE,
         }
     }
@@ -189,6 +197,7 @@ impl Installer {
     /// Загружает список целей при первом показе окна.
     fn ensure_targets(&mut self, platform: &mut dyn Platform) {
         if !self.loaded {
+            self.timezone = platform.timezone_minutes();
             self.refresh(platform);
         }
     }
@@ -213,6 +222,37 @@ impl Installer {
                 b"Select a partition. Only ext4 installs without formatting.",
                 false,
             );
+        }
+    }
+
+    fn adjust_timezone(&mut self, steps: i32) {
+        self.timezone = crate::timezone::adjust(self.timezone, steps);
+    }
+
+    fn timezone_rect(&self, area: Rect) -> Rect {
+        Rect {
+            x: area.x + 16,
+            y: area.y + TIMEZONE_TOP,
+            width: area.width - 32,
+            height: TIMEZONE_HEIGHT,
+        }
+    }
+
+    fn timezone_minus_rect(&self, area: Rect) -> Rect {
+        Rect {
+            x: area.x + area.width - 96,
+            y: area.y + TIMEZONE_TOP,
+            width: TIMEZONE_BUTTON,
+            height: TIMEZONE_HEIGHT,
+        }
+    }
+
+    fn timezone_plus_rect(&self, area: Rect) -> Rect {
+        Rect {
+            x: area.x + area.width - 56,
+            y: area.y + TIMEZONE_TOP,
+            width: TIMEZONE_BUTTON,
+            height: TIMEZONE_HEIGHT,
         }
     }
 
@@ -244,6 +284,7 @@ impl Installer {
             &self.username[..self.username_len],
             &self.password[..self.password_len],
             &self.super_password[..self.super_password_len],
+            self.timezone,
         ) {
             Ok(()) => {
                 if self.format {
@@ -271,6 +312,33 @@ impl Installer {
         self.ensure_targets(platform);
 
         if self.focus != FOCUS_NONE {
+            if self.focus == 3 {
+                match key {
+                    Key::Char(b'-') | Key::Char(b'_') | Key::ArrowLeft => {
+                        self.adjust_timezone(-1);
+                        return true;
+                    }
+                    Key::Char(b'+') | Key::Char(b'=') | Key::ArrowRight => {
+                        self.adjust_timezone(1);
+                        return true;
+                    }
+                    Key::Tab => {
+                        self.focus = (self.focus + 1) % (FOCUS_NONE + 1);
+                        return true;
+                    }
+                    Key::Enter => {
+                        self.focus = FOCUS_NONE;
+                        self.install(platform);
+                        return true;
+                    }
+                    Key::Escape => {
+                        self.focus = FOCUS_NONE;
+                        return true;
+                    }
+                    _ => return false,
+                }
+            }
+
             match key {
                 Key::Char(ch) => {
                     self.insert_field_char(ch);
@@ -324,6 +392,14 @@ impl Installer {
             }
             Key::Enter => {
                 self.install(platform);
+                true
+            }
+            Key::ArrowLeft | Key::Char(b'-') | Key::Char(b'_') => {
+                self.adjust_timezone(-1);
+                true
+            }
+            Key::ArrowRight | Key::Char(b'+') | Key::Char(b'=') => {
+                self.adjust_timezone(1);
                 true
             }
             Key::Char(b' ') | Key::Char(b'f') | Key::Char(b'F') => {
@@ -383,6 +459,23 @@ impl Installer {
                 self.focus = index;
                 return true;
             }
+        }
+
+        if self.timezone_minus_rect(area).contains(x, y) {
+            self.focus = 3;
+            self.adjust_timezone(-1);
+            return true;
+        }
+
+        if self.timezone_plus_rect(area).contains(x, y) {
+            self.focus = 3;
+            self.adjust_timezone(1);
+            return true;
+        }
+
+        if self.timezone_rect(area).contains(x, y) {
+            self.focus = 3;
+            return true;
         }
 
         if self.checkbox_rect(area).contains(x, y) {
@@ -571,9 +664,76 @@ impl Installer {
             }
         }
 
+        let timezone = self.timezone_rect(area);
+        let timezone_active = self.focus == 3;
+        let timezone_background = if timezone_active {
+            SELECTED_COLOR
+        } else {
+            WINDOW_COLOR
+        };
+
+        platform.fill_rect(
+            timezone.x,
+            timezone.y,
+            timezone.width,
+            timezone.height,
+            timezone_background,
+        );
+        platform.draw_rect(
+            timezone.x,
+            timezone.y,
+            timezone.width,
+            timezone.height,
+            if timezone_active { BUTTON_BORDER } else { ROW_BORDER },
+        );
+        platform.draw_text(
+            timezone.x + 8,
+            timezone.y + (TIMEZONE_HEIGHT - 16) / 2,
+            b"Time zone",
+            HINT_COLOR,
+            timezone_background,
+        );
+
+        let mut zone = [0u8; 16];
+        let zone_len = crate::timezone::format(self.timezone, &mut zone);
+        platform.draw_text(
+            timezone.x + 160,
+            timezone.y + (TIMEZONE_HEIGHT - 16) / 2,
+            &zone[..zone_len],
+            TEXT_COLOR,
+            timezone_background,
+        );
+
+        for (button, glyph) in [
+            (self.timezone_minus_rect(area), b"-".as_slice()),
+            (self.timezone_plus_rect(area), b"+".as_slice()),
+        ] {
+            platform.fill_rect(
+                button.x,
+                button.y + 1,
+                button.width,
+                button.height - 2,
+                BUTTON_COLOR,
+            );
+            platform.draw_rect(
+                button.x,
+                button.y + 1,
+                button.width,
+                button.height - 2,
+                BUTTON_BORDER,
+            );
+            platform.draw_text(
+                button.x + (button.width - 8) / 2,
+                button.y + 3,
+                glyph,
+                TEXT_COLOR,
+                BUTTON_COLOR,
+            );
+        }
+
         platform.draw_text(
             area.x + 16,
-            area.y + FIELD_TOP + 3 * FIELD_GAP - 4,
+            area.y + TIMEZONE_TOP + 32,
             b"Tab switches fields. Enter installs. Passwords are case-sensitive.",
             HINT_COLOR,
             WINDOW_COLOR,

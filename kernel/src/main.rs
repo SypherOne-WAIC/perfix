@@ -288,6 +288,9 @@ block::init();
 installer::detect_installed();
 // Системный ext4-раздел подключается автоматически, как и том exFAT.
 disk::auto_select();
+// Часовой пояс хранится в /etc/timezone и применяется до запуска pdesk,
+// чтобы часы в доке и команда time сразу показывали местное время.
+rtc::load_timezone();
 net::init();
 
 // Видеопамять на реальном железе обычно некэшируемая. Write-combining
@@ -323,7 +326,14 @@ mouse::init(mouse_area_width, mouse_area_height);
 // работает от имени root, как раньше.
 auth::init();
 
-if auth::login_required() {
+// Начиная с 0.3.0 графическая оболочка запускается автоматически. На
+// установленной системе pdesk сам показывает экран входа; если графика
+// недоступна или пользователь нажал Esc, ниже остаётся текстовый login.
+if vga::is_graphics() {
+    let _ = gui::run();
+}
+
+if auth::login_required() && !auth::logged_in() {
     auth::login();
 }
 

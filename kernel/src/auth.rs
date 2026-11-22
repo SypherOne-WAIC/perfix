@@ -149,6 +149,28 @@ pub fn login_required() -> bool {
     unsafe { ACCOUNTS_PRESENT }
 }
 
+/// Открыт ли уже сеанс пользователя.
+pub fn logged_in() -> bool {
+    unsafe { SESSION_NAME_LEN > 0 }
+}
+
+/// Проверяет логин и пароль и при успехе открывает сеанс.
+///
+/// Используется графическим экраном входа pdesk. Текстовый `login()`
+/// делает то же самое, но с вводом в консоли.
+pub fn authenticate(name: &[u8], password: &[u8]) -> bool {
+    let Some(account) = find_user(name) else {
+        return false;
+    };
+
+    if !verify(&account, password) {
+        return false;
+    }
+
+    set_session(&account);
+    true
+}
+
 /// Домашний каталог текущего пользователя.
 pub fn home() -> &'static [u8] {
     unsafe { &SESSION_HOME[..SESSION_HOME_LEN] }
@@ -567,7 +589,7 @@ fn set_session(account: &Account) {
 }
 
 /// Записывает строку в экран и читает ввод до Enter.
-fn read_line(
+pub(crate) fn read_line(
     prompt: &[u8],
     mask: bool,
     out: &mut [u8],

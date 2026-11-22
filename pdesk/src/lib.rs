@@ -14,12 +14,19 @@
 
 #![no_std]
 
+mod image;
+mod logo;
+mod login;
+mod timezone;
+
 pub mod browser;
 pub mod cursor;
 pub mod dock;
 pub mod editor;
 pub mod fmgr;
 pub mod installer;
+pub mod preferences;
+pub mod pview;
 pub mod snake;
 pub mod terminal;
 pub mod tetris;
@@ -31,9 +38,11 @@ pub enum App {
     Terminal,
     Browser,
     Files,
+    Pview,
     Tetris,
     Snake,
     Editor,
+    Preferences,
     Installer,
 }
 
@@ -42,13 +51,15 @@ impl App {
     ///
     /// Установщик всегда последний: на установленной системе он скрывается
     /// простым уменьшением количества видимых приложений на единицу.
-    pub const ALL: [App; 7] = [
+    pub const ALL: [App; 9] = [
         App::Terminal,
         App::Browser,
         App::Files,
+        App::Pview,
         App::Tetris,
         App::Snake,
         App::Editor,
+        App::Preferences,
         App::Installer,
     ];
 
@@ -58,10 +69,12 @@ impl App {
             App::Terminal => 0,
             App::Browser => 1,
             App::Files => 2,
-            App::Tetris => 3,
-            App::Snake => 4,
-            App::Editor => 5,
-            App::Installer => 6,
+            App::Pview => 3,
+            App::Tetris => 4,
+            App::Snake => 5,
+            App::Editor => 6,
+            App::Preferences => 7,
+            App::Installer => 8,
         }
     }
 
@@ -71,9 +84,11 @@ impl App {
             App::Terminal => b"pterm",
             App::Browser => b"perfbrowse",
             App::Files => b"fmgr",
+            App::Pview => b"pview",
             App::Tetris => b"tetris",
             App::Snake => b"snake",
             App::Editor => b"tedit",
+            App::Preferences => b"preferences",
             App::Installer => b"install",
         }
     }
@@ -97,6 +112,10 @@ impl App {
                 fmgr::CONTENT_WIDTH + chrome_width,
                 fmgr::CONTENT_HEIGHT + chrome_height,
             ),
+            App::Pview => (
+                pview::CONTENT_WIDTH + chrome_width,
+                pview::CONTENT_HEIGHT + chrome_height,
+            ),
             App::Tetris => (
                 tetris::CONTENT_WIDTH + chrome_width,
                 tetris::CONTENT_HEIGHT + chrome_height,
@@ -108,6 +127,10 @@ impl App {
             App::Editor => (
                 editor::CONTENT_WIDTH + chrome_width,
                 editor::CONTENT_HEIGHT + chrome_height,
+            ),
+            App::Preferences => (
+                preferences::CONTENT_WIDTH + chrome_width,
+                preferences::CONTENT_HEIGHT + chrome_height,
             ),
             App::Installer => (
                 installer::CONTENT_WIDTH + chrome_width,
@@ -131,9 +154,11 @@ impl App {
             App::Terminal => (24 * terminal::CHAR_WIDTH, 8 * terminal::CHAR_HEIGHT),
             App::Browser => (320, 160),
             App::Files => (400, 220),
+            App::Pview => (420, 300),
             App::Tetris => (tetris::CONTENT_WIDTH, tetris::CONTENT_HEIGHT),
             App::Snake => (snake::CONTENT_WIDTH, snake::CONTENT_HEIGHT),
             App::Editor => (480, 300),
+            App::Preferences => (520, 330),
             App::Installer => (420, 300),
         };
 
@@ -312,6 +337,32 @@ pub trait Platform {
     /// Текущее состояние мыши.
     fn mouse(&mut self) -> Mouse;
 
+    /// Текущий часовой пояс в минутах относительно UTC.
+    fn timezone_minutes(&mut self) -> i32 {
+        0
+    }
+
+    /// Есть ли сохранённый пояс в `/etc/timezone`.
+    fn timezone_saved(&mut self) -> bool {
+        false
+    }
+
+    /// Устанавливает часовой пояс и сохраняет его в `/etc/timezone`.
+    ///
+    /// Возвращает `false`, если сохранить файл не удалось: смещение всё
+    /// равно остаётся применённым до перезагрузки.
+    fn set_timezone_minutes(&mut self, minutes: i32) -> bool {
+        let _ = minutes;
+        false
+    }
+
+    /// Записывает в `out` сводку о системе (строки `label: value`) и
+    /// возвращает длину текста. Используется вкладкой About.
+    fn system_info(&mut self, out: &mut [u8]) -> usize {
+        let _ = out;
+        0
+    }
+
     /// Записывает в `out` текущее приглашение оболочки (раскладка и каталог)
     /// и возвращает его длину.
     fn prompt(&mut self, out: &mut [u8]) -> usize;
@@ -334,6 +385,12 @@ pub trait Platform {
     /// На установочном носителе без учётных записей сеанс уже имеет права
     /// суперпользователя, и пароль не запрашивается.
     fn super_password_required(&mut self) -> bool;
+
+    /// Требуется ли вход в систему перед запуском рабочего стола.
+    fn login_required(&mut self) -> bool;
+
+    /// Проверяет логин и пароль и открывает сеанс при успехе.
+    fn authenticate(&mut self, login: &[u8], password: &[u8]) -> bool;
 
     /// Выполняет команду с правами суперпользователя.
     ///
@@ -414,6 +471,7 @@ pub trait Platform {
         username: &[u8],
         password: &[u8],
         super_password: &[u8],
+        timezone_minutes: i32,
     ) -> Result<(), &'static [u8]>;
 
     /// Записывает домашний каталог текущего пользователя.
@@ -430,6 +488,30 @@ pub trait Platform {
     /// На уже установленной системе он скрыт из дока и меню.
     fn installer_available(&mut self) -> bool {
         true
+    }
+
+    /// Возвращает размер двоичного файла.
+    fn file_size(&mut self, name: &[u8]) -> Result<u64, &'static [u8]> {
+        let _ = name;
+        Err(b"file access is not available")
+    }
+
+    /// Читает часть двоичного файла по смещению.
+    fn read_file_range(
+        &mut self,
+        name: &[u8],
+        offset: u64,
+        out: &mut [u8],
+    ) -> Result<usize, &'static [u8]> {
+        let _ = (name, offset, out);
+        Err(b"file access is not available")
+    }
+
+    /// Выделяет буфер для изображений. Память освобождается при выходе
+    /// из pdesk.
+    fn allocate_buffer(&mut self, size: usize) -> Option<&'static mut [u8]> {
+        let _ = size;
+        None
     }
 
     /// Загружает текстовый файл для GUI-редактора.
@@ -593,7 +675,7 @@ struct Desktop {
     screen_width: i32,
     screen_height: i32,
     /// Окна приложений в порядке [`App::ALL`].
-    windows: [AppWindow; 7],
+    windows: [AppWindow; 9],
     /// Сколько приложений видно в доке и меню (установщик скрывается).
     app_count: usize,
     /// Активное приложение: получает клавиатуру и рисуется поверх остальных.
@@ -603,7 +685,9 @@ struct Desktop {
     tetris: tetris::Tetris,
     snake: snake::Snake,
     files: fmgr::Fmgr,
+    pview: pview::Pview,
     editor: editor::Editor,
+    preferences: preferences::Preferences,
     installer: installer::Installer,
     cursor: cursor::Cursor,
     /// Док с иконками приложений.
@@ -642,7 +726,17 @@ struct Desktop {
     pending_drag: Option<(App, i32, i32)>,
     /// Команда после `elev`, ожидающая пароль суперпользователя.
     pending_super: Option<([u8; terminal::COLS], usize)>,
+    /// Цвет фона рабочего стола.
+    background: u32,
+    /// Заранее уменьшенная фотография на весь экран (RGB565).
+    wallpaper: Option<image::Surface>,
+    /// Путь к выбранной фотографии для `~/.pdesk.conf`.
+    wallpaper_path: [u8; WALLPAPER_CAPACITY],
+    wallpaper_path_len: usize,
 }
+
+/// Ёмкость пути к фотографии на рабочем столе.
+const WALLPAPER_CAPACITY: usize = 512;
 
 /// Максимальный размер окна, которое можно перетаскивать.
 const DRAG_BACKGROUND_WIDTH: usize = 768;
@@ -775,7 +869,12 @@ fn shift_drag_background(old: window::Rect, new: window::Rect) {
 }
 
 impl Desktop {
-    fn new(screen_width: i32, screen_height: i32, app_count: usize) -> Self {
+    fn new(
+        screen_width: i32,
+        screen_height: i32,
+        app_count: usize,
+        background: u32,
+    ) -> Self {
         let app_count = app_count.min(App::ALL.len());
         let mut terminal = terminal::Terminal::new();
         terminal.reset();
@@ -790,9 +889,11 @@ impl Desktop {
                 AppWindow::new(App::Terminal, screen_width, screen_height, true),
                 AppWindow::new(App::Browser, screen_width, screen_height, false),
                 AppWindow::new(App::Files, screen_width, screen_height, false),
+                AppWindow::new(App::Pview, screen_width, screen_height, false),
                 AppWindow::new(App::Tetris, screen_width, screen_height, false),
                 AppWindow::new(App::Snake, screen_width, screen_height, false),
                 AppWindow::new(App::Editor, screen_width, screen_height, false),
+                AppWindow::new(App::Preferences, screen_width, screen_height, false),
                 AppWindow::new(App::Installer, screen_width, screen_height, false),
             ],
             app_count,
@@ -802,7 +903,9 @@ impl Desktop {
             tetris: tetris::Tetris::new(),
             snake: snake::Snake::new(),
             files: fmgr::Fmgr::new(),
+            pview: pview::Pview::new(),
             editor,
+            preferences: preferences::Preferences::new(),
             installer: installer::Installer::new(),
             cursor: cursor::Cursor::new(screen_width / 2, screen_height / 2),
             dock: dock::Dock::new(screen_width, screen_height, app_count),
@@ -828,11 +931,15 @@ impl Desktop {
             drag_background_rect: None,
             pending_drag: None,
             pending_super: None,
+            background,
+            wallpaper: None,
+            wallpaper_path: [0; WALLPAPER_CAPACITY],
+            wallpaper_path_len: 0,
         }
     }
 
     /// Порядок отрисовки: активное окно последним (оно сверху).
-    fn draw_order(&self) -> [App; 7] {
+    fn draw_order(&self) -> [App; 9] {
         let mut order = App::ALL;
 
         let mut index = 0;
@@ -858,9 +965,81 @@ impl Desktop {
 }
 
 impl Desktop {
+    /// Заливает область фоном: фотографией или сплошным цветом.
+    fn paint_background(
+        &self,
+        platform: &mut dyn Platform,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    ) {
+        if let Some(wallpaper) = &self.wallpaper {
+            image::blit_region(platform, wallpaper, x, y, width, height);
+        } else {
+            platform.fill_rect(x, y, width, height, self.background);
+        }
+    }
+
+    /// Загружает фотографию и уменьшает её до размера экрана.
+    ///
+    /// Буфер берётся из арены ядра. Если памяти не хватает, фон остаётся
+    /// прежним, а просмотрщик показывает сообщение об ошибке.
+    fn set_wallpaper(
+        &mut self,
+        platform: &mut dyn Platform,
+        path: &[u8],
+    ) -> Result<(), &'static [u8]> {
+        let screen_width = self.screen_width.max(1) as u32;
+        let screen_height = self.screen_height.max(1) as u32;
+        let reuse = matches!(
+            &self.wallpaper,
+            Some(surface)
+                if surface.width == screen_width && surface.height == screen_height
+        );
+
+        if !reuse {
+            match image::Surface::allocate(platform, screen_width, screen_height) {
+                Some(surface) => self.wallpaper = Some(surface),
+                None => return Err(b"not enough memory for a wallpaper"),
+            }
+        }
+
+        let surface = self
+            .wallpaper
+            .as_mut()
+            .ok_or(b"wallpaper is not ready" as &'static [u8])?;
+        image::decode(platform, path, surface, image::Scale::Cover)?;
+
+        self.wallpaper_path_len = path.len().min(self.wallpaper_path.len());
+        self.wallpaper_path[..self.wallpaper_path_len]
+            .copy_from_slice(&path[..self.wallpaper_path_len]);
+        Ok(())
+    }
+
+    /// Убирает фотографию, оставляя сплошной цвет фона.
+    fn clear_wallpaper(&mut self) {
+        self.wallpaper = None;
+        self.wallpaper_path_len = 0;
+    }
+
+    /// Сохраняет путь к фотографии в состоянии окна настроек.
+    fn remember_wallpaper(&mut self, path: &[u8]) {
+        self.wallpaper_path_len = path.len().min(self.wallpaper_path.len());
+        self.wallpaper_path[..self.wallpaper_path_len]
+            .copy_from_slice(&path[..self.wallpaper_path_len]);
+        self.preferences.set_wallpaper(path);
+    }
+
     /// Полная перерисовка: рабочий стол, окна, док и меню.
     fn paint_all(&mut self, platform: &mut dyn Platform) {
-        platform.fill_rect(0, 0, self.screen_width, self.screen_height, DESKTOP_COLOR);
+        self.paint_background(
+            platform,
+            0,
+            0,
+            self.screen_width,
+            self.screen_height,
+        );
         self.paint_windows(platform);
         self.paint_chrome(platform);
     }
@@ -942,7 +1121,7 @@ impl Desktop {
             None => {
                 // Первый шаг: под окном ещё нет снимка фона. Восстанавливаем
                 // его один раз, перерисовав всё, что находится ниже окна.
-                platform.fill_rect(old.x, old.y, old.width, old.height, DESKTOP_COLOR);
+                self.paint_background(platform, old.x, old.y, old.width, old.height);
                 self.paint_windows_except(platform, app);
                 self.paint_chrome(platform);
 
@@ -983,7 +1162,7 @@ impl Desktop {
 
         // Старое место окна очищаем и заново рисуем всё, что под ним:
         // рабочий стол здесь однотонный, поэтому достаточно заливки.
-        platform.fill_rect(old.x, old.y, old.width, old.height, DESKTOP_COLOR);
+        self.paint_background(platform, old.x, old.y, old.width, old.height);
         self.paint_windows_except(platform, app);
         self.paint_chrome(platform);
 
@@ -1025,9 +1204,11 @@ impl Desktop {
             App::Terminal => self.terminal.paint(platform, area),
             App::Browser => self.browser.paint(platform, area),
             App::Files => self.files.paint(platform, area),
+            App::Pview => self.pview.paint(platform, area),
             App::Tetris => self.tetris.paint(platform, area.x, area.y),
             App::Snake => self.snake.paint(platform, area.x, area.y),
             App::Editor => self.editor.paint(platform, area),
+            App::Preferences => self.preferences.paint(platform, area),
             App::Installer => self.installer.paint(platform, area),
         }
     }
@@ -1058,12 +1239,12 @@ impl Desktop {
         // Старое место сдвинутого/закрытого окна или меню заливаем фоном,
         // а не перерисовываем весь экран.
         if let Some(rect) = self.damage.take() {
-            platform.fill_rect(
+            self.paint_background(
+                platform,
                 rect.x,
                 rect.y,
                 rect.width,
                 rect.height,
-                DESKTOP_COLOR,
             );
         }
 
@@ -1196,6 +1377,16 @@ impl Desktop {
                     let length = self.files.open_path(&mut path);
                     self.open_editor(platform, &path[..length])
                 }
+                fmgr::Outcome::OpenImage => {
+                    let mut path = [0u8; fmgr::PATH_CAPACITY];
+                    let length = self.files.open_path(&mut path);
+                    self.open_pview(platform, &path[..length])
+                }
+            },
+            App::Pview => match self.pview.handle_key(platform, key) {
+                pview::Outcome::Ignored => KeyOutcome::Ignore,
+                pview::Outcome::Redraw => KeyOutcome::Redraw,
+                pview::Outcome::Wallpaper => self.apply_wallpaper(platform),
             },
             App::Tetris => {
                 if self.tetris.handle_key(key) {
@@ -1220,6 +1411,23 @@ impl Desktop {
                     self.editor.reset();
                     self.ensure_focus();
                     // Закрытое окно нужно затереть фоном рабочего стола.
+                    KeyOutcome::Fullscreen
+                }
+            },
+            App::Preferences => match self.preferences.handle_key(platform, key) {
+                preferences::Outcome::Ignored => KeyOutcome::Ignore,
+                preferences::Outcome::Redraw => KeyOutcome::Redraw,
+                preferences::Outcome::BackgroundChanged => {
+                    self.background = self.preferences.color();
+                    KeyOutcome::Fullscreen
+                }
+                preferences::Outcome::TimezoneChanged => {
+                    // Часы в доке должны сразу показать новое время.
+                    self.clock_ticks = 8191;
+                    KeyOutcome::Windows
+                }
+                preferences::Outcome::WallpaperCleared => {
+                    self.clear_wallpaper();
                     KeyOutcome::Fullscreen
                 }
             },
@@ -1292,6 +1500,11 @@ impl Desktop {
             return self.open_editor(platform, argument);
         }
 
+        // pview в pterm открывает графический просмотрщик изображений.
+        if let Some(argument) = command_argument(command, b"pview") {
+            return self.open_pview(platform, argument);
+        }
+
         // browse/perfbrowse открывают графический браузер.
         if let Some(argument) = command_argument(command, b"browse")
             .or_else(|| command_argument(command, b"perfbrowse"))
@@ -1350,6 +1563,49 @@ impl Desktop {
             KeyOutcome::Fullscreen
         } else {
             KeyOutcome::Redraw
+        }
+    }
+
+    /// Открывает просмотрщик изображений с файлом или списком картинок.
+    fn open_pview(
+        &mut self,
+        platform: &mut dyn Platform,
+        argument: &[u8],
+    ) -> KeyOutcome {
+        self.pview.open(platform, argument);
+        self.open_app(App::Pview);
+        KeyOutcome::Windows
+    }
+
+    /// Ставит текущую картинку pview фоном рабочего стола и сохраняет выбор.
+    fn apply_wallpaper(&mut self, platform: &mut dyn Platform) -> KeyOutcome {
+        let mut path = [0u8; WALLPAPER_CAPACITY];
+        let length = self.pview.current_path(&mut path);
+
+        if length == 0 {
+            self.pview.set_error(b"Open an image before setting a wallpaper.");
+            return KeyOutcome::Redraw;
+        }
+
+        match self.set_wallpaper(platform, &path[..length]) {
+            Ok(()) => {
+                self.remember_wallpaper(&path[..length]);
+                let saved =
+                    preferences::save(platform, self.background, &path[..length]);
+
+                if saved {
+                    self.pview.set_status(b"Wallpaper saved.");
+                } else {
+                    self.pview
+                        .set_status(b"Wallpaper set for this session only.");
+                }
+
+                KeyOutcome::Fullscreen
+            }
+            Err(message) => {
+                self.pview.set_error(message);
+                KeyOutcome::Redraw
+            }
         }
     }
 
@@ -1690,6 +1946,48 @@ impl Desktop {
                     }
                 }
 
+                if app == App::Preferences {
+                    let content = self.windows[index].window.content();
+
+                    if content.contains(mouse.x, mouse.y) {
+                        return match self.preferences.handle_click(
+                            platform,
+                            content,
+                            mouse.x,
+                            mouse.y,
+                        ) {
+                            preferences::Outcome::Ignored => {
+                                if focus_changed {
+                                    repaint.max(Repaint::Windows)
+                                } else {
+                                    repaint
+                                }
+                            }
+                            preferences::Outcome::Redraw => {
+                                if focus_changed {
+                                    repaint.max(Repaint::Windows)
+                                } else {
+                                    self.dirty_app = Some(App::Preferences);
+                                    repaint.max(Repaint::Window)
+                                }
+                            }
+                            preferences::Outcome::BackgroundChanged => {
+                                self.background = self.preferences.color();
+                                repaint.max(Repaint::Full)
+                            }
+                            preferences::Outcome::TimezoneChanged => {
+                                self.clock_ticks = 8191;
+                                self.dirty_app = Some(App::Preferences);
+                                repaint.max(Repaint::Windows)
+                            }
+                            preferences::Outcome::WallpaperCleared => {
+                                self.clear_wallpaper();
+                                repaint.max(Repaint::Full)
+                            }
+                        };
+                    }
+                }
+
                 if app == App::Installer {
                     let content = self.windows[index].window.content();
 
@@ -1785,6 +2083,59 @@ impl Desktop {
                                     KeyOutcome::Quit => repaint,
                                 }
                             }
+                            fmgr::Outcome::OpenImage => {
+                                let mut path = [0u8; fmgr::PATH_CAPACITY];
+                                let length = self.files.open_path(&mut path);
+
+                                match self.open_pview(platform, &path[..length]) {
+                                    KeyOutcome::Ignore => repaint,
+                                    KeyOutcome::Redraw => {
+                                        self.dirty_app = Some(self.focus);
+                                        repaint.max(Repaint::Window)
+                                    }
+                                    KeyOutcome::Windows => repaint.max(Repaint::Windows),
+                                    KeyOutcome::Fullscreen => repaint.max(Repaint::Full),
+                                    KeyOutcome::Quit => repaint,
+                                }
+                            }
+                        };
+                    }
+                }
+
+                if app == App::Pview {
+                    let content = self.windows[index].window.content();
+
+                    if content.contains(mouse.x, mouse.y) {
+                        let outcome =
+                            self.pview.handle_click(platform, content, mouse.x, mouse.y);
+
+                        let result = match outcome {
+                            pview::Outcome::Ignored => KeyOutcome::Ignore,
+                            pview::Outcome::Redraw => KeyOutcome::Redraw,
+                            pview::Outcome::Wallpaper => {
+                                self.apply_wallpaper(platform)
+                            }
+                        };
+
+                        return match result {
+                            KeyOutcome::Ignore => {
+                                if focus_changed {
+                                    repaint.max(Repaint::Windows)
+                                } else {
+                                    repaint
+                                }
+                            }
+                            KeyOutcome::Redraw => {
+                                if focus_changed {
+                                    repaint.max(Repaint::Windows)
+                                } else {
+                                    self.dirty_app = Some(App::Pview);
+                                    repaint.max(Repaint::Window)
+                                }
+                            }
+                            KeyOutcome::Windows => repaint.max(Repaint::Windows),
+                            KeyOutcome::Fullscreen => repaint.max(Repaint::Full),
+                            KeyOutcome::Quit => repaint,
                         };
                     }
                 }
@@ -1974,9 +2325,15 @@ pub fn push_decimal(buffer: &mut [u8], length: usize, value: u32) -> usize {
 
 /// Запускает оболочку и работает до её закрытия.
 ///
-/// Вызывается ядром по команде `guinit`; после возврата управление
-/// переходит обратно в консольную оболочку Perfix.
+/// Ядро запускает оболочку автоматически при загрузке и по команде
+/// `guinit`; после возврата управление переходит обратно в консольную
+/// оболочку Perfix.
 pub fn run(platform: &mut dyn Platform) -> ExitReason {
+    // На установленной системе сначала показываем графический вход.
+    if platform.login_required() && !login::run(platform) {
+        return ExitReason::Quit;
+    }
+
     let (screen_width, screen_height) = platform.screen_size();
     let screen_width = screen_width.max(1);
     let screen_height = screen_height.max(1);
@@ -1987,7 +2344,28 @@ pub fn run(platform: &mut dyn Platform) -> ExitReason {
         App::ALL.len() - 1
     };
 
-    let mut desktop = Desktop::new(screen_width, screen_height, app_count);
+    let config = preferences::load(platform);
+    let mut desktop =
+        Desktop::new(screen_width, screen_height, app_count, config.color);
+    desktop.preferences.set_color(config.color);
+    desktop
+        .preferences
+        .set_wallpaper(&config.wallpaper[..config.wallpaper_len]);
+
+    if config.wallpaper_len > 0
+        && desktop
+            .set_wallpaper(platform, &config.wallpaper[..config.wallpaper_len])
+            .is_err()
+    {
+        // Файл пропал или памяти не хватает: возвращаемся к сплошному цвету,
+        // чтобы при следующей загрузке не пытаться снова и снова.
+        desktop.clear_wallpaper();
+        desktop.preferences.set_wallpaper(&[]);
+        preferences::save(platform, config.color, &[]);
+    }
+    let timezone = platform.timezone_minutes();
+    let timezone_saved = platform.timezone_saved();
+    desktop.preferences.set_timezone(timezone, timezone_saved);
 
     let mut prompt = [0u8; terminal::PROMPT_CAPACITY];
     let prompt_len = platform.prompt(&mut prompt);

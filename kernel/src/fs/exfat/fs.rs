@@ -2163,3 +2163,93 @@ pub fn remove_directory(
 }
 
 
+
+/// Читает часть файла по смещению.
+///
+/// Нужен просмотрщику изображений: файл читается кусками, без загрузки
+/// целиком в память. Возвращает число прочитанных байт.
+pub fn read_file_at(
+    device: &dyn BlockReader,
+    volume: &Volume,
+    file: &Entry,
+    offset: u64,
+    output: &mut [u8],
+) -> Result<usize, FsError> {
+    if file.is_directory() {
+        return Err(FsError::NotAFile);
+    }
+
+    let size = file.content_length();
+
+    if offset >= size || output.is_empty() {
+        return Ok(0);
+    }
+
+    if !volume.is_valid_cluster(file.first_cluster) {
+        return Err(FsError::ClusterOutOfRange);
+    }
+
+    let cluster_bytes = volume.cluster_bytes() as u64;
+    let mut cluster_index = offset / cluster_bytes;
+    let intra = (offset % cluster_bytes) as usize;
+    let mut cluster = file.first_cluster;
+    let mut steps = 0u64;
+
+    while cluster_index > 0 {
+        if steps >= volume.cluster_count as u64 {
+            return Err(FsError::TruncatedChain);
+        }
+
+        match volume.next_cluster(device, cluster, file.contiguous)? {
+            Some(next) => cluster = next,
+            None => return Err(FsError::TruncatedChain),
+        }
+
+        cluster_index -= 1;
+        steps += 1;
+    }
+
+    let mut remaining = (size - offset).min(output.len() as u64);
+    let mut written = 0usize;
+    let mut sector = [0u8; SECTOR_SIZE];
+    let mut sector_index = (intra / SECTOR_SIZE) as u32;
+    let mut within = intra % SECTOR_SIZE;
+
+    while remaining > 0 {
+        let base = volume.cluster_lba(cluster)?;
+
+        while sector_index < volume.sectors_per_cluster && remaining > 0 {
+            let lba = base
+                .checked_add(sector_index)
+                .ok_or(FsError::BadGeometry)?;
+            device.read_sector(lba, &mut sector)?;
+
+            let available = SECTOR_SIZE - within;
+            let take = remaining.min(available as u64) as usize;
+            output[written..written + take]
+                .copy_from_slice(&sector[within..within + take]);
+            written += take;
+            remaining -= take as u64;
+            within = 0;
+            sector_index += 1;
+        }
+
+        if remaining == 0 {
+            break;
+        }
+
+        if steps >= volume.cluster_count as u64 {
+            return Err(FsError::TruncatedChain);
+        }
+
+        match volume.next_cluster(device, cluster, file.contiguous)? {
+            Some(next) => cluster = next,
+            None => return Err(FsError::TruncatedChain),
+        }
+
+        sector_index = 0;
+        steps += 1;
+    }
+
+    Ok(written)
+}

@@ -52,6 +52,8 @@ pub enum Icon {
     Snake,
     /// Текстовый редактор.
     Editor,
+    /// Настройки внешнего вида.
+    Preferences,
     /// Установщик Perfix на ext4.
     Installer,
 }
@@ -123,6 +125,7 @@ impl Dock {
             4 => Icon::Tetris,
             5 => Icon::Snake,
             6 => Icon::Editor,
+            7 => Icon::Preferences,
             _ => Icon::Installer,
         }
     }
@@ -236,6 +239,7 @@ fn paint_icon(platform: &mut dyn Platform, icon: Icon, rect: Rect, highlighted: 
         Icon::Tetris => paint_tetris(platform, rect),
         Icon::Snake => paint_snake(platform, rect),
         Icon::Editor => paint_editor(platform, rect),
+        Icon::Preferences => paint_preferences(platform, rect),
         Icon::Installer => paint_installer(platform, rect),
     }
 }
@@ -327,6 +331,28 @@ fn paint_editor(platform: &mut dyn Platform, rect: Rect) {
     platform.fill_rect(x + 16, y + 28, 12, 2, 0x00404040);
     platform.fill_rect(x + 16, y + 33, 9, 2, 0x00404040);
 }
+/// Иконка настроек: шестерёнка из восьми зубцов и светлый центр.
+fn paint_preferences(platform: &mut dyn Platform, rect: Rect) {
+    let x = rect.x;
+    let y = rect.y;
+    let center_x = x + 24;
+    let center_y = y + 24;
+
+    platform.fill_rect(center_x - 3, center_y - 15, 6, 30, 0x00a8bccc);
+    platform.fill_rect(center_x - 15, center_y - 3, 30, 6, 0x00a8bccc);
+    platform.fill_rect(center_x - 11, center_y - 11, 22, 22, 0x00a8bccc);
+
+    for offset in [-9i32, 9] {
+        platform.fill_rect(center_x - 3 + offset, center_y - 13, 6, 5, 0x00a8bccc);
+        platform.fill_rect(center_x - 3 + offset, center_y + 8, 6, 5, 0x00a8bccc);
+        platform.fill_rect(center_x - 13, center_y - 3 + offset, 5, 6, 0x00a8bccc);
+        platform.fill_rect(center_x + 8, center_y - 3 + offset, 5, 6, 0x00a8bccc);
+    }
+
+    platform.fill_rect(center_x - 7, center_y - 7, 14, 14, 0x00161c22);
+    platform.fill_rect(center_x - 4, center_y - 4, 8, 8, 0x0038d8f0);
+}
+
 /// Иконка установщика: диск с направленной вниз стрелкой.
 fn paint_installer(platform: &mut dyn Platform, rect: Rect) {
     let x = rect.x;

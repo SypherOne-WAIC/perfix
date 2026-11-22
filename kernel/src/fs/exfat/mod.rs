@@ -83,6 +83,29 @@ fn mount_volume() -> Result<Volume, FsError> {
     }
 }
 
+/// Размер файла на выбранном томе exFAT.
+pub fn file_size(path: &[u8]) -> Result<u64, FsError> {
+    let volume = mount_volume()?;
+    let file = fs::resolve(&volume_device(), &volume, path)?;
+
+    if file.is_directory() {
+        return Err(FsError::NotAFile);
+    }
+
+    Ok(file.content_length())
+}
+
+/// Читает часть файла по смещению.
+pub fn read_file_at(
+    path: &[u8],
+    offset: u64,
+    output: &mut [u8],
+) -> Result<usize, FsError> {
+    let volume = mount_volume()?;
+    let file = fs::resolve(&volume_device(), &volume, path)?;
+    fs::read_file_at(&volume_device(), &volume, &file, offset, output)
+}
+
 /// Возвращает (общий размер, свободные байты) выбранного тома exFAT.
 pub fn space_info() -> Result<(u64, u64), FsError> {
     let volume = mount_volume()?;

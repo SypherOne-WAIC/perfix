@@ -846,7 +846,7 @@ impl Editor {
                 ClickOutcome::Redraw
             }
             (Menu::Help, _) => {
-                self.set_status(b"tedit 0.2.6 - Perfix Notepad-style editor", false);
+                self.set_status(b"tedit 0.3.0 - Perfix Notepad-style editor", false);
                 ClickOutcome::Redraw
             }
         }

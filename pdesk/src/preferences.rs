@@ -1,0 +1,899 @@
+//! Приложение preferences: настройки внешнего вида рабочего стола.
+//!
+//! Вкладка Look and Feel позволяет выбрать цвет фона рабочего стола:
+//! готовые образцы или точная подстройка каналов R/G/B. Выбор сразу
+//! применяется и сохраняется в `~/.pdesk.conf`, поэтому переживает
+//! перезагрузку. На установочном носителе без домашнего каталога
+//! настройка действует только до выключения.
+
+use crate::{Platform, TEXT_COLOR, TITLE_COLOR, WINDOW_COLOR, window};
+
+/// Ширина клиентской области окна.
+pub const CONTENT_WIDTH: i32 = 520;
+/// Высота клиентской области окна.
+pub const CONTENT_HEIGHT: i32 = 330;
+
+const TAB_HEIGHT: i32 = 32;
+const TAB_BACKGROUND: u32 = 0x001a222b;
+const TAB_ACTIVE: u32 = 0x002c5a7c;
+const SECTION_COLOR: u32 = 0x00a8b6c4;
+const HINT_COLOR: u32 = 0x00708090;
+const ERROR_COLOR: u32 = 0x00e06060;
+const BUTTON_COLOR: u32 = 0x00161c22;
+const BUTTON_BORDER: u32 = 0x005a6a7a;
+const BUTTON_HOVER: u32 = 0x002c5a7c;
+const CARD_COLOR: u32 = 0x00ffffff;
+const CARD_BORDER: u32 = 0x00c8d0d8;
+
+/// Размер белой карточки под логотип на вкладке About.
+const ABOUT_CARD_WIDTH: i32 = 252;
+const ABOUT_CARD_HEIGHT: i32 = 137;
+const ABOUT_LOGO_TOP: i32 = 40;
+const ABOUT_INFO_TOP: i32 = 190;
+const ABOUT_INFO_STEP: i32 = 22;
+const ABOUT_LABEL_X: i32 = 16;
+const ABOUT_VALUE_X: i32 = 96;
+
+const TIMEZONE_LABEL_TOP: i32 = 52;
+const TIMEZONE_VALUE_TOP: i32 = 78;
+const TIMEZONE_BUTTON_TOP: i32 = 116;
+const TIMEZONE_BUTTON_WIDTH: i32 = 24;
+const TIMEZONE_BUTTON_HEIGHT: i32 = 24;
+
+const PALETTE_COLUMNS: usize = 6;
+const PALETTE_ROWS: usize = 3;
+const SWATCH_WIDTH: i32 = 40;
+const SWATCH_HEIGHT: i32 = 28;
+const SWATCH_GAP: i32 = 8;
+const PALETTE_X: i32 = 16;
+const PALETTE_Y: i32 = 68;
+
+const WALLPAPER_LABEL_TOP: i32 = 262;
+/// Положение кнопки Clear в клиентской области окна.
+const WALLPAPER_CLEAR_X: i32 = 420;
+const WALLPAPER_CLEAR_Y: i32 = 258;
+const WALLPAPER_CLEAR_WIDTH: i32 = 72;
+
+const RGB_Y: i32 = 200;
+const RGB_GROUP_X: [i32; 3] = [16, 180, 344];
+const RGB_STEP: u8 = 16;
+const BUTTON_SIZE: i32 = 24;
+
+/// Палитра готовых цветов фона.
+const PALETTE: [u32; PALETTE_COLUMNS * PALETTE_ROWS] = [
+    0x001b2b38,
+    0x002b3d4d,
+    0x00131a22,
+    0x0022382b,
+    0x003d3322,
+    0x002d223d,
+    0x003d2226,
+    0x00223d3d,
+    0x004a5a6a,
+    0x006a7a8a,
+    0x00c8d0d8,
+    0x00f0e8d8,
+    0x003a5a8a,
+    0x005a3a8a,
+    0x008a3a5a,
+    0x003a8a5a,
+    0x00d07a20,
+    0x0048a0d0,
+];
+
+/// Цвет фона по умолчанию.
+pub const DEFAULT_COLOR: u32 = 0x001b2b38;
+
+/// Ёмкость пути к фотографии рабочего стола.
+pub const WALLPAPER_CAPACITY: usize = 512;
+
+/// Что изменилось после действия пользователя.
+pub enum Outcome {
+    Ignored,
+    Redraw,
+    /// Изменён цвет фона рабочего стола.
+    BackgroundChanged,
+    /// Изменён часовой пояс.
+    TimezoneChanged,
+    /// Фотография рабочего стола убрана.
+    WallpaperCleared,
+}
+
+/// Состояние окна preferences.
+pub struct Preferences {
+    tab: usize,
+    color: u32,
+    timezone: i32,
+    timezone_saved: bool,
+    wallpaper: [u8; WALLPAPER_CAPACITY],
+    wallpaper_len: usize,
+}
+
+impl Preferences {
+    pub fn new() -> Self {
+        Self {
+            tab: 0,
+            color: DEFAULT_COLOR,
+            timezone: 0,
+            timezone_saved: true,
+            wallpaper: [0; WALLPAPER_CAPACITY],
+            wallpaper_len: 0,
+        }
+    }
+
+    pub fn set_wallpaper(&mut self, path: &[u8]) {
+        self.wallpaper_len = path.len().min(self.wallpaper.len());
+        self.wallpaper[..self.wallpaper_len]
+            .copy_from_slice(&path[..self.wallpaper_len]);
+    }
+
+    pub fn set_color(&mut self, color: u32) {
+        self.color = color;
+    }
+
+    pub fn color(&self) -> u32 {
+        self.color
+    }
+
+    pub fn set_timezone(&mut self, minutes: i32, saved: bool) {
+        self.timezone = minutes;
+        self.timezone_saved = saved;
+    }
+
+    pub fn paint(&mut self, platform: &mut dyn Platform, area: window::Rect) {
+        platform.fill_rect(area.x, area.y, area.width, area.height, WINDOW_COLOR);
+
+        paint_tabs(platform, area, self.tab);
+
+        match self.tab {
+            0 => paint_look_and_feel(
+                platform,
+                area,
+                self.color,
+                &self.wallpaper[..self.wallpaper_len],
+            ),
+            1 => paint_about(platform, area),
+            _ => paint_timezone(
+                platform,
+                area,
+                self.timezone,
+                self.timezone_saved,
+            ),
+        }
+    }
+
+    pub fn handle_key(
+        &mut self,
+        platform: &mut dyn Platform,
+        key: crate::Key,
+    ) -> Outcome {
+        match key {
+            crate::Key::Tab => {
+                self.tab = (self.tab + 1) % 3;
+                Outcome::Redraw
+            }
+            crate::Key::ArrowLeft if self.tab == 2 => {
+                self.adjust_timezone(platform, -1)
+            }
+            crate::Key::ArrowRight if self.tab == 2 => {
+                self.adjust_timezone(platform, 1)
+            }
+            crate::Key::Char(b'-') | crate::Key::Char(b'_') if self.tab == 2 => {
+                self.adjust_timezone(platform, -1)
+            }
+            crate::Key::Char(b'+') | crate::Key::Char(b'=') if self.tab == 2 => {
+                self.adjust_timezone(platform, 1)
+            }
+            crate::Key::ArrowLeft | crate::Key::ArrowRight => {
+                self.tab = (self.tab + 1) % 3;
+                Outcome::Redraw
+            }
+            _ => Outcome::Ignored,
+        }
+    }
+
+    fn adjust_timezone(&mut self, platform: &mut dyn Platform, steps: i32) -> Outcome {
+        let minutes = crate::timezone::adjust(self.timezone, steps);
+
+        if minutes == self.timezone {
+            return Outcome::Redraw;
+        }
+
+        self.timezone = minutes;
+        self.timezone_saved = platform.set_timezone_minutes(minutes);
+        Outcome::TimezoneChanged
+    }
+
+    pub fn handle_click(
+        &mut self,
+        platform: &mut dyn Platform,
+        area: window::Rect,
+        x: i32,
+        y: i32,
+    ) -> Outcome {
+        let local_x = x - area.x;
+        let local_y = y - area.y;
+
+        if local_y < TAB_HEIGHT {
+            if tab_rect(0).contains(local_x, local_y) {
+                self.tab = 0;
+                return Outcome::Redraw;
+            }
+
+            if tab_rect(1).contains(local_x, local_y) {
+                self.tab = 1;
+                return Outcome::Redraw;
+            }
+
+            if tab_rect(2).contains(local_x, local_y) {
+                self.tab = 2;
+                return Outcome::Redraw;
+            }
+
+            return Outcome::Ignored;
+        }
+
+        if self.tab == 2 {
+            let minus = timezone_minus_rect(area);
+            if minus.contains(x, y) {
+                return self.adjust_timezone(platform, -1);
+            }
+
+            let plus = timezone_plus_rect(area);
+            if plus.contains(x, y) {
+                return self.adjust_timezone(platform, 1);
+            }
+
+            return Outcome::Ignored;
+        }
+
+        if self.tab != 0 {
+            return Outcome::Ignored;
+        }
+
+        for index in 0..PALETTE.len() {
+            if swatch_rect(index).contains(local_x, local_y) {
+                return self.apply(platform, PALETTE[index]);
+            }
+        }
+
+        for (channel, group_x) in RGB_GROUP_X.iter().enumerate() {
+            if minus_rect(*group_x).contains(local_x, local_y) {
+                return self.adjust(platform, channel, -1);
+            }
+
+            if plus_rect(*group_x).contains(local_x, local_y) {
+                return self.adjust(platform, channel, 1);
+            }
+        }
+
+        if self.wallpaper_len > 0 && wallpaper_clear_rect(area).contains(x, y) {
+            self.wallpaper_len = 0;
+            save(platform, self.color, &[]);
+            return Outcome::WallpaperCleared;
+        }
+
+        Outcome::Ignored
+    }
+
+    fn adjust(
+        &mut self,
+        platform: &mut dyn Platform,
+        channel: usize,
+        direction: i32,
+    ) -> Outcome {
+        let shift = (2 - channel) * 8;
+        let current = ((self.color >> shift) & 0xff) as i32;
+        let step = RGB_STEP as i32 * direction;
+        let value = (current + step).clamp(0, 255) as u32;
+        let color = (self.color & !(0xff << shift)) | (value << shift);
+
+        self.apply(platform, color)
+    }
+
+    fn apply(&mut self, platform: &mut dyn Platform, color: u32) -> Outcome {
+        if color == self.color {
+            return Outcome::Redraw;
+        }
+
+        self.color = color;
+        save(platform, color, &self.wallpaper[..self.wallpaper_len]);
+        Outcome::BackgroundChanged
+    }
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn paint_tabs(platform: &mut dyn Platform, area: window::Rect, active: usize) {
+    platform.fill_rect(area.x, area.y, area.width, TAB_HEIGHT, TAB_BACKGROUND);
+
+    for index in 0..3 {
+        let rect = tab_rect(index);
+        let color = if index == active {
+            TAB_ACTIVE
+        } else {
+            TAB_BACKGROUND
+        };
+
+        platform.fill_rect(
+            area.x + rect.x,
+            area.y + rect.y,
+            rect.width,
+            rect.height,
+            color,
+        );
+
+        let label: &[u8] = match index {
+            0 => b"Look and Feel",
+            1 => b"About",
+            _ => b"Date & Time",
+        };
+
+        platform.draw_text(
+            area.x + rect.x + 10,
+            area.y + 8,
+            label,
+            TEXT_COLOR,
+            color,
+        );
+    }
+
+    platform.fill_rect(
+        area.x,
+        area.y + TAB_HEIGHT - 1,
+        area.width,
+        1,
+        BUTTON_BORDER,
+    );
+}
+
+fn paint_look_and_feel(
+    platform: &mut dyn Platform,
+    area: window::Rect,
+    color: u32,
+    wallpaper: &[u8],
+) {
+    platform.draw_text(
+        area.x + PALETTE_X,
+        area.y + 44,
+        b"Desktop background",
+        SECTION_COLOR,
+        WINDOW_COLOR,
+    );
+
+    for index in 0..PALETTE.len() {
+        let rect = swatch_rect(index);
+        let x = area.x + rect.x;
+        let y = area.y + rect.y;
+
+        platform.fill_rect(x, y, rect.width, rect.height, PALETTE[index]);
+
+        if PALETTE[index] == color {
+            platform.draw_rect(x - 2, y - 2, rect.width + 4, rect.height + 4, 0x00ffffff);
+            platform.draw_rect(x - 3, y - 3, rect.width + 6, rect.height + 6, TAB_ACTIVE);
+        } else {
+            platform.draw_rect(x, y, rect.width, rect.height, BUTTON_BORDER);
+        }
+    }
+
+    // Большой образец текущего цвета справа от палитры.
+    let preview_x = area.x + 312;
+    let preview_y = area.y + PALETTE_Y;
+    platform.fill_rect(preview_x, preview_y, 192, 100, color);
+    platform.draw_rect(preview_x, preview_y, 192, 100, BUTTON_BORDER);
+
+    let mut hex = [b'#'; 7];
+    hex_encode(color, &mut hex[1..]);
+    platform.draw_text(
+        area.x + 312 + (192 - 7 * 8) / 2,
+        area.y + 176,
+        &hex,
+        SECTION_COLOR,
+        WINDOW_COLOR,
+    );
+
+    for (channel, group_x) in RGB_GROUP_X.iter().enumerate() {
+        let shift = (2 - channel) * 8;
+        let value = ((color >> shift) & 0xff) as u8;
+        let label = [b'R', b'G', b'B'][channel];
+
+        platform.draw_text(
+            area.x + group_x,
+            area.y + RGB_Y + 4,
+            &[label],
+            TITLE_COLOR,
+            WINDOW_COLOR,
+        );
+
+        paint_button(platform, area.x + minus_rect(*group_x).x, area.y + RGB_Y, b"-");
+        paint_button(platform, area.x + plus_rect(*group_x).x, area.y + RGB_Y, b"+");
+
+        let mut digits = [b'0'; 2];
+        hex_encode(value as u32, &mut digits);
+
+        platform.draw_text(
+            area.x + group_x + 52,
+            area.y + RGB_Y + 4,
+            &digits,
+            TEXT_COLOR,
+            WINDOW_COLOR,
+        );
+    }
+
+    platform.draw_text(
+        area.x + PALETTE_X,
+        area.y + WALLPAPER_LABEL_TOP,
+        b"Wallpaper",
+        SECTION_COLOR,
+        WINDOW_COLOR,
+    );
+
+    if wallpaper.is_empty() {
+        platform.draw_text(
+            area.x + 112,
+            area.y + WALLPAPER_LABEL_TOP,
+            b"None - open a photo in pview and press W",
+            HINT_COLOR,
+            WINDOW_COLOR,
+        );
+    } else {
+        platform.draw_text(
+            area.x + 112,
+            area.y + WALLPAPER_LABEL_TOP,
+            file_name(wallpaper),
+            TEXT_COLOR,
+            WINDOW_COLOR,
+        );
+        paint_wide_button(
+            platform,
+            area.x + WALLPAPER_CLEAR_X,
+            area.y + WALLPAPER_CLEAR_Y,
+            WALLPAPER_CLEAR_WIDTH,
+            b"Clear",
+        );
+    }
+
+    platform.draw_text(
+        area.x + PALETTE_X,
+        area.y + 306,
+        b"Changes are saved automatically.",
+        HINT_COLOR,
+        WINDOW_COLOR,
+    );
+}
+
+/// Имя файла без каталогов.
+fn file_name(path: &[u8]) -> &[u8] {
+    match path.iter().rposition(|&byte| byte == b'/') {
+        Some(index) => &path[index + 1..],
+        None => path,
+    }
+}
+
+fn wallpaper_clear_rect(area: window::Rect) -> window::Rect {
+    window::Rect {
+        x: area.x + WALLPAPER_CLEAR_X,
+        y: area.y + WALLPAPER_CLEAR_Y,
+        width: WALLPAPER_CLEAR_WIDTH,
+        height: BUTTON_SIZE,
+    }
+}
+
+fn paint_about(platform: &mut dyn Platform, area: window::Rect) {
+    // Логотип такой же, как на экране входа: белая карточка по центру.
+    let card_x = area.x + (area.width - ABOUT_CARD_WIDTH).max(0) / 2;
+    let card_y = area.y + ABOUT_LOGO_TOP;
+
+    platform.fill_rect(
+        card_x,
+        card_y,
+        ABOUT_CARD_WIDTH,
+        ABOUT_CARD_HEIGHT,
+        CARD_COLOR,
+    );
+    platform.draw_rect(
+        card_x,
+        card_y,
+        ABOUT_CARD_WIDTH,
+        ABOUT_CARD_HEIGHT,
+        CARD_BORDER,
+    );
+
+    crate::logo::paint(
+        platform,
+        card_x + (ABOUT_CARD_WIDTH - crate::logo::WIDTH) / 2,
+        card_y + (ABOUT_CARD_HEIGHT - crate::logo::HEIGHT) / 2,
+    );
+
+    let mut info = [0u8; 320];
+    let length = platform.system_info(&mut info);
+    let max_chars = ((area.width - ABOUT_VALUE_X - 12).max(0) / 8) as usize;
+    let mut y = area.y + ABOUT_INFO_TOP;
+    let mut shown = false;
+
+    for line in info[..length].split(|&byte| byte == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+
+        let (label, value) = match line.iter().position(|&byte| byte == b':') {
+            Some(colon) => (&line[..colon], &line[(colon + 1).min(line.len())..]),
+            None => (line, &[][..]),
+        };
+        let value = trim_start(value);
+        let value = &value[..value.len().min(max_chars)];
+
+        platform.draw_text(
+            area.x + ABOUT_LABEL_X,
+            y,
+            label,
+            SECTION_COLOR,
+            WINDOW_COLOR,
+        );
+        platform.draw_text(
+            area.x + ABOUT_VALUE_X,
+            y,
+            value,
+            TEXT_COLOR,
+            WINDOW_COLOR,
+        );
+
+        y += ABOUT_INFO_STEP;
+        shown = true;
+    }
+
+    if !shown {
+        platform.draw_text(
+            area.x + ABOUT_LABEL_X,
+            y,
+            b"System information unavailable",
+            HINT_COLOR,
+            WINDOW_COLOR,
+        );
+    }
+}
+
+fn trim_start(mut value: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = value.split_first() {
+        if first != b' ' {
+            break;
+        }
+
+        value = rest;
+    }
+
+    value
+}
+
+fn paint_timezone(
+    platform: &mut dyn Platform,
+    area: window::Rect,
+    minutes: i32,
+    saved: bool,
+) {
+    platform.draw_text(
+        area.x + 16,
+        area.y + TIMEZONE_LABEL_TOP,
+        b"Time zone",
+        SECTION_COLOR,
+        WINDOW_COLOR,
+    );
+
+    let mut zone = [0u8; 16];
+    let length = crate::timezone::format(minutes, &mut zone);
+    platform.draw_text(
+        area.x + 16,
+        area.y + TIMEZONE_VALUE_TOP,
+        &zone[..length],
+        TITLE_COLOR,
+        WINDOW_COLOR,
+    );
+
+    let minus = timezone_minus_rect(area);
+    paint_button(platform, minus.x, minus.y, b"-");
+    let plus = timezone_plus_rect(area);
+    paint_button(platform, plus.x, plus.y, b"+");
+
+    platform.draw_text(
+        area.x + 100,
+        area.y + TIMEZONE_BUTTON_TOP + 6,
+        b"30 minutes",
+        HINT_COLOR,
+        WINDOW_COLOR,
+    );
+
+    platform.draw_text(
+        area.x + 16,
+        area.y + TIMEZONE_BUTTON_TOP + 52,
+        b"Use - / + or the arrow keys to change the time zone.",
+        HINT_COLOR,
+        WINDOW_COLOR,
+    );
+
+    platform.draw_text(
+        area.x + 16,
+        area.y + TIMEZONE_BUTTON_TOP + 76,
+        if saved {
+            b"Saved to /etc/timezone."
+        } else {
+            b"Applied for this session only (no writable /etc)."
+        },
+        if saved { SECTION_COLOR } else { ERROR_COLOR },
+        WINDOW_COLOR,
+    );
+
+    let mut clock = [0u8; 20];
+    let clock_len = platform.clock(&mut clock).min(clock.len());
+    let first_line = clock[..clock_len]
+        .split(|&byte| byte == b'\n')
+        .next()
+        .unwrap_or(&[]);
+
+    platform.draw_text(
+        area.x + 16,
+        area.y + TIMEZONE_BUTTON_TOP + 108,
+        b"Local time:",
+        SECTION_COLOR,
+        WINDOW_COLOR,
+    );
+    platform.draw_text(
+        area.x + 120,
+        area.y + TIMEZONE_BUTTON_TOP + 108,
+        first_line,
+        TEXT_COLOR,
+        WINDOW_COLOR,
+    );
+}
+
+fn timezone_minus_rect(area: window::Rect) -> window::Rect {
+    window::Rect {
+        x: area.x + 16,
+        y: area.y + TIMEZONE_BUTTON_TOP,
+        width: TIMEZONE_BUTTON_WIDTH,
+        height: TIMEZONE_BUTTON_HEIGHT,
+    }
+}
+
+fn timezone_plus_rect(area: window::Rect) -> window::Rect {
+    window::Rect {
+        x: area.x + 56,
+        y: area.y + TIMEZONE_BUTTON_TOP,
+        width: TIMEZONE_BUTTON_WIDTH,
+        height: TIMEZONE_BUTTON_HEIGHT,
+    }
+}
+
+fn paint_button(platform: &mut dyn Platform, x: i32, y: i32, glyph: &[u8]) {
+    paint_wide_button(platform, x, y, BUTTON_SIZE, glyph);
+}
+
+fn paint_wide_button(
+    platform: &mut dyn Platform,
+    x: i32,
+    y: i32,
+    width: i32,
+    label: &[u8],
+) {
+    platform.fill_rect(x, y, width, BUTTON_SIZE, BUTTON_COLOR);
+    platform.draw_rect(x, y, width, BUTTON_SIZE, BUTTON_BORDER);
+    platform.draw_text(
+        x + (width - label.len() as i32 * 8) / 2,
+        y + 4,
+        label,
+        TEXT_COLOR,
+        BUTTON_COLOR,
+    );
+}
+
+fn tab_rect(index: usize) -> window::Rect {
+    if index == 0 {
+        window::Rect {
+            x: 8,
+            y: 0,
+            width: 140,
+            height: TAB_HEIGHT,
+        }
+    } else if index == 1 {
+        window::Rect {
+            x: 148,
+            y: 0,
+            width: 80,
+            height: TAB_HEIGHT,
+        }
+    } else {
+        window::Rect {
+            x: 228,
+            y: 0,
+            width: 110,
+            height: TAB_HEIGHT,
+        }
+    }
+}
+
+fn swatch_rect(index: usize) -> window::Rect {
+    let column = (index % PALETTE_COLUMNS) as i32;
+    let row = (index / PALETTE_COLUMNS) as i32;
+
+    window::Rect {
+        x: PALETTE_X + column * (SWATCH_WIDTH + SWATCH_GAP),
+        y: PALETTE_Y + row * (SWATCH_HEIGHT + SWATCH_GAP),
+        width: SWATCH_WIDTH,
+        height: SWATCH_HEIGHT,
+    }
+}
+
+fn minus_rect(group_x: i32) -> window::Rect {
+    window::Rect {
+        x: group_x + 20,
+        y: RGB_Y,
+        width: BUTTON_SIZE,
+        height: BUTTON_SIZE,
+    }
+}
+
+fn plus_rect(group_x: i32) -> window::Rect {
+    window::Rect {
+        x: group_x + 80,
+        y: RGB_Y,
+        width: BUTTON_SIZE,
+        height: BUTTON_SIZE,
+    }
+}
+
+fn hex_encode(value: u32, out: &mut [u8]) {
+    let digits = b"0123456789abcdef";
+    let count = out.len().min(8);
+
+    for index in 0..count {
+        let shift = (count - 1 - index) * 4;
+        out[index] = digits[((value >> shift) & 0xf) as usize];
+    }
+}
+
+/// Путь к файлу настроек в домашнем каталоге пользователя.
+fn config_path(platform: &mut dyn Platform, out: &mut [u8]) -> Option<usize> {
+    let mut home = [0u8; 96];
+    let home_len = platform.home_dir(&mut home);
+
+    if home_len == 0 {
+        return None;
+    }
+
+    let suffix = b"/.pdesk.conf";
+    let length = home_len + suffix.len();
+
+    if length > out.len() {
+        return None;
+    }
+
+    out[..home_len].copy_from_slice(&home[..home_len]);
+    out[home_len..length].copy_from_slice(suffix);
+    Some(length)
+}
+
+/// Настройки рабочего стола из `~/.pdesk.conf`.
+pub struct Config {
+    pub color: u32,
+    pub wallpaper: [u8; WALLPAPER_CAPACITY],
+    pub wallpaper_len: usize,
+}
+
+impl Config {
+    fn new() -> Self {
+        Self {
+            color: DEFAULT_COLOR,
+            wallpaper: [0; WALLPAPER_CAPACITY],
+            wallpaper_len: 0,
+        }
+    }
+}
+
+/// Загружает сохранённый цвет и фотографию рабочего стола.
+pub fn load(platform: &mut dyn Platform) -> Config {
+    let mut config = Config::new();
+    let mut path = [0u8; 128];
+    let Some(path_len) = config_path(platform, &mut path) else {
+        return config;
+    };
+
+    let mut text = [0u8; WALLPAPER_CAPACITY + 256];
+    let mut resolved = [0u8; 128];
+
+    match platform.load_text_file(&path[..path_len], &mut text, &mut resolved) {
+        Ok(info) if info.length > 0 => parse(&text[..info.length], &mut config),
+        _ => {}
+    }
+
+    config
+}
+
+/// Сохраняет цвет фона и путь к фотографии.
+///
+/// Ошибки записи не мешают работе: настройка остаётся применённой до
+/// конца сеанса.
+pub fn save(platform: &mut dyn Platform, color: u32, wallpaper: &[u8]) -> bool {
+    let mut path = [0u8; 128];
+    let Some(path_len) = config_path(platform, &mut path) else {
+        return false;
+    };
+
+    let mut text = [0u8; WALLPAPER_CAPACITY + 64];
+    let mut length = 0usize;
+
+    for &byte in b"background=" {
+        text[length] = byte;
+        length += 1;
+    }
+
+    let mut hex = [b'0'; 6];
+    hex_encode(color, &mut hex);
+    text[length..length + 6].copy_from_slice(&hex);
+    length += 6;
+    text[length] = b'\n';
+    length += 1;
+
+    if !wallpaper.is_empty() {
+        for &byte in b"wallpaper=" {
+            text[length] = byte;
+            length += 1;
+        }
+
+        let count = wallpaper.len().min(text.len() - length - 1);
+        text[length..length + count].copy_from_slice(&wallpaper[..count]);
+        length += count;
+        text[length] = b'\n';
+        length += 1;
+    }
+
+    platform
+        .save_text_file(&path[..path_len], &text[..length])
+        .is_ok()
+}
+
+fn parse(text: &[u8], config: &mut Config) {
+    let mut position = 0usize;
+
+    while position < text.len() {
+        let end = text[position..]
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .map(|offset| position + offset)
+            .unwrap_or(text.len());
+        let line = &text[position..end];
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        position = end + 1;
+
+        if let Some(value) = line.strip_prefix(b"background=") {
+            config.color = parse_color(value);
+        } else if let Some(value) = line.strip_prefix(b"wallpaper=") {
+            config.wallpaper_len = value.len().min(config.wallpaper.len());
+            config.wallpaper[..config.wallpaper_len]
+                .copy_from_slice(&value[..config.wallpaper_len]);
+        }
+    }
+}
+
+fn parse_color(value: &[u8]) -> u32 {
+    let mut color = 0u32;
+
+    for (index, &byte) in value.iter().take(6).enumerate() {
+        let digit = match byte {
+            b'0'..=b'9' => (byte - b'0') as u32,
+            b'a'..=b'f' => (byte - b'a' + 10) as u32,
+            b'A'..=b'F' => (byte - b'A' + 10) as u32,
+            _ => return DEFAULT_COLOR,
+        };
+
+        color = (color << 4) | digit;
+
+        if index == 5 {
+            return color;
+        }
+    }
+
+    DEFAULT_COLOR
+}

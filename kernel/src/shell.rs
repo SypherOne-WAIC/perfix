@@ -493,74 +493,6 @@ fn push_fixed2<const N: usize>(out: &mut [u8; N], len: &mut usize, value: u32) {
     push_dec_message(out, len, value as usize);
 }
 
-/// Дописывает часовой пояс в формате GMT+3:00.
-fn push_timezone<const N: usize>(out: &mut [u8; N], len: &mut usize, minutes: i32) {
-    push_message(out, len, b"GMT");
-
-    if minutes < 0 {
-        push_message(out, len, b"-");
-    } else {
-        push_message(out, len, b"+");
-    }
-
-    let total = minutes.abs();
-    push_dec_message(out, len, (total / 60) as usize);
-    push_message(out, len, b":");
-    push_fixed2(out, len, (total % 60) as u32);
-}
-
-/// Разбирает часовой пояс: GMT+3, GMT-5, GMT+3:30, +2.
-fn parse_timezone(input: &[u8]) -> Option<i32> {
-    let input = trim_ascii_space(input);
-    let mut rest = input;
-
-    if rest.len() >= 3 && rest[..3].eq_ignore_ascii_case(b"GMT") {
-        rest = &rest[3..];
-    }
-
-    if rest.is_empty() {
-        return None;
-    }
-
-    let sign = if rest[0] == b'-' { -1 } else { 1 };
-
-    if rest[0] == b'+' || rest[0] == b'-' {
-        rest = &rest[1..];
-    }
-
-    let mut hours = 0i32;
-    let mut minutes = 0i32;
-    let mut part = 0usize;
-    let mut digits = 0usize;
-
-    for &byte in rest {
-        if byte.is_ascii_digit() {
-            if part == 0 {
-                hours = hours
-                    .saturating_mul(10)
-                    .saturating_add((byte - b'0') as i32);
-            } else {
-                minutes = minutes
-                    .saturating_mul(10)
-                    .saturating_add((byte - b'0') as i32);
-            }
-
-            digits += 1;
-        } else if byte == b':' && part == 0 && digits > 0 {
-            part = 1;
-            digits = 0;
-        } else {
-            return None;
-        }
-    }
-
-    if digits == 0 || hours > 14 || minutes > 59 {
-        return None;
-    }
-
-    Some(sign * (hours * 60 + minutes))
-}
-
 /// Разбирает дату и время в формате dd/mm/yyyy/hh/mm/ss.
 fn parse_datetime(input: &[u8]) -> Option<(u32, u32, u32, u32, u32, u32)> {
     let mut values = [0u32; 6];
@@ -919,13 +851,18 @@ pub fn execute(input: &[u8], row: &mut usize) {
         let mut line = [b' '; 80];
         let mut len = 0usize;
 
+        let mut zone = [0u8; 16];
+
         if argument.is_empty() {
             push_message(&mut line, &mut len, b"timezone: ");
-            push_timezone(&mut line, &mut len, crate::rtc::timezone_minutes());
-        } else if let Some(minutes) = parse_timezone(argument) {
+            let zone_len =
+                crate::rtc::format_timezone(crate::rtc::timezone_minutes(), &mut zone);
+            push_message(&mut line, &mut len, &zone[..zone_len]);
+        } else if let Some(minutes) = crate::rtc::parse_timezone(argument) {
             crate::rtc::set_timezone_minutes(minutes);
             push_message(&mut line, &mut len, b"timezone set: ");
-            push_timezone(&mut line, &mut len, crate::rtc::timezone_minutes());
+            let zone_len = crate::rtc::format_timezone(minutes, &mut zone);
+            push_message(&mut line, &mut len, &zone[..zone_len]);
         } else {
             push_message(&mut line, &mut len, b"Usage: timezone <GMT+3>");
         }

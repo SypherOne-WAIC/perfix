@@ -1254,3 +1254,35 @@ static EXFAT: ExfatFileSystem = ExfatFileSystem;
 pub fn filesystems() -> [&'static dyn FileSystem; 1] {
     [&EXFAT]
 }
+
+/// Читает часть файла по абсолютному смещению.
+pub fn read_file_at(
+    location: &FileLocation,
+    offset: u64,
+    output: &mut [u8],
+) -> Result<usize, TransferError> {
+    match location.kind {
+        FsKind::Exfat => {
+            let device = exfat::AtaDevice::new(location.device);
+            let volume = exfat_mount(location)?;
+            let entry = exfat::fs::resolve(
+                &device,
+                &volume,
+                location.path(),
+            )
+            .map_err(map_exfat_error)?;
+            exfat::fs::read_file_at(&device, &volume, &entry, offset, output)
+                .map_err(map_exfat_error)
+        }
+        FsKind::Ext4 => {
+            let device = crate::fs::ext4::AtaDevice::new(location.device);
+            let filesystem = ext4_mount_read(&device, location)?;
+            let inode_number =
+                ext4_inode_for_path(&filesystem, location.path())?;
+            filesystem
+                .read_file(inode_number, offset, output)
+                .map_err(map_ext4_error)
+        }
+        FsKind::Other => Err(TransferError::Unsupported),
+    }
+}

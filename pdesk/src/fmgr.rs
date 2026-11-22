@@ -64,6 +64,8 @@ pub enum Outcome {
     Ignored,
     Redraw,
     OpenEditor,
+    /// Открыть PNG или BMP в просмотрщике изображений.
+    OpenImage,
 }
 
 pub struct Fmgr {
@@ -265,8 +267,28 @@ impl Fmgr {
         } else {
             self.open_len = length;
             self.open_path[..length].copy_from_slice(&path[..length]);
-            Outcome::OpenEditor
+
+            if Self::is_image(self.entries[self.selected].name()) {
+                Outcome::OpenImage
+            } else {
+                Outcome::OpenEditor
+            }
         }
+    }
+
+    fn is_image(name: &[u8]) -> bool {
+        Self::has_extension(name, b"png") || Self::has_extension(name, b"bmp")
+    }
+
+    fn has_extension(name: &[u8], extension: &[u8]) -> bool {
+        if name.len() < extension.len() + 1 {
+            return false;
+        }
+
+        let start = name.len() - extension.len();
+
+        name[start - 1] == b'.'
+            && name[start..].eq_ignore_ascii_case(extension)
     }
 
     fn begin_input(&mut self, mode: Mode) {

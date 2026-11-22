@@ -1067,3 +1067,119 @@ fn push_dec<const N: usize>(out: &mut [u8; N], len: &mut usize, value: usize) {
 }
 
 
+
+/// Возвращает размер файла на выбранном ext4-разделе.
+fn ext4_binary_size(path: &[u8]) -> Result<u64, FsError> {
+    let size = with_ext4_inode(path, |_, _, size| Ok(size))?;
+    Ok(size)
+}
+
+/// Читает часть файла на выбранном ext4-разделе.
+fn ext4_read_binary(
+    path: &[u8],
+    offset: u64,
+    output: &mut [u8],
+) -> Result<usize, FsError> {
+    with_ext4_inode(path, |ext4, inode, _| {
+        ext4.read_file(inode, offset, output)
+            .map_err(|_| FsError::BadGeometry)
+    })
+}
+
+/// Выполняет действие с inode файла, пока смонтированный том ещё жив.
+fn with_ext4_inode<T, F>(path: &[u8], action: F) -> Result<T, FsError>
+where
+    F: FnOnce(
+        &crate::fs::ext4::Ext4<'_, crate::fs::ext4::AtaDevice>,
+        u32,
+        u64,
+    ) -> Result<T, FsError>,
+{
+    use crate::fs::ext4::{AtaDevice, Ext4};
+
+    let device = AtaDevice::selected();
+    let ext4 = Ext4::mount(
+        &device,
+        crate::disk::selected_lba(),
+        crate::disk::selected_sectors(),
+    )
+    .map_err(|_| FsError::BadGeometry)?;
+
+    let mut inode_number = 2u32;
+
+    for component in path.split(|&byte| byte == b'/') {
+        if component.is_empty() || component == b"." {
+            continue;
+        }
+
+        inode_number = ext4
+            .find_directory_entry(inode_number, component)
+            .map_err(|_| FsError::BadGeometry)?
+            .ok_or(FsError::PathNotFound)?;
+    }
+
+    let inode = ext4
+        .read_inode(inode_number)
+        .map_err(|_| FsError::BadGeometry)?;
+
+    if inode.is_directory || inode.mode & 0xF000 != 0x8000 {
+        return Err(FsError::NotAFile);
+    }
+
+    action(&ext4, inode_number, inode.size)
+}
+
+/// Возвращает размер двоичного файла.
+pub fn binary_size(name: &[u8]) -> Result<u64, &'static [u8]> {
+    let mut path = [0u8; 512];
+    let Some(path_len) = crate::shell::resolve_path(name, &mut path) else {
+        return Err(b"path is too long");
+    };
+    let path = &path[..path_len];
+
+    if path.starts_with(b"/dsk/") {
+        let mut location_path = [0u8; 512];
+        let location =
+            crate::shell::parse_file_location(path, &mut location_path)?;
+        return crate::fs::file_size(&location).map_err(|error| error.message());
+    }
+
+    match crate::disk::selected_kind() {
+        crate::disk::FsKind::Ext4 => ext4_binary_size(path)
+            .map_err(|error| error.message()),
+        crate::disk::FsKind::Exfat => crate::fs::exfat::file_size(path)
+            .map_err(|error| error.message()),
+        crate::disk::FsKind::Other => Err(b"unsupported filesystem"),
+    }
+}
+
+/// Читает часть двоичного файла по смещению.
+pub fn read_binary(
+    name: &[u8],
+    offset: u64,
+    output: &mut [u8],
+) -> Result<usize, &'static [u8]> {
+    let mut path = [0u8; 512];
+    let Some(path_len) = crate::shell::resolve_path(name, &mut path) else {
+        return Err(b"path is too long");
+    };
+    let path = &path[..path_len];
+
+    if path.starts_with(b"/dsk/") {
+        let mut location_path = [0u8; 512];
+        let location =
+            crate::shell::parse_file_location(path, &mut location_path)?;
+        return crate::fs::read_file_at(&location, offset, output)
+            .map_err(|error| error.message());
+    }
+
+    match crate::disk::selected_kind() {
+        crate::disk::FsKind::Ext4 => ext4_read_binary(path, offset, output)
+            .map_err(|error| error.message()),
+        crate::disk::FsKind::Exfat => crate::fs::exfat::read_file_at(
+            path, offset, output,
+        )
+        .map_err(|error| error.message()),
+        crate::disk::FsKind::Other => Err(b"unsupported filesystem"),
+    }
+}

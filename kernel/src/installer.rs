@@ -187,7 +187,7 @@ const PERFIX_MANIFEST_PATH: &[u8] = b"/etc/pfpak/InstalledPaks/perfix/MANIFEST";
 /// показывает perfix, а `pfpak info perfix` — версию, мейнтейнера и файл
 /// `/perfix.elf`. Версия должна совпадать с версией собираемого образа.
 const PERFIX_MANIFEST: &[u8] = b"name: perfix\n\
-version: 0.2.9\n\
+version: 0.3.0\n\
 maintainer: Densikasrv\n\
 description: Perfix operating system kernel and boot files\n\
 size: 0\n\
@@ -535,6 +535,7 @@ pub fn install_with_format(
     username: &[u8],
     password: &[u8],
     super_password: &[u8],
+    timezone_minutes: i32,
 ) -> Result<(), InstallError> {
     let kernel = kernel_payload().ok_or(InstallError::NoPayload)?;
     let boot_image = boot_image_payload().ok_or(InstallError::NoPayload)?;
@@ -643,6 +644,18 @@ pub fn install_with_format(
         .write_file_path(b"/etc/users", &accounts[..accounts_len])
         .map_err(|_| InstallError::AccountsWriteFailed)?;
 
+    // Часовой пояс, выбранный при установке. Ядро читает его при
+    // следующей загрузке, поэтому часы сразу показывают местное время.
+    let mut timezone = [0u8; 16];
+    let mut timezone_len = crate::rtc::format_timezone(timezone_minutes, &mut timezone);
+    timezone[timezone_len] = b'\n';
+    timezone_len += 1;
+
+    filesystem
+        .write_file_path(b"/etc/timezone", &timezone[..timezone_len])
+        .map_err(|_| InstallError::SystemFilesWriteFailed)?;
+    crate::rtc::set_timezone_minutes(timezone_minutes);
+
     filesystem
         .ensure_directory_path(b"/home")
         .map_err(|_| InstallError::AccountsWriteFailed)?;
@@ -675,7 +688,7 @@ pub fn install_with_format(
         .map_err(|_| InstallError::SystemFilesWriteFailed)?;
 
     // Базовый пакет perfix: установленная система сразу знает, что ядро
-    // /perfix.elf принадлежит пакету perfix 0.2.9 от Densikasrv.
+    // /perfix.elf принадлежит пакету perfix 0.3.0 от Densikasrv.
     filesystem
         .ensure_directory_path(PERFIX_PACKAGE_DIR)
         .map_err(|_| InstallError::SystemFilesWriteFailed)?;
@@ -906,7 +919,51 @@ pub fn shell_command(argument: &[u8], row: usize) -> usize {
         return 1;
     };
 
-    let base = row + credentials.rows;
+    let mut base = row + credentials.rows;
+
+    // Часовой пояс: Enter оставляет текущий, иначе GMT+3 / GMT+3:30.
+    let mut zone_prompt = [b' '; 80];
+    let mut prompt_len = 0usize;
+
+    for &byte in b"Time zone [" {
+        zone_prompt[prompt_len] = byte;
+        prompt_len += 1;
+    }
+
+    prompt_len += crate::rtc::format_timezone(
+        crate::rtc::timezone_minutes(),
+        &mut zone_prompt[prompt_len..],
+    );
+
+    for &byte in b"] (Enter for current): " {
+        zone_prompt[prompt_len] = byte;
+        prompt_len += 1;
+    }
+
+    let timezone_minutes;
+
+    loop {
+        let mut zone_text = [0u8; 24];
+        let zone_len = crate::auth::read_line(
+            &zone_prompt[..prompt_len],
+            false,
+            &mut zone_text,
+            &mut base,
+        );
+
+        if zone_len == 0 {
+            timezone_minutes = crate::rtc::timezone_minutes();
+            break;
+        }
+
+        if let Some(minutes) = crate::rtc::parse_timezone(&zone_text[..zone_len]) {
+            timezone_minutes = minutes;
+            break;
+        }
+
+        crate::vga::print_at(base, 0, b"Use GMT+3 or GMT+3:30.");
+        base += 1;
+    }
 
     if format {
         crate::vga::print_at(base, 0, b"Formatting partition and installing Perfix...");
@@ -920,6 +977,7 @@ pub fn shell_command(argument: &[u8], row: usize) -> usize {
         &credentials.username[..credentials.username_len],
         &credentials.password[..credentials.password_len],
         &credentials.super_password[..credentials.super_password_len],
+        timezone_minutes,
     ) {
         Ok(()) => {
             crate::vga::print_at(
@@ -932,12 +990,12 @@ pub fn shell_command(argument: &[u8], row: usize) -> usize {
                 },
             );
             crate::vga::print_at(base + 2, 0, b"Reboot the computer to start Perfix");
-            credentials.rows + 3
+            base.saturating_sub(row) + 3
         }
         Err(error) => {
             crate::vga::print_at(base + 1, 0, b"Install failed: ");
             crate::vga::print_at(base + 1, 15, error.message());
-            credentials.rows + 2
+            base.saturating_sub(row) + 2
         }
     }
 }

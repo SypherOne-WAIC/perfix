@@ -104,6 +104,26 @@ impl pdesk::Platform for KernelPlatform {
         crate::auth::login_required()
     }
 
+    fn login_required(&mut self) -> bool {
+        crate::auth::login_required()
+    }
+
+    fn authenticate(&mut self, login: &[u8], password: &[u8]) -> bool {
+        if !crate::auth::authenticate(login, password) {
+            return false;
+        }
+
+        // pdesk запускается до текстовой оболочки, поэтому домашний
+        // каталог нужно задать сразу после графического входа.
+        let home = crate::auth::home();
+
+        if !home.is_empty() {
+            shell::set_initial_directory(home);
+        }
+
+        true
+    }
+
     fn run_elevated_command(
         &mut self,
         command: &[u8],
@@ -233,6 +253,7 @@ impl pdesk::Platform for KernelPlatform {
         username: &[u8],
         password: &[u8],
         super_password: &[u8],
+        timezone_minutes: i32,
     ) -> Result<(), &'static [u8]> {
         crate::installer::install_with_format(
             partition_number as usize,
@@ -240,6 +261,7 @@ impl pdesk::Platform for KernelPlatform {
             username,
             password,
             super_password,
+            timezone_minutes,
         )
         .map_err(|error| error.message())
     }
@@ -248,11 +270,45 @@ impl pdesk::Platform for KernelPlatform {
         crate::installer::available()
     }
 
+    fn timezone_minutes(&mut self) -> i32 {
+        crate::rtc::timezone_minutes()
+    }
+
+    fn timezone_saved(&mut self) -> bool {
+        crate::rtc::timezone_loaded()
+    }
+
+    fn set_timezone_minutes(&mut self, minutes: i32) -> bool {
+        crate::rtc::set_timezone_minutes(minutes);
+        crate::rtc::persist_timezone(minutes)
+    }
+
+    fn system_info(&mut self, out: &mut [u8]) -> usize {
+        crate::fetch::summary(out)
+    }
+
     fn home_dir(&mut self, out: &mut [u8]) -> usize {
         let home = crate::auth::home();
         let copy = home.len().min(out.len());
         out[..copy].copy_from_slice(&home[..copy]);
         copy
+    }
+
+    fn file_size(&mut self, name: &[u8]) -> Result<u64, &'static [u8]> {
+        crate::tedit::binary_size(name)
+    }
+
+    fn read_file_range(
+        &mut self,
+        name: &[u8],
+        offset: u64,
+        out: &mut [u8],
+    ) -> Result<usize, &'static [u8]> {
+        crate::tedit::read_binary(name, offset, out)
+    }
+
+    fn allocate_buffer(&mut self, size: usize) -> Option<&'static mut [u8]> {
+        crate::arena::allocate(size, 4)
     }
 
     fn load_text_file(
@@ -395,7 +451,11 @@ pub fn run() -> Result<(), &'static [u8]> {
     mouse::set_bounds(vga::pixel_width(), vga::pixel_height());
 
     let mut platform = KernelPlatform;
+    // Буферы фотографий берутся из арены и освобождаются при выходе,
+    // чтобы не отнимать память у программ из консольной оболочки.
+    let mark = crate::arena::mark();
     pdesk::run(&mut platform);
+    crate::arena::release(mark);
 
     // Возвращаем консоль в согласованное состояние: pdesk рисовал прямо
     // во фреймбуфере, а буфер консоли об этом ничего не знает.
