@@ -50,7 +50,7 @@ Perfix использует собственную конфигурацию це
 Клонируйте репозиторий:
 
 ```bash
-git clone https://github.com/Densikasrv/perfix
+git clone https://github.com/SypherOne-WAIC/perfix
 cd perfix
 ```
 
