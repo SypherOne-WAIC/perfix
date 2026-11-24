@@ -46,6 +46,10 @@ impl pdesk::Platform for KernelPlatform {
         vga::write_rect(x, y, width, height, data);
     }
 
+    fn present(&mut self) {
+        vga::gui_present();
+    }
+
     fn read_key(&mut self) -> Option<pdesk::Key> {
         loop {
             match keyboard::read_key() {
@@ -454,7 +458,31 @@ pub fn run() -> Result<(), &'static [u8]> {
     // Буферы фотографий берутся из арены и освобождаются при выходе,
     // чтобы не отнимать память у программ из консольной оболочки.
     let mark = crate::arena::mark();
+
+    // Теневой буфер кадра: pdesk рисует в память, а на экран кадр
+    // попадает целиком. Без него видны промежуточные стадии отрисовки
+    // окна — именно это и выглядело как мерцание. Если памяти не хватает,
+    // оболочка продолжает работать с прямой отрисовкой.
+    let width = vga::pixel_width();
+    let height = vga::pixel_height();
+    let shadow_size = width
+        .checked_mul(height)
+        .and_then(|pixels| pixels.checked_mul(4));
+
+    let mut shadow_active = false;
+
+    if let Some(size) = shadow_size {
+        if let Some(buffer) = crate::arena::allocate(size, 4) {
+            shadow_active = vga::gui_shadow_begin(width, height, buffer);
+        }
+    }
+
     pdesk::run(&mut platform);
+
+    if shadow_active {
+        vga::gui_shadow_end();
+    }
+
     crate::arena::release(mark);
 
     // Возвращаем консоль в согласованное состояние: pdesk рисовал прямо

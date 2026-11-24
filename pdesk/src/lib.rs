@@ -331,6 +331,12 @@ pub trait Platform {
     /// Возвращает прямоугольник экрана из буфера [`Platform::read_rect`].
     fn write_rect(&mut self, x: i32, y: i32, width: i32, height: i32, data: &[u32]);
 
+    /// Показывает подготовленный кадр на экране.
+    ///
+    /// Платформа может рисовать в теневой буфер и переносить его сюда
+    /// целиком, чтобы на экран не попадали промежуточные состояния окон.
+    fn present(&mut self) {}
+
     /// Следующее нажатие клавиши, если оно есть.
     fn read_key(&mut self) -> Option<Key>;
 
@@ -1288,6 +1294,7 @@ impl Desktop {
         }
 
         self.cursor.draw(platform);
+        platform.present();
     }
 
     /// Показывает окно приложения и делает его активным.
@@ -2375,6 +2382,7 @@ pub fn run(platform: &mut dyn Platform) -> ExitReason {
 
     desktop.paint_all(platform);
     desktop.cursor.draw(platform);
+    platform.present();
 
     loop {
         let mut repaint = Repaint::None;

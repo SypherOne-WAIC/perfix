@@ -46,6 +46,8 @@ pub enum Icon {
     Browser,
     /// Файловый менеджер.
     Files,
+    /// Просмотрщик изображений.
+    Pview,
     /// Тетрис.
     Tetris,
     /// Змейка.
@@ -122,10 +124,11 @@ impl Dock {
             1 => Icon::Terminal,
             2 => Icon::Browser,
             3 => Icon::Files,
-            4 => Icon::Tetris,
-            5 => Icon::Snake,
-            6 => Icon::Editor,
-            7 => Icon::Preferences,
+            4 => Icon::Pview,
+            5 => Icon::Tetris,
+            6 => Icon::Snake,
+            7 => Icon::Editor,
+            8 => Icon::Preferences,
             _ => Icon::Installer,
         }
     }
@@ -236,6 +239,7 @@ fn paint_icon(platform: &mut dyn Platform, icon: Icon, rect: Rect, highlighted: 
         Icon::Terminal => paint_terminal(platform, rect),
         Icon::Browser => paint_browser(platform, rect),
         Icon::Files => paint_files_icon(platform, rect),
+        Icon::Pview => paint_pview(platform, rect),
         Icon::Tetris => paint_tetris(platform, rect),
         Icon::Snake => paint_snake(platform, rect),
         Icon::Editor => paint_editor(platform, rect),
@@ -293,6 +297,25 @@ fn paint_files_icon(platform: &mut dyn Platform, rect: Rect) {
     platform.fill_rect(x + 12, y + 12, 12, 6, 0x00e0b040);
     platform.draw_rect(x + 10, y + 16, 28, 20, 0x00a07820);
     platform.fill_rect(x + 14, y + 22, 20, 2, 0x00a07820);
+}
+
+/// Иконка просмотрщика: пейзаж в синей рамке — небо, солнце и горы.
+fn paint_pview(platform: &mut dyn Platform, rect: Rect) {
+    let x = rect.x;
+    let y = rect.y;
+
+    // Рамка картины и небо.
+    platform.fill_rect(x + 9, y + 10, 30, 28, 0x00183860);
+    platform.draw_rect(x + 9, y + 10, 30, 28, 0x0030a0e0);
+
+    // Солнце.
+    platform.fill_rect(x + 28, y + 14, 6, 6, 0x00f0d020);
+
+    // Горы: широкая зелёная вершина и склон справа.
+    platform.fill_rect(x + 12, y + 31, 24, 5, 0x0040d040);
+    platform.fill_rect(x + 14, y + 27, 12, 5, 0x0090d020);
+    platform.fill_rect(x + 18, y + 23, 5, 5, 0x00b0e060);
+    platform.fill_rect(x + 26, y + 28, 8, 8, 0x0030a040);
 }
 
 /// Иконка тетриса: несколько цветных блоков.

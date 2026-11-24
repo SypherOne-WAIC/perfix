@@ -125,6 +125,7 @@ pub fn run(platform: &mut dyn Platform) -> bool {
     loop {
         if state.dirty {
             paint(platform, &state);
+            platform.present();
             state.dirty = false;
         }
 

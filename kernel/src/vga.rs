@@ -59,6 +59,19 @@ static mut GREEN_POSITION: u8 = 8;
 static mut GREEN_SIZE: u8 = 8;
 static mut BLUE_POSITION: u8 = 0;
 static mut BLUE_SIZE: u8 = 8;
+/// Теневой буфер pdesk: цвет 0x00RRGGBB на пиксель.
+///
+/// Пока он активен, все примитивы пишут сюда, а не в видеопамять.
+/// Готовый кадр переносится на экран одной операцией [`gui_present`],
+/// поэтому промежуточные стадии отрисовки окна не видны.
+static mut GUI_SHADOW: *mut u32 = core::ptr::null_mut();
+static mut GUI_SHADOW_WIDTH: usize = 0;
+static mut GUI_SHADOW_HEIGHT: usize = 0;
+/// Границы изменённой области теневого буфера (правая и нижняя не включены).
+static mut GUI_DIRTY_X0: usize = usize::MAX;
+static mut GUI_DIRTY_Y0: usize = usize::MAX;
+static mut GUI_DIRTY_X1: usize = 0;
+static mut GUI_DIRTY_Y1: usize = 0;
 static mut CURSOR: Option<(usize, usize)> = None;
 static mut CONSOLE: [u8; MAX_WIDTH * MAX_HEIGHT * 2] =
     [0; MAX_WIDTH * MAX_HEIGHT * 2];
@@ -326,6 +339,14 @@ fn store_pixel_raw(framebuffer: *mut u8, offset: usize, value: u32) {
 }
 
 fn fb_pixel(x: usize, y: usize, color: u32) {
+    if gui_shadow_active() {
+        let width = unsafe { GUI_SHADOW_WIDTH };
+        let shadow = unsafe { GUI_SHADOW };
+        unsafe { shadow.add(y * width + x).write_volatile(color) };
+        gui_mark_dirty(x, y, x + 1, y + 1);
+        return;
+    }
+
     let pitch = unsafe { PITCH };
     let framebuffer = unsafe { FRAMEBUFFER };
 
@@ -865,6 +886,139 @@ pub fn pixel_height() -> usize {
     unsafe { PIXEL_HEIGHT }
 }
 
+/// Включает теневой буфер для отрисовки pdesk.
+///
+/// `buffer` должен вмещать `width * height` значений `u32`. Возвращает
+/// `false`, если размеры некорректны или памяти недостаточно; в этом
+/// случае оболочка продолжит рисовать напрямую во фреймбуфер.
+pub fn gui_shadow_begin(width: usize, height: usize, buffer: &'static mut [u8]) -> bool {
+    if mode() != Mode::Framebuffer || width == 0 || height == 0 {
+        return false;
+    }
+
+    let Some(size) = width.checked_mul(height).and_then(|pixels| pixels.checked_mul(4)) else {
+        return false;
+    };
+
+    if buffer.len() < size {
+        return false;
+    }
+
+    unsafe {
+        GUI_SHADOW = buffer.as_mut_ptr() as *mut u32;
+        GUI_SHADOW_WIDTH = width;
+        GUI_SHADOW_HEIGHT = height;
+        GUI_DIRTY_X0 = usize::MAX;
+        GUI_DIRTY_Y0 = usize::MAX;
+        GUI_DIRTY_X1 = 0;
+        GUI_DIRTY_Y1 = 0;
+    }
+
+    true
+}
+
+/// Выключает теневой буфер: дальнейшая отрисовка идёт напрямую.
+pub fn gui_shadow_end() {
+    unsafe {
+        GUI_SHADOW = core::ptr::null_mut();
+        GUI_SHADOW_WIDTH = 0;
+        GUI_SHADOW_HEIGHT = 0;
+    }
+}
+
+fn gui_shadow_active() -> bool {
+    unsafe { !GUI_SHADOW.is_null() }
+}
+
+/// Расширяет изменённую область теневым буфером.
+fn gui_mark_dirty(x0: usize, y0: usize, x1: usize, y1: usize) {
+    unsafe {
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+
+        if x0 < GUI_DIRTY_X0 {
+            GUI_DIRTY_X0 = x0;
+        }
+
+        if y0 < GUI_DIRTY_Y0 {
+            GUI_DIRTY_Y0 = y0;
+        }
+
+        if x1 > GUI_DIRTY_X1 {
+            GUI_DIRTY_X1 = x1;
+        }
+
+        if y1 > GUI_DIRTY_Y1 {
+            GUI_DIRTY_Y1 = y1;
+        }
+    }
+}
+
+/// Переносит изменённую часть теневого буфера во фреймбуфер.
+///
+/// Вызывается один раз после завершения кадра. Именно это убирает
+/// мерцание: на экран никогда не попадают промежуточные состояния окна.
+pub fn gui_present() {
+    if !gui_shadow_active() || mode() != Mode::Framebuffer {
+        return;
+    }
+
+    let framebuffer = unsafe { FRAMEBUFFER };
+
+    if framebuffer.is_null() {
+        return;
+    }
+
+    let (x0, y0, x1, y1) = unsafe { (GUI_DIRTY_X0, GUI_DIRTY_Y0, GUI_DIRTY_X1, GUI_DIRTY_Y1) };
+
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+
+    let shadow = unsafe { GUI_SHADOW };
+    let shadow_width = unsafe { GUI_SHADOW_WIDTH };
+    let pitch = unsafe { PITCH };
+    let pixel_bytes = unsafe { PIXEL_BYTES };
+    let direct = match unsafe { PIXEL_BYTES } {
+        4 => unsafe {
+            RED_POSITION == 16
+                && RED_SIZE == 8
+                && GREEN_POSITION == 8
+                && GREEN_SIZE == 8
+                && BLUE_POSITION == 0
+                && BLUE_SIZE == 8
+        },
+        _ => false,
+    };
+
+    for row in y0..y1 {
+        let source = unsafe { shadow.add(row * shadow_width + x0) };
+        let destination = unsafe { framebuffer.add(row * pitch + x0 * pixel_bytes) };
+
+        if direct {
+            // Совпадающий 32-битный формат: строка копируется как есть.
+            copy_bytes(source as usize, destination as usize, (x1 - x0) * 4);
+        } else {
+            for column in x0..x1 {
+                let color = unsafe { source.add(column - x0).read_volatile() };
+                store_pixel_raw(
+                    destination,
+                    (column - x0) * pixel_bytes,
+                    pack_color(color),
+                );
+            }
+        }
+    }
+
+    unsafe {
+        GUI_DIRTY_X0 = usize::MAX;
+        GUI_DIRTY_Y0 = usize::MAX;
+        GUI_DIRTY_X1 = 0;
+        GUI_DIRTY_Y1 = 0;
+    }
+}
+
 /// Глубина цвета framebuffer в битах (0 в текстовом режиме).
 pub fn bits_per_pixel() -> usize {
     if mode() == Mode::Framebuffer {
@@ -910,6 +1064,12 @@ pub fn put_pixel(x: i32, y: i32, color: u32) {
 pub fn get_pixel(x: i32, y: i32) -> u32 {
     if clip_rect(x, y, 1, 1).is_none() {
         return 0;
+    }
+
+    if gui_shadow_active() {
+        let width = unsafe { GUI_SHADOW_WIDTH };
+        let shadow = unsafe { GUI_SHADOW };
+        return unsafe { shadow.add(y as usize * width + x as usize).read_volatile() };
     }
 
     let pitch = unsafe { PITCH };
@@ -1043,6 +1203,15 @@ fn fb_span(x: i32, y: i32, width: i32, color: u32) {
         return;
     }
 
+    if gui_shadow_active() {
+        let width = unsafe { GUI_SHADOW_WIDTH };
+        let shadow = unsafe { GUI_SHADOW };
+
+        unsafe { fill_dwords(shadow.add(y as usize * width + x0) as usize, x1 - x0, color) };
+        gui_mark_dirty(x0, y as usize, x1, y as usize + 1);
+        return;
+    }
+
     let pitch = unsafe { PITCH };
     let framebuffer = unsafe { FRAMEBUFFER };
 
@@ -1092,6 +1261,26 @@ pub fn read_rect(x: i32, y: i32, width: i32, height: i32, out: &mut [u32]) {
     let stride = width as usize;
 
     if out.len() < stride * height as usize {
+        return;
+    }
+
+    if gui_shadow_active() {
+        let width = unsafe { GUI_SHADOW_WIDTH };
+        let shadow = unsafe { GUI_SHADOW };
+
+        for row in y0..y1 {
+            let source = unsafe { shadow.add(row as usize * width + x0 as usize) };
+            let destination = out
+                .as_mut_ptr()
+                .wrapping_add((row - y) as usize * stride + (x0 - x) as usize);
+
+            copy_bytes(
+                source as usize,
+                destination as usize,
+                (x1 - x0) as usize * 4,
+            );
+        }
+
         return;
     }
 
@@ -1157,6 +1346,25 @@ pub fn write_rect(x: i32, y: i32, width: i32, height: i32, data: &[u32]) {
         return;
     }
 
+    if gui_shadow_active() {
+        let shadow_width = unsafe { GUI_SHADOW_WIDTH };
+        let shadow = unsafe { GUI_SHADOW };
+
+        for row in y0..y1 {
+            let source = data
+                .as_ptr()
+                .wrapping_add((row - y) as usize * stride + (x0 - x) as usize) as usize;
+            let destination = unsafe {
+                shadow.add(row as usize * shadow_width + x0 as usize)
+            } as usize;
+
+            copy_bytes(source, destination, (x1 - x0) as usize * 4);
+        }
+
+        gui_mark_dirty(x0 as usize, y0 as usize, x1 as usize, y1 as usize);
+        return;
+    }
+
     let pitch = unsafe { PITCH };
     let framebuffer = unsafe { FRAMEBUFFER };
 
@@ -1201,6 +1409,20 @@ pub fn draw_glyph(x: i32, y: i32, byte: u8, foreground: u32, background: u32) {
     let glyph = &font_8x16::GLYPHS[byte as usize];
     let screen_width = pixel_width() as i32;
     let screen_height = pixel_height() as i32;
+
+    if gui_shadow_active() {
+        draw_glyph_shadow(
+            x,
+            y,
+            glyph,
+            foreground,
+            background,
+            screen_width,
+            screen_height,
+        );
+        return;
+    }
+
     let framebuffer = unsafe { FRAMEBUFFER };
     let pitch = unsafe { PITCH };
     let pixel_bytes = unsafe { PIXEL_BYTES };
@@ -1289,6 +1511,45 @@ pub fn draw_glyph(x: i32, y: i32, byte: u8, foreground: u32, background: u32) {
             }
         }
     }
+}
+
+/// Рисует глиф в теневой буфер (цвета уже в формате 0x00RRGGBB).
+fn draw_glyph_shadow(
+    x: i32,
+    y: i32,
+    glyph: &[u8],
+    foreground: u32,
+    background: u32,
+    screen_width: i32,
+    screen_height: i32,
+) {
+    let shadow_width = unsafe { GUI_SHADOW_WIDTH };
+    let shadow = unsafe { GUI_SHADOW };
+    let x0 = x.max(0);
+    let y0 = y.max(0);
+    let x1 = (x + GLYPH_WIDTH as i32).min(screen_width);
+    let y1 = (y + GLYPH_HEIGHT as i32).min(screen_height);
+
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+
+    for row in y0..y1 {
+        let bits = glyph
+            .get((row - y) as usize)
+            .copied()
+            .unwrap_or(0);
+
+        for column in x0..x1 {
+            let on = bits & (0x80 >> (column - x)) != 0;
+            let color = if on { foreground } else { background };
+            let offset = row as usize * shadow_width + column as usize;
+
+            unsafe { shadow.add(offset).write_volatile(color) };
+        }
+    }
+
+    gui_mark_dirty(x0 as usize, y0 as usize, x1 as usize, y1 as usize);
 }
 
 

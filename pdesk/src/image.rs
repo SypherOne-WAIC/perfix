@@ -5,8 +5,9 @@
 //! большая фотография не требует буфера на весь файл.
 //!
 //! Поддерживаются PNG (8/16 бит, RGB, RGBA, grayscale, palette,
-//! без interlace) и BMP (24/32 бита, 8-битная палитра, 16-битный
-//! RGB555; без сжатия).
+//! прозрачность alpha/tRNS, interlace Adam7) и BMP (1/4/8-битная
+//! палитра, 16-битный RGB555 и BI_BITFIELDS/RGB565, 24/32 бита;
+//! без RLE-сжатия).
 
 use crate::Platform;
 
@@ -91,6 +92,19 @@ impl Surface {
     fn pixels_mut(&mut self) -> &mut [u16] {
         let length = (self.width as usize * self.height as usize).min(self.data.len());
         &mut self.data[..length]
+    }
+
+    /// Записывает пиксель, если координаты попадают в поверхность.
+    fn set_pixel(&mut self, x: u32, y: u32, color: u16) {
+        if x >= self.width || y >= self.height {
+            return;
+        }
+
+        let index = y as usize * self.width as usize + x as usize;
+
+        if let Some(pixel) = self.data.get_mut(index) {
+            *pixel = color;
+        }
     }
 }
 
@@ -365,6 +379,11 @@ impl<'a> FileInput<'a> {
         self.length.saturating_sub(self.position)
     }
 
+    /// Абсолютная позиция в файле следующего байта.
+    fn position(&self) -> u64 {
+        self.offset - self.available() as u64
+    }
+
     fn refill(&mut self) -> Result<(), &'static [u8]> {
         if self.offset >= self.size {
             self.position = 0;
@@ -430,6 +449,12 @@ fn read_u32_be(input: &mut dyn Input) -> Result<u32, &'static [u8]> {
     Ok(u32::from_be_bytes(bytes))
 }
 
+fn read_u32_le(input: &mut dyn Input) -> Result<u32, &'static [u8]> {
+    let mut bytes = [0u8; 4];
+    input.read_exact(&mut bytes)?;
+    Ok(u32::from_le_bytes(bytes))
+}
+
 // ---------------------------------------------------------------------------
 // PNG
 // ---------------------------------------------------------------------------
@@ -441,8 +466,15 @@ struct PngHeader {
     height: u32,
     depth: u8,
     color: u8,
+    interlaced: bool,
     palette: [u8; 768],
     palette_len: usize,
+    /// Прозрачность индексов палитры из чанка tRNS.
+    transparency: [u8; 256],
+    transparency_len: usize,
+    /// Цветовой ключ tRNS для grayscale/RGB (сырые значения сэмплов).
+    transparent_key: [u16; 3],
+    has_transparent_key: bool,
 }
 
 impl PngHeader {
@@ -477,6 +509,8 @@ struct PngInput<'a> {
     file: FileInput<'a>,
     remaining: u32,
     started: bool,
+    /// Буфер исходного размера для чересстрочного PNG.
+    source: Option<Surface>,
 }
 
 impl<'a> PngInput<'a> {
@@ -484,6 +518,43 @@ impl<'a> PngInput<'a> {
         platform: &'a mut dyn Platform,
         name: &'a [u8],
     ) -> Result<(Self, PngHeader), &'static [u8]> {
+        let (header, idat_offset, idat_length) = read_png_header(platform, name)?;
+
+        // Для Adam7 нужен полный буфер исходного размера: проходы идут
+        // не в порядке строк, поэтому собрать изображение построчно
+        // без такого буфера нельзя. Выделяем его, пока файл ещё не
+        // занял `platform`.
+        let source = if header.interlaced {
+            Some(
+                Surface::allocate(platform, header.width, header.height)
+                    .ok_or(&b"not enough memory for interlaced PNG"[..])?,
+            )
+        } else {
+            None
+        };
+
+        let mut file = FileInput::new(platform, name)?;
+        file.skip(idat_offset)?;
+
+        Ok((
+            Self {
+                file,
+                remaining: idat_length,
+                // Заголовок IDAT уже прочитан: при переходе к
+                // следующему чанку нужно пропустить его CRC.
+                started: true,
+                source,
+            },
+            header,
+        ))
+    }
+}
+
+/// Читает IHDR/tRNS/PLTE и возвращает смещение и длину первого IDAT.
+fn read_png_header(
+    platform: &mut dyn Platform,
+    name: &[u8],
+) -> Result<(PngHeader, u64, u32), &'static [u8]> {
         let mut file = FileInput::new(platform, name)?;
         let mut signature = [0u8; 8];
         file.read_exact(&mut signature)?;
@@ -497,8 +568,13 @@ impl<'a> PngInput<'a> {
             height: 0,
             depth: 0,
             color: 0,
+            interlaced: false,
             palette: [0; 768],
             palette_len: 0,
+            transparency: [0; 256],
+            transparency_len: 0,
+            transparent_key: [0; 3],
+            has_transparent_key: false,
         };
         let mut have_header = false;
 
@@ -523,9 +599,11 @@ impl<'a> PngInput<'a> {
                 header.depth = data[8];
                 header.color = data[9];
 
-                if data[10] != 0 || data[11] != 0 || data[12] != 0 {
-                    return Err(b"unsupported PNG (interlaced or compressed header)");
+                if data[10] != 0 || data[11] != 0 || data[12] > 1 {
+                    return Err(b"unsupported PNG (compressed header)");
                 }
+
+                header.interlaced = data[12] == 1;
 
                 let valid = matches!(
                     (header.color, header.depth),
@@ -547,26 +625,43 @@ impl<'a> PngInput<'a> {
                 file.read_exact(&mut header.palette[..count])?;
                 header.palette_len = count / 3;
                 file.skip(length as u64 - count as u64 + 4)?;
+            } else if &kind == b"tRNS" {
+                if header.color == 3 {
+                    let count = length.min(256) as usize;
+                    file.read_exact(&mut header.transparency[..count])?;
+                    header.transparency_len = count;
+                    file.skip(length as u64 - count as u64 + 4)?;
+                } else if header.color == 0 && length >= 2 {
+                    let mut key = [0u8; 2];
+                    file.read_exact(&mut key)?;
+                    header.transparent_key[0] = u16::from_be_bytes(key);
+                    header.has_transparent_key = true;
+                    file.skip(length as u64 - 2 + 4)?;
+                } else if header.color == 2 && length >= 6 {
+                    let mut key = [0u8; 6];
+                    file.read_exact(&mut key)?;
+                    header.transparent_key = [
+                        u16::from_be_bytes([key[0], key[1]]),
+                        u16::from_be_bytes([key[2], key[3]]),
+                        u16::from_be_bytes([key[4], key[5]]),
+                    ];
+                    header.has_transparent_key = true;
+                    file.skip(length as u64 - 6 + 4)?;
+                } else {
+                    file.skip(length as u64 + 4)?;
+                }
             } else if &kind == b"IDAT" {
                 if !have_header {
                     return Err(b"corrupted PNG (no header)");
                 }
 
-                return Ok((
-                    Self {
-                        file,
-                        remaining: length,
-                        started: false,
-                    },
-                    header,
-                ));
+                return Ok((header, file.position(), length));
             } else if &kind == b"IEND" {
                 return Err(b"PNG has no image data");
             } else {
                 file.skip(length as u64 + 4)?;
             }
         }
-    }
 }
 
 impl Input for PngInput<'_> {
@@ -574,6 +669,7 @@ impl Input for PngInput<'_> {
         if self.remaining == 0 {
             if self.started {
                 self.file.skip(4)?;
+                self.started = false;
             }
 
             loop {
@@ -588,6 +684,11 @@ impl Input for PngInput<'_> {
                     if length > 0 {
                         break;
                     }
+
+                    // Пустой IDAT допустим по спецификации: пропускаем
+                    // его CRC и сразу читаем следующий чанк.
+                    self.file.skip(4)?;
+                    self.started = false;
                 } else if &kind == b"IEND" {
                     return Err(b"unexpected end of PNG data");
                 } else {
@@ -622,6 +723,14 @@ fn decode_png(
     let (mut png, header) = PngInput::new(platform, name)?;
     let row_bytes = header.row_bytes()?;
     validate_size(header.width, header.height, row_bytes)?;
+
+    if header.interlaced {
+        let source = match png.source.take() {
+            Some(source) => source,
+            None => return Err(b"not enough memory for interlaced PNG"),
+        };
+        return decode_png_interlaced(&mut png, &header, surface, scale, source);
+    }
 
     let (current, previous) = row_buffers();
     let current = &mut current[..row_bytes];
@@ -688,6 +797,121 @@ fn decode_png(
     Ok(())
 }
 
+/// Размер прохода Adam7 по одной оси.
+fn pass_size(total: u32, start: u32, step: u32) -> u32 {
+    if total <= start {
+        0
+    } else {
+        (total - start).div_ceil(step)
+    }
+}
+
+/// Число байт строки прохода Adam7.
+fn pass_row_bytes(header: &PngHeader, width: u32) -> usize {
+    (width as usize * header.channels() * header.depth as usize).div_ceil(8)
+}
+
+/// Декодирует чересстрочный PNG (Adam7).
+///
+/// Проходы идут не по строкам экрана, поэтому сначала изображение
+/// собирается в полный буфер исходного размера, а затем масштабируется
+/// в целевую поверхность. Для очень больших картинок памяти может не
+/// хватить — тогда возвращается понятная ошибка.
+fn decode_png_interlaced(
+    png: &mut PngInput<'_>,
+    header: &PngHeader,
+    surface: &mut Surface,
+    scale: Scale,
+    mut source: Surface,
+) -> Result<(), &'static [u8]> {
+    const PASSES: [(u32, u32, u32, u32); 7] = [
+        (0, 0, 8, 8),
+        (4, 0, 8, 8),
+        (0, 4, 4, 8),
+        (2, 0, 4, 4),
+        (0, 2, 2, 4),
+        (1, 0, 2, 2),
+        (0, 1, 1, 2),
+    ];
+
+    let mut deflate = Deflate::new(png)?;
+    let filter_bytes = header.filter_bytes().max(1);
+
+    for (x_start, y_start, x_step, y_step) in PASSES {
+        let pass_width = pass_size(header.width, x_start, x_step);
+        let pass_height = pass_size(header.height, y_start, y_step);
+
+        if pass_width == 0 || pass_height == 0 {
+            continue;
+        }
+
+        let row_bytes = pass_row_bytes(header, pass_width);
+
+        if row_bytes == 0 || row_bytes > MAX_ROW_BYTES {
+            return Err(b"image is too large");
+        }
+
+        let (current, previous) = row_buffers();
+        let current = &mut current[..row_bytes];
+        let previous = &mut previous[..row_bytes];
+        previous.fill(0);
+
+        for row_index in 0..pass_height {
+            let filter = deflate.next_byte()?;
+
+            for byte in current.iter_mut() {
+                *byte = deflate.next_byte()?;
+            }
+
+            unfilter(current, previous, filter, filter_bytes);
+
+            let source_y = y_start + row_index * y_step;
+
+            for column in 0..pass_width {
+                let source_x = x_start + column * x_step;
+                let color = png_pixel(header, current, column);
+                source.set_pixel(source_x, source_y, color);
+            }
+
+            previous.copy_from_slice(current);
+        }
+    }
+
+    // Вписываем собранное изображение в целевую поверхность.
+    let (crop_x, crop_y, crop_width, crop_height) = crop_rect(
+        header.width,
+        header.height,
+        surface.width,
+        surface.height,
+        scale,
+    );
+    let source_width = source.width as usize;
+    let source_pixels = source.pixels();
+    let target_width = surface.width;
+    let target_height = surface.height;
+    let target_pixels = surface.pixels_mut();
+
+    for y in 0..target_height {
+        let source_y = crop_y + (y as u64 * crop_height as u64 / target_height as u64) as u32;
+        let target_row = y as usize * target_width as usize;
+
+        for x in 0..target_width {
+            let source_x =
+                crop_x + (x as u64 * crop_width as u64 / target_width as u64) as u32;
+            let color = source_pixels
+                .get(source_y as usize * source_width + source_x as usize)
+                .copied()
+                .unwrap_or(0);
+
+            if let Some(pixel) = target_pixels.get_mut(target_row + x as usize) {
+                *pixel = color;
+            }
+        }
+    }
+
+    Ok(())
+}
+
 fn paint_png_row(
     surface: &mut Surface,
     destination_row: u32,
@@ -714,50 +938,107 @@ fn png_pixel(header: &PngHeader, row: &[u8], x: u32) -> u16 {
     let depth = header.depth as usize;
     let channels = header.channels();
 
-    match header.color {
+    let (red, green, blue, alpha) = match header.color {
         0 => {
-            let value = sample_component(row, x, 0, channels, depth);
-            let gray = scale_sample(value, depth);
-            rgb565(gray, gray, gray)
+            let raw = sample_raw(row, x, 0, channels, depth);
+
+            if header.has_transparent_key && raw == header.transparent_key[0] as u32 {
+                (0, 0, 0, 0)
+            } else {
+                let value = sample_component(row, x, 0, channels, depth);
+                let gray = scale_sample(value, depth);
+                (gray, gray, gray, 255)
+            }
         }
         2 => {
-            let red = sample_component(row, x, 0, channels, depth);
-            let green = sample_component(row, x, 1, channels, depth);
-            let blue = sample_component(row, x, 2, channels, depth);
-            rgb565(
-                scale_sample(red, depth),
-                scale_sample(green, depth),
-                scale_sample(blue, depth),
-            )
+            let raw_red = sample_raw(row, x, 0, channels, depth);
+            let raw_green = sample_raw(row, x, 1, channels, depth);
+            let raw_blue = sample_raw(row, x, 2, channels, depth);
+
+            if header.has_transparent_key
+                && raw_red == header.transparent_key[0] as u32
+                && raw_green == header.transparent_key[1] as u32
+                && raw_blue == header.transparent_key[2] as u32
+            {
+                (0, 0, 0, 0)
+            } else {
+                let red = sample_component(row, x, 0, channels, depth);
+                let green = sample_component(row, x, 1, channels, depth);
+                let blue = sample_component(row, x, 2, channels, depth);
+                (
+                    scale_sample(red, depth),
+                    scale_sample(green, depth),
+                    scale_sample(blue, depth),
+                    255,
+                )
+            }
         }
         3 => {
             let index = packed_sample(row, x, depth) as usize;
 
             if index < header.palette_len {
-                rgb565(
+                let alpha = if index < header.transparency_len {
+                    header.transparency[index]
+                } else {
+                    255
+                };
+                (
                     header.palette[index * 3],
                     header.palette[index * 3 + 1],
                     header.palette[index * 3 + 2],
+                    alpha,
                 )
             } else {
-                0
+                (0, 0, 0, 0)
             }
         }
         4 => {
             let value = sample_component(row, x, 0, channels, depth);
             let gray = scale_sample(value, depth);
-            rgb565(gray, gray, gray)
+            let alpha = scale_sample(
+                sample_component(row, x, 1, channels, depth),
+                depth,
+            );
+            (gray, gray, gray, alpha)
         }
         _ => {
             let red = sample_component(row, x, 0, channels, depth);
             let green = sample_component(row, x, 1, channels, depth);
             let blue = sample_component(row, x, 2, channels, depth);
-            rgb565(
+            let alpha = scale_sample(
+                sample_component(row, x, 3, channels, depth),
+                depth,
+            );
+            (
                 scale_sample(red, depth),
                 scale_sample(green, depth),
                 scale_sample(blue, depth),
+                alpha,
             )
         }
+    };
+
+    // Прозрачные пиксели смешиваем с чёрным фоном pview и рабочего стола.
+    let red = (red as u16 * alpha as u16 / 255) as u8;
+    let green = (green as u16 * alpha as u16 / 255) as u8;
+    let blue = (blue as u16 * alpha as u16 / 255) as u8;
+    rgb565(red, green, blue)
+}
+
+/// Сырое значение сэмпла без приведения к 8 битам.
+fn sample_raw(row: &[u8], x: u32, channel: usize, channels: usize, depth: usize) -> u32 {
+    if depth < 8 {
+        return packed_sample(row, x, depth) as u32;
+    }
+
+    let index = x as usize * channels * (depth / 8) + channel * (depth / 8);
+
+    if depth == 16 {
+        let high = row.get(index).copied().unwrap_or(0) as u32;
+        let low = row.get(index + 1).copied().unwrap_or(0) as u32;
+        (high << 8) | low
+    } else {
+        row.get(index).copied().unwrap_or(0) as u32
     }
 }
 
@@ -1249,6 +1530,10 @@ struct BmpHeader {
     depth: u16,
     top_down: bool,
     row_bytes: usize,
+    /// Маски каналов для BI_BITFIELDS; 0 — использовать обычный порядок.
+    red_mask: u32,
+    green_mask: u32,
+    blue_mask: u32,
     palette: [u32; 256],
     palette_len: usize,
 }
@@ -1290,12 +1575,41 @@ fn read_bmp_header_from(input: &mut dyn Input) -> Result<BmpHeader, &'static [u8
     let compression = u32::from_le_bytes([dib[16], dib[17], dib[18], dib[19]]);
     let colors_used = u32::from_le_bytes([dib[32], dib[33], dib[34], dib[35]]);
 
-    if compression != 0 || width == 0 || height == 0 {
-        return Err(b"unsupported compressed BMP");
+    if width == 0 || height == 0 {
+        return Err(b"corrupted BMP size");
     }
 
-    if !matches!(depth, 8 | 16 | 24 | 32) {
+    if !matches!(depth, 1 | 4 | 8 | 16 | 24 | 32) {
         return Err(b"unsupported BMP color depth");
+    }
+
+    // BI_RGB (0) — обычный порядок; BI_BITFIELDS (3) и
+    // BI_ALPHABITFIELDS (6) задают маски каналов.
+    let mask_bytes = match compression {
+        0 => 0,
+        3 => 12,
+        6 => 16,
+        _ => return Err(b"unsupported compressed BMP"),
+    };
+
+    if mask_bytes > 0 && !matches!(depth, 16 | 32) {
+        return Err(b"unsupported BMP bitfields");
+    }
+
+    let mut red_mask = 0u32;
+    let mut green_mask = 0u32;
+    let mut blue_mask = 0u32;
+
+    if mask_bytes > 0 {
+        red_mask = read_u32_le(input)?;
+        green_mask = read_u32_le(input)?;
+        blue_mask = read_u32_le(input)?;
+
+        if mask_bytes == 16 {
+            // Альфа-маска пока не используется: прозрачность BMP
+            // трактуется как непрозрачный цвет, как и раньше.
+            let _ = read_u32_le(input)?;
+        }
     }
 
     let top_down = height < 0;
@@ -1307,8 +1621,12 @@ fn read_bmp_header_from(input: &mut dyn Input) -> Result<BmpHeader, &'static [u8
         return Err(b"image is too large");
     }
 
-    if dib_size > 40 {
-        input.skip(dib_size as u64 - 40)?;
+    // Маски входят либо в DIB-заголовок (V3+), либо идут сразу за
+    // 40-байтным BITMAPINFOHEADER.
+    let dib_consumed = 40 + mask_bytes as u64;
+
+    if dib_size as u64 > dib_consumed {
+        input.skip(dib_size as u64 - dib_consumed)?;
     }
 
     let mut palette = [0u32; 256];
@@ -1332,7 +1650,14 @@ fn read_bmp_header_from(input: &mut dyn Input) -> Result<BmpHeader, &'static [u8
         palette_len = count;
     }
 
-    let consumed = 14 + dib_size as u64 + palette_len as u64 * 4;
+    // У 40-байтного BITMAPINFOHEADER маски BI_BITFIELDS лежат уже за
+    // пределами DIB, поэтому их нужно учесть отдельно.
+    let external_masks = if dib_size <= 40 {
+        mask_bytes as u64
+    } else {
+        0
+    };
+    let consumed = 14 + dib_size as u64 + external_masks + palette_len as u64 * 4;
 
     if (data_offset as u64) < consumed {
         return Err(b"corrupted BMP palette offset");
@@ -1348,6 +1673,9 @@ fn read_bmp_header_from(input: &mut dyn Input) -> Result<BmpHeader, &'static [u8
         depth,
         top_down,
         row_bytes,
+        red_mask,
+        green_mask,
+        blue_mask,
         palette,
         palette_len,
     })
@@ -1450,31 +1778,42 @@ fn paint_bmp_row(
 
 fn bmp_pixel(header: &BmpHeader, row: &[u8], x: u32) -> u16 {
     match header.depth {
+        1 => {
+            let byte = row.get(x as usize / 8).copied().unwrap_or(0);
+            let index = ((byte >> (7 - x % 8)) & 1) as usize;
+            bmp_palette_color(header, index)
+        }
+        4 => {
+            let byte = row.get(x as usize / 2).copied().unwrap_or(0);
+            let shift = if x % 2 == 0 { 4 } else { 0 };
+            let index = ((byte >> shift) & 0x0f) as usize;
+            bmp_palette_color(header, index)
+        }
         8 => {
             let index = row.get(x as usize).copied().unwrap_or(0) as usize;
-
-            if index < header.palette_len {
-                let color = header.palette[index];
-                rgb565(
-                    ((color >> 16) & 0xff) as u8,
-                    ((color >> 8) & 0xff) as u8,
-                    (color & 0xff) as u8,
-                )
-            } else {
-                0
-            }
+            bmp_palette_color(header, index)
         }
         16 => {
             let index = x as usize * 2;
             let value = u16::from_le_bytes([
                 row.get(index).copied().unwrap_or(0),
                 row.get(index + 1).copied().unwrap_or(0),
-            ]);
-            rgb565(
-                (((value >> 10) & 0x1f) * 255 / 31) as u8,
-                (((value >> 5) & 0x3f) * 255 / 63) as u8,
-                ((value & 0x1f) * 255 / 31) as u8,
-            )
+            ]) as u32;
+
+            if header.red_mask != 0 || header.green_mask != 0 || header.blue_mask != 0 {
+                rgb565(
+                    extract_mask(value, header.red_mask),
+                    extract_mask(value, header.green_mask),
+                    extract_mask(value, header.blue_mask),
+                )
+            } else {
+                // BI_RGB на 16 битах задаёт RGB555 (по 5 бит на канал).
+                rgb565(
+                    (((value >> 10) & 0x1f) * 255 / 31) as u8,
+                    (((value >> 5) & 0x1f) * 255 / 31) as u8,
+                    ((value & 0x1f) * 255 / 31) as u8,
+                )
+            }
         }
         24 => {
             let index = x as usize * 3;
@@ -1486,11 +1825,57 @@ fn bmp_pixel(header: &BmpHeader, row: &[u8], x: u32) -> u16 {
         }
         _ => {
             let index = x as usize * 4;
-            rgb565(
-                row.get(index + 2).copied().unwrap_or(0),
-                row.get(index + 1).copied().unwrap_or(0),
-                row.get(index).copied().unwrap_or(0),
-            )
+
+            if header.red_mask != 0 || header.green_mask != 0 || header.blue_mask != 0 {
+                let value = u32::from_le_bytes([
+                    row.get(index).copied().unwrap_or(0),
+                    row.get(index + 1).copied().unwrap_or(0),
+                    row.get(index + 2).copied().unwrap_or(0),
+                    row.get(index + 3).copied().unwrap_or(0),
+                ]);
+                rgb565(
+                    extract_mask(value, header.red_mask),
+                    extract_mask(value, header.green_mask),
+                    extract_mask(value, header.blue_mask),
+                )
+            } else {
+                rgb565(
+                    row.get(index + 2).copied().unwrap_or(0),
+                    row.get(index + 1).copied().unwrap_or(0),
+                    row.get(index).copied().unwrap_or(0),
+                )
+            }
         }
     }
+}
+
+/// Цвет палитры BMP по индексу.
+fn bmp_palette_color(header: &BmpHeader, index: usize) -> u16 {
+    if index < header.palette_len {
+        let color = header.palette[index];
+        rgb565(
+            ((color >> 16) & 0xff) as u8,
+            ((color >> 8) & 0xff) as u8,
+            (color & 0xff) as u8,
+        )
+    } else {
+        0
+    }
+}
+
+/// Извлекает канал по маске BI_BITFIELDS и приводит его к 8 битам.
+fn extract_mask(value: u32, mask: u32) -> u8 {
+    if mask == 0 {
+        return 0;
+    }
+
+    let shift = mask.trailing_zeros();
+    let maximum = mask >> shift;
+
+    if maximum == 0 {
+        return 0;
+    }
+
+    let sample = (value & mask) >> shift;
+    ((sample * 255 / maximum) & 0xff) as u8
 }
