@@ -1,0 +1,538 @@
+//! Локализация pdesk.
+//!
+//! Все строки интерфейса собраны в одном каталоге [`Text`]. Приложение
+//! запрашивает строку через [`tr`], а текущий язык хранится здесь же.
+//! Добавление нового языка не требует изменять приложения: достаточно
+//! добавить столбец перевода в [`messages`] и вариант в [`Language`].
+//!
+//! Строки хранятся в CP866 — в этой кодировке работает шрифт оболочки.
+//! Исходники остаются в UTF-8: [`encode`] переводит их в CP866 на этапе
+//! компиляции, поэтому в коде можно писать обычный читаемый текст.
+
+/// Коды CP866 для букв, которых нет в стандартной таблице.
+///
+/// CP866 не содержит белорусских `І` и `і`; для них заняты два значка,
+/// которые в интерфейсе не используются (градус и точка).
+pub const CP866_BELARUSIAN_I: u8 = 0xf8;
+pub const CP866_BELARUSIAN_LOWER_I: u8 = 0xf9;
+const CP866_UNKNOWN: u8 = b'?';
+
+/// Поддерживаемые языки интерфейса.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Language {
+    En,
+    Ru,
+    Be,
+    /// Перфораторский — на этом этапе точная копия русского.
+    Pf,
+}
+
+impl Language {
+    /// Языки в порядке переключателя.
+    pub const ALL: [Language; 4] = [
+        Language::En,
+        Language::Ru,
+        Language::Be,
+        Language::Pf,
+    ];
+
+    /// Код языка для `/etc/locale`.
+    pub const fn code(self) -> &'static [u8] {
+        match self {
+            Language::En => b"en",
+            Language::Ru => b"ru",
+            Language::Be => b"be",
+            Language::Pf => b"pf",
+        }
+    }
+
+    /// Разбирает код из `/etc/locale`; всё неизвестное — английский.
+    pub fn from_code(code: &[u8]) -> Self {
+        match code {
+            b"ru" => Language::Ru,
+            b"be" => Language::Be,
+            b"pf" => Language::Pf,
+            _ => Language::En,
+        }
+    }
+
+    /// Язык по индексу в [`Language::ALL`].
+    pub fn from_index(index: usize) -> Self {
+        Self::ALL[index.min(Self::ALL.len() - 1)]
+    }
+}
+
+static mut CURRENT: Language = Language::En;
+
+/// Текущий язык интерфейса.
+pub fn language() -> Language {
+    unsafe { CURRENT }
+}
+
+/// Устанавливает язык интерфейса.
+pub fn set_language(language: Language) {
+    unsafe {
+        CURRENT = language;
+    }
+}
+
+/// Устанавливает язык по коду из `/etc/locale`.
+pub fn set_from_code(code: &[u8]) {
+    set_language(Language::from_code(code));
+}
+
+/// Следующий язык в переключателе.
+pub fn next_language() {
+    let index = match language() {
+        Language::En => 0,
+        Language::Ru => 1,
+        Language::Be => 2,
+        Language::Pf => 3,
+    };
+
+    set_language(Language::ALL[(index + 1) % Language::ALL.len()]);
+}
+
+/// Макрос каталога: одна запись содержит переводы всех языков.
+macro_rules! messages {
+    ($($variant:ident { en: $en:literal, ru: $ru:literal, be: $be:literal $(,)? }),* $(,)?) => {
+        /// Строка интерфейса.
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        pub enum Text {
+            $($variant),*
+        }
+
+        fn text_en(key: Text) -> &'static [u8] {
+            match key {
+                $(Text::$variant => loc!($en)),*
+            }
+        }
+
+        fn text_ru(key: Text) -> &'static [u8] {
+            match key {
+                $(Text::$variant => loc!($ru)),*
+            }
+        }
+
+        fn text_be(key: Text) -> &'static [u8] {
+            match key {
+                $(Text::$variant => loc!($be)),*
+            }
+        }
+    };
+}
+
+/// Строка на текущем языке.
+pub fn tr(key: Text) -> &'static [u8] {
+    match language() {
+        Language::En => text_en(key),
+        Language::Ru | Language::Pf => text_ru(key),
+        Language::Be => text_be(key),
+    }
+}
+
+/// Переводит сообщение ядра, если для него есть строка каталога.
+///
+/// Сообщения об ошибках приходят из ядра как готовый текст; здесь
+/// переводятся самые частые из них, а неизвестные остаются как есть.
+pub fn backend_message(message: &'static [u8]) -> &'static [u8] {
+    if language() == Language::En {
+        return message;
+    }
+
+    match message {
+        b"path not found" => tr(Text::ErrPathNotFound),
+        b"not a directory" => tr(Text::ErrNotADirectory),
+        b"filesystem is read-only" => tr(Text::ErrReadOnly),
+        b"no free space" => tr(Text::ErrNoSpace),
+        b"destination already exists" => tr(Text::ErrDestinationExists),
+        b"directory is not empty" => tr(Text::ErrDirectoryNotEmpty),
+        b"directory copying is not supported" => tr(Text::ErrDirectoryCopy),
+        b"source and destination are the same" => tr(Text::ErrSamePath),
+        b"not enough memory for copy" => tr(Text::ErrCopyMemory),
+        b"unsupported filesystem" => tr(Text::ErrUnsupportedFs),
+        b"ext4 operation failed" => tr(Text::ErrExt4),
+        b"ext4 write disabled: unsafe features" => tr(Text::ErrExt4Write),
+        b"invalid path" => tr(Text::ErrInvalidPath),
+        b"invalid file name" => tr(Text::ErrInvalidFileName),
+        b"permission denied" => tr(Text::ErrPermissionDenied),
+        _ => message,
+    }
+}
+
+/// Кодировка CP866 для буквы Unicode.
+const fn glyph_for(code: u32) -> u8 {
+    // ASCII совпадает с CP866.
+    if code < 0x80 {
+        return code as u8;
+    }
+
+    // Кириллица А-Я.
+    if code >= 0x410 && code <= 0x42f {
+        return 0x80 + (code - 0x410) as u8;
+    }
+
+    // Строчная а-п и р-я в CP866 лежат в двух разных диапазонах.
+    if code >= 0x430 && code <= 0x44f {
+        let offset = code - 0x430;
+
+        if offset < 16 {
+            return 0xa0 + offset as u8;
+        }
+
+        return 0xe0 + (offset - 16) as u8;
+    }
+
+    match code {
+        0x401 => 0xf0, // Ё
+        0x451 => 0xf1, // ё
+        0x404 => 0xf2, // Є
+        0x454 => 0xf3, // є
+        0x407 => 0xf4, // Ї
+        0x457 => 0xf5, // ї
+        0x40e => 0xf6, // Ў
+        0x45e => 0xf7, // ў
+        0x406 => CP866_BELARUSIAN_I,       // І
+        0x456 => CP866_BELARUSIAN_LOWER_I, // і
+        _ => CP866_UNKNOWN,
+    }
+}
+
+/// Длина UTF-8 символа в байтах.
+const fn utf8_width(first: u8) -> usize {
+    if first < 0x80 {
+        1
+    } else if first < 0xe0 {
+        2
+    } else if first < 0xf0 {
+        3
+    } else {
+        4
+    }
+}
+
+/// Декодирует один символ UTF-8.
+const fn decode(text: &str, index: usize) -> (u32, usize) {
+    let bytes = text.as_bytes();
+    let first = bytes[index];
+    let width = utf8_width(first);
+
+    if width == 1 {
+        return (first as u32, 1);
+    }
+
+    if width == 2 {
+        return (
+            (((first & 0x1f) as u32) << 6) | ((bytes[index + 1] & 0x3f) as u32),
+            2,
+        );
+    }
+
+    if width == 3 {
+        return (
+            (((first & 0x0f) as u32) << 12)
+                | (((bytes[index + 1] & 0x3f) as u32) << 6)
+                | ((bytes[index + 2] & 0x3f) as u32),
+            3,
+        );
+    }
+
+    (
+        (((first & 0x07) as u32) << 18)
+            | (((bytes[index + 1] & 0x3f) as u32) << 12)
+            | (((bytes[index + 2] & 0x3f) as u32) << 6)
+            | ((bytes[index + 3] & 0x3f) as u32),
+        4,
+    )
+}
+
+/// Сколько байт CP866 займёт строка UTF-8 (один символ — один байт).
+pub const fn encoded_len(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let mut index = 0usize;
+    let mut count = 0usize;
+
+    while index < bytes.len() {
+        index += utf8_width(bytes[index]);
+        count += 1;
+    }
+
+    count
+}
+
+/// Переводит строку UTF-8 в CP866 на этапе компиляции.
+pub const fn encode<const N: usize>(text: &str) -> [u8; N] {
+    let bytes = text.as_bytes();
+    let mut output = [0u8; N];
+    let mut index = 0usize;
+    let mut count = 0usize;
+
+    while index < bytes.len() && count < N {
+        let (code, width) = decode(text, index);
+        output[count] = glyph_for(code);
+        index += width;
+        count += 1;
+    }
+
+    output
+}
+
+/// Строковый литерал в CP866.
+macro_rules! loc {
+    ($text:literal) => {{
+        const LENGTH: usize = $crate::locale::encoded_len($text);
+        const BYTES: [u8; LENGTH] = $crate::locale::encode::<LENGTH>($text);
+        &BYTES
+    }};
+}
+
+messages! {
+    // Общие названия приложений и пунктов меню.
+    AppTerminal { en: "Terminal", ru: "Терминал", be: "Тэрмінал" },
+    AppBrowser { en: "Browser", ru: "Браузер", be: "Браўзер" },
+    AppFiles { en: "Files", ru: "Файлы", be: "Файлы" },
+    AppPview { en: "Pview", ru: "Просмотр", be: "Прагляд" },
+    AppTetris { en: "Tetris", ru: "Тетрис", be: "Тэтрыс" },
+    AppSnake { en: "Snake", ru: "Змейка", be: "Змейка" },
+    AppEditor { en: "Editor", ru: "Редактор", be: "Рэдактар" },
+    AppPreferences { en: "Preferences", ru: "Настройки", be: "Налады" },
+    AppInstaller { en: "Install", ru: "Установка", be: "Усталяванне" },
+    Shutdown { en: "Shutdown", ru: "Выключить", be: "Выключыць" },
+    ExitToShell { en: "Exit to shell", ru: "Выйти в оболочку", be: "Выйсці ў абалонку" },
+
+    // Экран входа.
+    Login { en: "login", ru: "логин", be: "лагін" },
+    Password { en: "password", ru: "пароль", be: "пароль" },
+    LoginIncorrect { en: "Login incorrect", ru: "Неверный логин или пароль", be: "Няверны лагін або пароль" },
+    LoginHint { en: "Enter - sign in    Esc - console", ru: "Enter - вход    Esc - консоль", be: "Enter - уваход    Esc - кансоль" },
+
+    // Установщик.
+    InstallTitle { en: "Install Perfix on an ext4 partition", ru: "Установка Perfix на раздел ext4", be: "Усталяванне Perfix на раздзел ext4" },
+    InstallSubtitle { en: "Only ext4 installs without formatting. The disk must use an MBR table.", ru: "Только ext4 ставится без форматирования. Диск должен иметь таблицу MBR.", be: "Толькі ext4 ставіцца без фарматавання. Дыск павінен мець табліцу MBR." },
+    Language { en: "Language", ru: "Язык", be: "Мова" },
+    NoPartitions { en: "No partitions found.", ru: "Разделы не найдены.", be: "Раздзелы не знойдзены." },
+    SelectPartition { en: "Select a partition. Only ext4 installs without formatting.", ru: "Выберите раздел. Только ext4 ставится без форматирования.", be: "Выберыце раздзел. Толькі ext4 ставіцца без фарматавання." },
+    PartitionPrefix { en: "Partition ", ru: "Раздел ", be: "Раздзел " },
+    Ext4Tag { en: "   ext4   ", ru: "   ext4   ", be: "   ext4   " },
+    OtherTag { en: "   other  ", ru: "  другой  ", be: "   іншы   " },
+    MibSuffix { en: " MiB", ru: " МиБ", be: " МіБ" },
+    UserName { en: "User name", ru: "Имя пользователя", be: "Імя карыстальніка" },
+    UserPassword { en: "User password", ru: "Пароль пользователя", be: "Пароль карыстальніка" },
+    SuperuserPassword { en: "Superuser password", ru: "Пароль суперпользователя", be: "Пароль суперкарыстальніка" },
+    TimeZone { en: "Time zone", ru: "Часовой пояс", be: "Часавы пояс" },
+    InstallHint { en: "Tab: fields  Enter: install  L: language  Passwords are case-sensitive.", ru: "Tab — поля. Enter — установка. L — язык. Пароли учитывают регистр.", be: "Tab — палі. Enter — усталяванне. L — мова. Паролі ўлічваюць рэгістр." },
+    FormatCheckbox { en: "Format as ext4 (erases partition data)  [Space]", ru: "Форматировать как ext4 (стирает данные раздела)  [Space]", be: "Фарматаваць як ext4 (сцірае даныя раздзела)  [Space]" },
+    InstallButton { en: "Install", ru: "Установить", be: "Усталяваць" },
+    FormatEnabled { en: "Format enabled: the selected partition will be erased.", ru: "Форматирование включено: данные выбранного раздела будут стёрты.", be: "Фарматаванне ўключана: даныя выбранага раздзела будуць сцёртыя." },
+    FormatDisabled { en: "Format disabled: only existing ext4 can be installed.", ru: "Форматирование выключено: можно ставить только на существующий ext4.", be: "Фарматаванне выключана: можна ставіць толькі на існуючы ext4." },
+    InstallOkFormat { en: "Partition formatted as ext4, Perfix and GRUB installed.", ru: "Раздел отформатирован как ext4, Perfix и GRUB установлены.", be: "Раздзел адфарматаваны як ext4, Perfix і GRUB усталяваныя." },
+    InstallOk { en: "Installed /perfix.elf and GRUB. Reboot to start Perfix.", ru: "Установлены /perfix.elf и GRUB. Перезагрузитесь для запуска Perfix.", be: "Усталяваныя /perfix.elf і GRUB. Перазагрузіцеся для запуску Perfix." },
+    InstallFailedPrefix { en: "Install failed: ", ru: "Ошибка установки: ", be: "Памылка ўсталявання: " },
+    ErrEnterUserName { en: "Enter a user name (1-16 characters).", ru: "Введите имя пользователя (1-16 символов).", be: "Увядзіце імя карыстальніка (1-16 сімвалаў)." },
+    ErrUserNameChars { en: "User name may contain only letters, digits, '_' and '-'.", ru: "Имя может содержать только буквы, цифры, '_' и '-'.", be: "Імя можа змяшчаць толькі літары, лічбы, '_' і '-'." },
+    ErrEnterPassword { en: "Enter a user password.", ru: "Введите пароль пользователя.", be: "Увядзіце пароль карыстальніка." },
+    ErrEnterSuperPassword { en: "Enter a superuser password.", ru: "Введите пароль суперпользователя.", be: "Увядзіце пароль суперкарыстальніка." },
+    ErrPartitionNotExt4 { en: "Partition is not ext4. Enable 'Format as ext4' to erase it.", ru: "Раздел не ext4. Включите 'Форматировать как ext4', чтобы стереть его.", be: "Раздзел не ext4. Уключыце 'Фарматаваць як ext4', каб сцерці яго." },
+
+    // Ошибки установщика ядра.
+    ErrNoPayload { en: "installer payload is missing (boot as ISO)", ru: "нет данных установщика (загрузитесь с ISO)", be: "няма даных усталявальніка (загрузіцеся з ISO)" },
+    ErrPartitionNotFound { en: "partition not found", ru: "раздел не найден", be: "раздзел не знойдзены" },
+    ErrNotExt4 { en: "only ext4 partitions are supported", ru: "поддерживаются только разделы ext4", be: "падтрымліваюцца толькі раздзелы ext4" },
+    ErrNotMbr { en: "only MBR disks are supported", ru: "поддерживаются только диски MBR", be: "падтрымліваюцца толькі дыскі MBR" },
+    ErrNoGap { en: "not enough space after MBR for core.img", ru: "недостаточно места после MBR для core.img", be: "недастаткова месца пасля MBR для core.img" },
+    ErrMountFailed { en: "could not mount ext4 partition for writing", ru: "не удалось смонтировать раздел ext4 для записи", be: "не ўдалося зманіраваць раздзел ext4 для запісу" },
+    ErrKernelWriteFailed { en: "could not write /perfix.elf", ru: "не удалось записать /perfix.elf", be: "не ўдалося запісаць /perfix.elf" },
+    ErrBootWriteFailed { en: "could not write boot.img to MBR", ru: "не удалось записать boot.img в MBR", be: "не ўдалося запісаць boot.img у MBR" },
+    ErrCoreWriteFailed { en: "could not write core.img after MBR", ru: "не удалось записать core.img после MBR", be: "не ўдалося запісаць core.img пасля MBR" },
+    ErrGrubConfigWriteFailed { en: "could not write /boot/grub/grub.cfg", ru: "не удалось записать /boot/grub/grub.cfg", be: "не ўдалося запісаць /boot/grub/grub.cfg" },
+    ErrMarkerWriteFailed { en: "could not write /etc/InstallSuccess", ru: "не удалось записать /etc/InstallSuccess", be: "не ўдалося запісаць /etc/InstallSuccess" },
+    ErrAccountsWriteFailed { en: "could not create /etc/users or /home/<user>", ru: "не удалось создать /etc/users или /home/<user>", be: "не ўдалося стварыць /etc/users або /home/<user>" },
+    ErrSystemFilesWriteFailed { en: "could not write /etc/pfpak/repo.list or CA certificates", ru: "не удалось записать /etc/pfpak/repo.list или сертификаты CA", be: "не ўдалося запісаць /etc/pfpak/repo.list або сертыфікаты CA" },
+    ErrInvalidCredentials { en: "invalid user name or empty password", ru: "неверное имя пользователя или пустой пароль", be: "нявернае імя карыстальніка або пусты пароль" },
+    ErrFormatFailed { en: "could not format partition as ext4", ru: "не удалось отформатировать раздел как ext4", be: "не ўдалося адфарматаваць раздзел як ext4" },
+
+    // Файловый менеджер.
+    FmUp { en: "Up", ru: "Вверх", be: "Уверх" },
+    FmNew { en: "New", ru: "Создать", be: "Стварыць" },
+    FmRename { en: "Rename", ru: "Переимен.", be: "Пераймен." },
+    FmDelete { en: "Delete", ru: "Удалить", be: "Выдаліць" },
+    FmCopy { en: "Copy", ru: "Копир.", be: "Капір." },
+    FmCut { en: "Cut", ru: "Вырезать", be: "Вырэзаць" },
+    FmPaste { en: "Paste", ru: "Вставить", be: "Уставіць" },
+    FmOpen { en: "Open", ru: "Открыть", be: "Адкрыць" },
+    FmNoPartitions { en: "No supported partitions found", ru: "Поддерживаемые разделы не найдены", be: "Прыдатныя раздзелы не знойдзены" },
+    FmItemsPrefix { en: "Items: ", ru: "Элементов: ", be: "Элементаў: " },
+    FmInvalidName { en: "Invalid file name", ru: "Неверное имя файла", be: "Нявернае імя файла" },
+    FmNothingSelected { en: "nothing selected", ru: "ничего не выбрано", be: "нічога не выбрана" },
+    FmFolderCreated { en: "Folder created", ru: "Папка создана", be: "Папка створана" },
+    FmRenamed { en: "Renamed", ru: "Переименовано", be: "Перайменавана" },
+    FmDeleted { en: "Deleted", ru: "Удалено", be: "Выдалена" },
+    FmCutDone { en: "Cut", ru: "Вырезано", be: "Вырэзана" },
+    FmCopied { en: "Copied", ru: "Скопировано", be: "Скапіравана" },
+    FmMoved { en: "Moved", ru: "Перемещено", be: "Перамешчана" },
+    FmClipboardEmpty { en: "Clipboard is empty", ru: "Буфер обмена пуст", be: "Буфер абмену пусты" },
+    FmNewFolderPrefix { en: "New folder: ", ru: "Новая папка: ", be: "Новая папка: " },
+    FmRenameToPrefix { en: "Rename to: ", ru: "Переименовать в: ", be: "Перайменаваць у: " },
+    FmDeletePrefix { en: "Delete ", ru: "Удалить ", be: "Выдаліць " },
+    FmYesNo { en: "? (y/n)", ru: "? (y/n)", be: "? (y/n)" },
+    FmDisks { en: "Disks", ru: "Диски", be: "Дыскі" },
+    FmName { en: "Name", ru: "Имя", be: "Імя" },
+    FmSize { en: "Size", ru: "Размер", be: "Памер" },
+    FmDir { en: "DIR", ru: "ПАПКА", be: "ПАПКА" },
+    FmBytes { en: " bytes", ru: " байт", be: " байт" },
+    FmOther { en: "other", ru: "другой", be: "іншы" },
+
+    // Просмотр изображений.
+    PvNoHome { en: "No home directory. Open an image from fmgr or pterm.", ru: "Нет домашнего каталога. Откройте изображение в fmgr или pterm.", be: "Няма хатняга каталога. Адкрыйце выяву ў fmgr або pterm." },
+    PvNoImagesStatus { en: "No PNG or BMP images in the home directory.", ru: "В домашнем каталоге нет изображений PNG или BMP.", be: "У хатнім каталогу няма выяў PNG або BMP." },
+    PvImagesPrefix { en: "Images: ", ru: "Изображений: ", be: "Выяў: " },
+    PvNoImages { en: "No images. Put a PNG or BMP file in your home directory.", ru: "Нет изображений. Положите файл PNG или BMP в домашний каталог.", be: "Няма выяў. Пакладзіце файл PNG або BMP у хатні каталог." },
+    PvNoMemory { en: "Not enough memory for an image buffer.", ru: "Недостаточно памяти для буфера изображения.", be: "Недастаткова памяці для буфера выявы." },
+    PvShownAs { en: ", shown as ", ru: ", показано как ", be: ", паказана як " },
+    PvWallpaperHint { en: "  W = wallpaper", ru: "  W = обои", be: "  W = шпалеры" },
+    PvImages { en: "Images", ru: "Изображения", be: "Выявы" },
+    PvWallpaper { en: "Wallpaper", ru: "Обои", be: "Шпалеры" },
+    PvChooseImage { en: "Choose an image", ru: "Выберите изображение", be: "Выберыце выяву" },
+
+    // Ошибки декодера изображений.
+    ImgNotPng { en: "not a PNG file", ru: "это не файл PNG", be: "гэта не файл PNG" },
+    ImgNotBmp { en: "not a BMP file", ru: "это не файл BMP", be: "гэта не файл BMP" },
+    ImgPngHeader { en: "corrupted PNG header", ru: "повреждён заголовок PNG", be: "пашкоджаны загаловак PNG" },
+    ImgPngNoHeader { en: "corrupted PNG (no header)", ru: "повреждён PNG (нет заголовка)", be: "пашкоджаны PNG (няма загалоўка)" },
+    ImgPngChunk { en: "corrupted PNG chunk", ru: "повреждён блок PNG", be: "пашкоджаны блок PNG" },
+    ImgPngNoData { en: "PNG has no image data", ru: "в PNG нет данных изображения", be: "у PNG няма даных выявы" },
+    ImgPngFormat { en: "unsupported PNG color format", ru: "неподдерживаемый формат цвета PNG", be: "непадтрымліваемы фармат колеру PNG" },
+    ImgPngCompressedHeader { en: "unsupported PNG (compressed header)", ru: "неподдерживаемый PNG (сжатый заголовок)", be: "непадтрымліваемы PNG (сціснуты загаловак)" },
+    ImgInterlacedMemory { en: "not enough memory for interlaced PNG", ru: "недостаточно памяти для чересстрочного PNG", be: "недастаткова памяці для празрадковага PNG" },
+    ImgUnexpectedPngEnd { en: "unexpected end of PNG data", ru: "неожиданный конец данных PNG", be: "нечаканы канец даных PNG" },
+    ImgUnexpectedImageEnd { en: "unexpected end of image data", ru: "неожиданный конец данных изображения", be: "нечаканы канец даных выявы" },
+    ImgUnexpectedFileEnd { en: "unexpected end of file", ru: "неожиданный конец файла", be: "нечаканы канец файла" },
+    ImgZlibHeader { en: "corrupted zlib header", ru: "повреждён заголовок zlib", be: "пашкоджаны загаловак zlib" },
+    ImgZlibStream { en: "unsupported zlib stream", ru: "неподдерживаемый поток zlib", be: "непадтрымліваемы паток zlib" },
+    ImgDeflateHeader { en: "corrupted DEFLATE header", ru: "повреждён заголовок DEFLATE", be: "пашкоджаны загаловак DEFLATE" },
+    ImgDeflateCode { en: "corrupted DEFLATE code", ru: "повреждён код DEFLATE", be: "пашкоджаны код DEFLATE" },
+    ImgDeflateTable { en: "corrupted DEFLATE table", ru: "повреждена таблица DEFLATE", be: "пашкоджана табліца DEFLATE" },
+    ImgDeflateLength { en: "bad DEFLATE length", ru: "неверная длина DEFLATE", be: "няверная даўжыня DEFLATE" },
+    ImgDeflateDistance { en: "bad DEFLATE distance", ru: "неверное расстояние DEFLATE", be: "няверная адлегласць DEFLATE" },
+    ImgDeflateRepeat { en: "corrupted DEFLATE repeat", ru: "повреждён повтор DEFLATE", be: "пашкоджаны паўтор DEFLATE" },
+    ImgDeflateBlock { en: "invalid DEFLATE block", ru: "неверный блок DEFLATE", be: "няверны блок DEFLATE" },
+    ImgStoredBlock { en: "corrupted stored block", ru: "повреждён несжатый блок", be: "пашкоджаны несціснуты блок" },
+    ImgTooLarge { en: "image is too large", ru: "изображение слишком большое", be: "выява занадта вялікая" },
+    ImgBmpHeader { en: "unsupported BMP header", ru: "неподдерживаемый заголовок BMP", be: "непадтрымліваемы загаловак BMP" },
+    ImgBmpSize { en: "corrupted BMP size", ru: "повреждён размер BMP", be: "пашкоджаны памер BMP" },
+    ImgBmpPalette { en: "corrupted BMP palette offset", ru: "повреждено смещение палитры BMP", be: "пашкоджана зрушэнне палітры BMP" },
+    ImgBmpDepth { en: "unsupported BMP color depth", ru: "неподдерживаемая глубина цвета BMP", be: "непадтрымліваемая глыбіня колеру BMP" },
+    ImgBmpCompressed { en: "unsupported compressed BMP", ru: "неподдерживаемый сжатый BMP", be: "непадтрымліваемы сціснуты BMP" },
+    ImgBmpBitfields { en: "unsupported BMP bitfields", ru: "неподдерживаемые битовые поля BMP", be: "непадтрымліваемыя бітавыя поля BMP" },
+    ImgFormat { en: "unsupported image format (need PNG or BMP)", ru: "неподдерживаемый формат изображения (нужен PNG или BMP)", be: "непадтрымліваемы фармат выявы (патрэбен PNG або BMP)" },
+
+    // Настройки.
+    PrefLookAndFeel { en: "Look and Feel", ru: "Внешний вид", be: "Знешні выгляд" },
+    PrefAbout { en: "About", ru: "О системе", be: "Пра сістэму" },
+    PrefDateTime { en: "Date & Time", ru: "Дата и время", be: "Дата і час" },
+    PrefDesktopBackground { en: "Desktop background", ru: "Фон рабочего стола", be: "Фон працоўнага стала" },
+    PrefWallpaper { en: "Wallpaper", ru: "Обои", be: "Шпалеры" },
+    PrefNoWallpaper { en: "None - open a photo in pview and press W", ru: "Нет - откройте фото в pview и нажмите W", be: "Няма - адкрыйце фота ў pview і націсніце W" },
+    PrefClear { en: "Clear", ru: "Убрать", be: "Прыбраць" },
+    PrefSavedAutomatically { en: "Changes are saved automatically.", ru: "Изменения сохраняются автоматически.", be: "Змены захоўваюцца аўтаматычна." },
+    PrefNoSystemInfo { en: "System information unavailable", ru: "Системная информация недоступна", be: "Сістэмная інфармацыя недаступная" },
+    PrefTimeZone { en: "Time zone", ru: "Часовой пояс", be: "Часавы пояс" },
+    PrefThirtyMinutes { en: "30 minutes", ru: "30 минут", be: "30 хвілін" },
+    PrefTimeZoneHint { en: "Use - / + or the arrow keys to change the time zone.", ru: "Меняйте пояс кнопками - / + или стрелками.", be: "Змяняйце пояс кнопкамі - / + або стрэлкамі." },
+    PrefTimeZoneSaved { en: "Saved to /etc/timezone.", ru: "Сохранено в /etc/timezone.", be: "Захавана ў /etc/timezone." },
+    PrefTimeZoneSession { en: "Applied for this session only (no writable /etc).", ru: "Применено только до перезагрузки (нет доступа к /etc).", be: "Ужыта толькі да перазагрузкі (няма доступу да /etc)." },
+    PrefLocalTime { en: "Local time:", ru: "Местное время:", be: "Мясцовы час:" },
+
+    // Браузер.
+    BrowserUrl { en: "URL", ru: "Адрес", be: "Адрас" },
+    BrowserEnterUrl { en: "Enter a URL", ru: "Введите адрес", be: "Увядзіце адрас" },
+    BrowserLoading { en: "Loading...", ru: "Загрузка...", be: "Загрузка..." },
+    BrowserHint { en: "Perfbrowse: type a URL and press Enter", ru: "Perfbrowse: введите адрес и нажмите Enter", be: "Perfbrowse: увядзіце адрас і націсніце Enter" },
+
+    // Терминал.
+    TermWelcome { en: "Perfix pterm", ru: "Perfix pterm", be: "Perfix pterm" },
+    TermCommands { en: "Commands are executed by the Perfix shell.", ru: "Команды выполняет оболочка Perfix.", be: "Каманды выконвае абалонка Perfix." },
+    TermHelp { en: "Type help to list commands, exit to close pdesk.", ru: "Введите help для списка команд, exit для выхода.", be: "Увядзіце help для спісу каманд, exit для выхаду." },
+    TermPassword { en: "password: ", ru: "пароль: ", be: "пароль: " },
+    TermElevCancelled { en: "elev: cancelled", ru: "elev: отменено", be: "elev: адменена" },
+    TermElevUsage { en: "Usage: elev <command>", ru: "Использование: elev <команда>", be: "Выкарыстанне: elev <каманда>" },
+    TermEditorUnsaved { en: "tedit: unsaved changes in the editor", ru: "tedit: в редакторе есть несохранённые изменения", be: "tedit: у рэдактары ёсць незахаваныя змены" },
+    TermShutdownFailed { en: "shutdown: failed", ru: "выключение: ошибка", be: "выключэнне: памылка" },
+    WallpaperOpenFirst { en: "Open an image before setting a wallpaper.", ru: "Сначала откройте изображение, чтобы поставить обои.", be: "Спачатку адкрыйце выяву, каб паставіць шпалеры." },
+    WallpaperSaved { en: "Wallpaper saved.", ru: "Обои сохранены.", be: "Шпалеры захаваныя." },
+    WallpaperSession { en: "Wallpaper set for this session only.", ru: "Обои применены только до перезагрузки.", be: "Шпалеры ўжытыя толькі да перазагрузкі." },
+    ErrNoWallpaperMemory { en: "not enough memory for a wallpaper", ru: "недостаточно памяти для обоев", be: "недастаткова памяці для шпалер" },
+    ErrWallpaperNotReady { en: "wallpaper is not ready", ru: "обои ещё не готовы", be: "шпалеры яшчэ не гатовыя" },
+    ErrFileAccess { en: "file access is not available", ru: "доступ к файлам недоступен", be: "доступ да файлаў недаступны" },
+    ErrBrowserUnavailable { en: "browser is not available", ru: "браузер недоступен", be: "браўзер недаступны" },
+    ErrGeneric { en: "operation failed", ru: "операция не удалась", be: "аперацыя не ўдалася" },
+
+    // Игры.
+    GameScore { en: "SCORE ", ru: "СЧЁТ ", be: "ЛІК " },
+    GameLines { en: "LINES ", ru: "ЛИНИИ ", be: "ЛІНІІ " },
+    GameNext { en: "NEXT", ru: "ДАЛЕЕ", be: "ДАЛЕЙ" },
+    GameOver { en: "GAME OVER", ru: "КОНЕЦ ИГРЫ", be: "КАНЕЦ ГУЛЬНІ" },
+    GameRestart { en: "ENTER - RESTART", ru: "ENTER - ЗАНОВО", be: "ENTER - ЗНОЎ" },
+    GamePressArrow { en: "PRESS ARROW", ru: "НАЖМИТЕ СТРЕЛКУ", be: "НАЦІСНІЦЕ СТРЭЛКУ" },
+
+    // Редактор.
+    EditFile { en: "File", ru: "Файл", be: "Файл" },
+    EditEdit { en: "Edit", ru: "Правка", be: "Праўка" },
+    EditFormat { en: "Format", ru: "Формат", be: "Фармат" },
+    EditView { en: "View", ru: "Вид", be: "Выгляд" },
+    EditHelp { en: "Help", ru: "Справка", be: "Даведка" },
+    EditSave { en: "Save", ru: "Сохранить", be: "Захаваць" },
+    EditSaveAs { en: "Save As...", ru: "Сохранить как...", be: "Захаваць як..." },
+    EditExit { en: "Exit", ru: "Выход", be: "Выхад" },
+    EditCutLine { en: "Cut line", ru: "Вырезать строку", be: "Вырэзаць радок" },
+    EditPaste { en: "Paste", ru: "Вставить", be: "Уставіць" },
+    EditWrapOn { en: "Word wrap: on", ru: "Перенос слов: вкл.", be: "Перанос слоў: укл." },
+    EditWrapOff { en: "Word wrap: off", ru: "Перенос слов: выкл.", be: "Перанос слоў: выкл." },
+    EditStatusOn { en: "Status bar: on", ru: "Строка состояния: вкл.", be: "Радок стану: укл." },
+    EditStatusOff { en: "Status bar: off", ru: "Строка состояния: выкл.", be: "Радок стану: выкл." },
+    EditShortcuts { en: "Keyboard shortcuts", ru: "Горячие клавиши", be: "Гарачыя клавішы" },
+    EditAbout { en: "About tedit", ru: "О tedit", be: "Пра tedit" },
+    EditTruncatedFile { en: "File truncated to 65536 bytes", ru: "Файл обрезан до 65536 байт", be: "Файл абрэзаны да 65536 байт" },
+    EditNewFile { en: "New file", ru: "Новый файл", be: "Новы файл" },
+    EditSavePrompt { en: "Save modified buffer? Y=yes N=no ^C=cancel", ru: "Сохранить изменения? Y=да N=нет ^C=отмена", be: "Захаваць змены? Y=так N=не ^C=адмена" },
+    EditSaveAsPrompt { en: "Save as: enter a file name", ru: "Сохранить как: введите имя файла", be: "Захаваць як: увядзіце імя файла" },
+    EditSaveNoName { en: "Save failed: no file name", ru: "Ошибка сохранения: нет имени файла", be: "Памылка захавання: няма імя файла" },
+    EditSavedPrefix { en: "Saved: ", ru: "Сохранено: ", be: "Захавана: " },
+    EditBytesSuffix { en: " bytes)", ru: " байт)", be: " байт)" },
+    EditSaveFailedPrefix { en: "Save failed: ", ru: "Ошибка сохранения: ", be: "Памылка захавання: " },
+    EditBufferFullFile { en: "Buffer full: file is too large", ru: "Буфер заполнен: файл слишком большой", be: "Буфер запоўнены: файл занадта вялікі" },
+    EditLineTooLong { en: "Line is too long for the cut buffer", ru: "Строка слишком длинна для буфера", be: "Радок занадта доўгі для буфера" },
+    EditNothingToCut { en: "Nothing to cut", ru: "Нечего вырезать", be: "Няма чаго вырэзаць" },
+    EditCutLineHint { en: "Cut current line  (^U to paste)", ru: "Строка вырезана  (^U вставить)", be: "Радок вырэзаны  (^U уставіць)" },
+    EditNothingToPaste { en: "Nothing to paste", ru: "Нечего вставить", be: "Няма чаго ўставіць" },
+    EditBufferFullPaste { en: "Buffer full: cannot paste", ru: "Буфер заполнен: вставка невозможна", be: "Буфер запоўнены: устаўка немагчымая" },
+    EditHelpHintFull { en: "Arrows/Home/End/PgUp/PgDn move  ^O save  ^S save as  ^X exit  ^K cut  ^U paste", ru: "Стрелки/Home/End/PgUp/PgDn - курсор  ^O сохр.  ^S как  ^X выход  ^K выр.  ^U вст.", be: "Стрэлкі/Home/End/PgUp/PgDn - курсор  ^O захав.  ^S як  ^X выхад  ^K выр.  ^U устав." },
+    EditHelpHintShort { en: "Arrows/Home/End/PgUp/PgDn move  ^O save  ^X exit  ^K cut  ^U paste", ru: "Стрелки/Home/End/PgUp/PgDn - курсор  ^O сохр.  ^X выход  ^K выр.  ^U вст.", be: "Стрэлкі/Home/End/PgUp/PgDn - курсор  ^O захав.  ^X выхад  ^K выр.  ^U устав." },
+    EditAboutText { en: "tedit 0.3.1 - Perfix Notepad-style editor", ru: "tedit 0.3.1 - редактор Perfix в стиле Блокнота", be: "tedit 0.3.1 - рэдактар Perfix у стылі Нататніка" },
+    EditUntitled { en: "untitled", ru: "без имени", be: "без імя" },
+    EditModified { en: "  [Modified]", ru: "  [Изменён]", be: "  [Зменены]" },
+    EditTruncated { en: "  [Truncated]", ru: "  [Обрезан]", be: "  [Абрэзаны]" },
+    EditLinePrefix { en: "Ln ", ru: "Стр. ", be: "Рад. " },
+    EditColumnPrefix { en: ", Col ", ru: ", Стлб ", be: ", Слп " },
+    EditSaveAsTitle { en: "Save As", ru: "Сохранить как", be: "Захаваць як" },
+    EditFileName { en: "File name:", ru: "Имя файла:", be: "Імя файла:" },
+    EditPathHint { en: "/path/file.txt", ru: "/путь/файл.txt", be: "/шлях/файл.txt" },
+    EditSaveCancel { en: "Enter - save   Esc - cancel", ru: "Enter - сохранить   Esc - отмена", be: "Enter - захаваць   Esc - адмена" },
+
+    // Ошибки файловой системы, приходящие из ядра.
+    ErrPathNotFound { en: "path not found", ru: "путь не найден", be: "шлях не знойдзены" },
+    ErrNotADirectory { en: "not a directory", ru: "это не каталог", be: "гэта не каталог" },
+    ErrReadOnly { en: "filesystem is read-only", ru: "файловая система только для чтения", be: "файлавая сістэма толькі для чытання" },
+    ErrNoSpace { en: "no free space", ru: "нет свободного места", be: "няма вольнага месца" },
+    ErrDestinationExists { en: "destination already exists", ru: "назначение уже существует", be: "прызначэнне ўжо існуе" },
+    ErrDirectoryNotEmpty { en: "directory is not empty", ru: "каталог не пуст", be: "каталог не пусты" },
+    ErrDirectoryCopy { en: "directory copying is not supported", ru: "копирование каталогов не поддерживается", be: "капіраванне каталогаў не падтрымліваецца" },
+    ErrSamePath { en: "source and destination are the same", ru: "источник и назначение совпадают", be: "крыніца і прызначэнне супадаюць" },
+    ErrCopyMemory { en: "not enough memory for copy", ru: "недостаточно памяти для копирования", be: "недастаткова памяці для капіравання" },
+    ErrUnsupportedFs { en: "unsupported filesystem", ru: "неподдерживаемая файловая система", be: "непадтрымліваемая файлавая сістэма" },
+    ErrExt4 { en: "ext4 operation failed", ru: "ошибка операции ext4", be: "памылка аперацыі ext4" },
+    ErrExt4Write { en: "ext4 write disabled: unsafe features", ru: "запись ext4 отключена: небезопасные функции", be: "запіс ext4 адключаны: небяспечныя функцыі" },
+    ErrInvalidPath { en: "invalid path", ru: "неверный путь", be: "няверны шлях" },
+    ErrInvalidFileName { en: "invalid file name", ru: "неверное имя файла", be: "нявернае імя файла" },
+    ErrPermissionDenied { en: "permission denied", ru: "доступ запрещён", be: "доступ забаронены" },
+}

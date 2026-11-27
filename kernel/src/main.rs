@@ -22,6 +22,7 @@ mod installer;
 pub use fs::exfat;
 pub use fs::ext4;
 mod tedit;
+mod locale;
 mod fetch;
 mod cpu;
 mod mtrr;
@@ -226,6 +227,7 @@ fn framebuffer_info(multiboot_info: u32) -> Option<vga::FramebufferInfo> {
 /// Перерисовывает область ввода после выбора команды из истории.
 fn redraw_input(
     input: &[u8],
+    cursor: usize,
     prompt_row: &mut usize,
     row: &mut usize,
     col: &mut usize,
@@ -256,6 +258,31 @@ fn redraw_input(
         vga::print_at(*row, *col, &[byte]);
         *col += 1;
     }
+
+    let (cursor_row, cursor_col) = input_cursor_position(*prompt_row, cursor);
+    vga::set_cursor(cursor_row, cursor_col);
+}
+
+/// Экранная позиция каретки после `cursor` символов ввода.
+fn input_cursor_position(prompt_row: usize, cursor: usize) -> (usize, usize) {
+    let mut row = prompt_row;
+    let mut col = shell::prompt_width();
+
+    for _ in 0..cursor {
+        if col >= vga::width() {
+            row += 1;
+            col = 0;
+        }
+
+        col += 1;
+    }
+
+    if col >= vga::width() {
+        row += 1;
+        col = 0;
+    }
+
+    (row, col)
 }
 
 #[unsafe(no_mangle)]
@@ -291,6 +318,9 @@ disk::auto_select();
 // Часовой пояс хранится в /etc/timezone и применяется до запуска pdesk,
 // чтобы часы в доке и команда time сразу показывали местное время.
 rtc::load_timezone();
+// Язык интерфейса выбирается при установке; pdesk читает его через
+// Platform::locale(). До чтения файла действует английский.
+locale::init();
 net::init();
 
 // Видеопамять на реальном железе обычно некэшируемая. Write-combining
@@ -353,15 +383,19 @@ let mut draft = [0u8; INPUT_CAPACITY];
 let mut draft_len = 0usize;
 let mut history_pos: Option<usize> = None;
 let mut len = 0usize;
+// Позиция каретки в строке ввода (0..=len), как в tedit.
+let mut cursor = 0usize;
 let mut row = 6usize;
 // Строка, с которой начинается текущий ввод: Backspace не должен
 // стирать приглашение и предыдущий вывод.
 let mut prompt_row = row;
 let mut col = shell::prompt_width();
+vga::set_cursor(prompt_row, col);
 
 loop {
     match keyboard::read_key() {
         keyboard::Key::Enter => {
+            vga::hide_cursor();
             shell::execute(&input[..len], &mut row);
 
             if len > 0 {
@@ -373,16 +407,16 @@ loop {
 
             input = [0u8; INPUT_CAPACITY];
             len = 0;
+            cursor = 0;
             prompt_row = row;
             col = shell::prompt_width();
-
-            // shell::execute() уже вывела приглашение,
-            // следующая строка после него — строка ввода.
+            vga::set_cursor(prompt_row, col);
         }
 
         keyboard::Key::LayoutChanged => {
-            // Приглашение показывает раскладку, поэтому перерисовываем его.
-            shell::prompt(prompt_row);
+            // Приглашение показывает раскладку, поэтому перерисовываем
+            // его вместе со строкой ввода.
+            redraw_input(&input[..len], cursor, &mut prompt_row, &mut row, &mut col);
         }
 
         keyboard::Key::ArrowUp => {
@@ -404,10 +438,12 @@ loop {
                     input = [0u8; INPUT_CAPACITY];
                     input[..entry_len].copy_from_slice(&entry[..entry_len]);
                     len = entry_len;
+                    cursor = len;
                     history_pos = Some(target);
 
                     redraw_input(
                         &input[..len],
+                        cursor,
                         &mut prompt_row,
                         &mut row,
                         &mut col,
@@ -429,10 +465,12 @@ loop {
                         input = [0u8; INPUT_CAPACITY];
                         input[..entry_len].copy_from_slice(&entry[..entry_len]);
                         len = entry_len;
+                        cursor = len;
                         history_pos = Some(target);
 
                         redraw_input(
                             &input[..len],
+                            cursor,
                             &mut prompt_row,
                             &mut row,
                             &mut col,
@@ -447,9 +485,11 @@ loop {
                     input[..draft_length]
                         .copy_from_slice(&draft[..draft_length]);
                     len = draft_length;
+                    cursor = len;
 
                     redraw_input(
                         &input[..len],
+                        cursor,
                         &mut prompt_row,
                         &mut row,
                         &mut col,
@@ -458,49 +498,62 @@ loop {
             }
         }
 
-        keyboard::Key::Backspace => {
-            if len == 0 {
-                continue;
+        keyboard::Key::ArrowLeft => {
+            if cursor > 0 {
+                cursor -= 1;
+                let (cursor_row, cursor_col) =
+                    input_cursor_position(prompt_row, cursor);
+                vga::set_cursor(cursor_row, cursor_col);
             }
+        }
 
-            len -= 1;
+        keyboard::Key::ArrowRight => {
+            if cursor < len {
+                cursor += 1;
+                let (cursor_row, cursor_col) =
+                    input_cursor_position(prompt_row, cursor);
+                vga::set_cursor(cursor_row, cursor_col);
+            }
+        }
 
-            if col > 0 && !(row == prompt_row && col == shell::prompt_width()) {
-                col -= 1;
-                vga::print_at(row, col, b" ");
-            } else if row > prompt_row {
-                // Курсор в начале строки — возвращаемся на предыдущую.
-                row -= 1;
-                col = vga::width() - 1;
-                vga::print_at(row, col, b" ");
-            } else {
-                // Левее приглашения стирать нечего.
-                len += 1;
+        keyboard::Key::Home => {
+            cursor = 0;
+            let (cursor_row, cursor_col) =
+                input_cursor_position(prompt_row, cursor);
+            vga::set_cursor(cursor_row, cursor_col);
+        }
+
+        keyboard::Key::End => {
+            cursor = len;
+            let (cursor_row, cursor_col) =
+                input_cursor_position(prompt_row, cursor);
+            vga::set_cursor(cursor_row, cursor_col);
+        }
+
+        keyboard::Key::Backspace => {
+            if cursor > 0 {
+                input.copy_within(cursor..len, cursor - 1);
+                len -= 1;
+                cursor -= 1;
+                redraw_input(&input[..len], cursor, &mut prompt_row, &mut row, &mut col);
+            }
+        }
+
+        keyboard::Key::Delete => {
+            if cursor < len {
+                input.copy_within(cursor + 1..len, cursor);
+                len -= 1;
+                redraw_input(&input[..len], cursor, &mut prompt_row, &mut row, &mut col);
             }
         }
 
         keyboard::Key::Character(ch) => {
             if len < input.len() {
-                // Длинная команда переносится на следующую строку,
-                // а при заполнении экрана — прокручивается.
-                if col >= vga::width() {
-                    row += 1;
-
-                    if row >= vga::height() {
-                        vga::scroll_screen();
-                        row = vga::height() - 1;
-                        prompt_row = prompt_row.saturating_sub(1);
-                    }
-
-                    col = 0;
-                }
-
-                input[len] = ch;
+                input.copy_within(cursor..len, cursor + 1);
+                input[cursor] = ch;
                 len += 1;
-
-                let one_char = [ch];
-                vga::print_at(row, col, &one_char);
-                col += 1;
+                cursor += 1;
+                redraw_input(&input[..len], cursor, &mut prompt_row, &mut row, &mut col);
             }
         }
 

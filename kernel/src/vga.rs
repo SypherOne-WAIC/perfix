@@ -383,10 +383,11 @@ fn draw_cursor(row: usize, col: usize) {
     let background = bg_color(color);
     let cursor_color = if background == 0xffffff { 0x000000 } else { 0xffffff };
     let x = col * GLYPH_WIDTH;
-    let y = row * GLYPH_HEIGHT + GLYPH_HEIGHT - 2;
+    let y = row * GLYPH_HEIGHT;
 
-    for row_index in 0..2 {
-        for col_index in 0..GLYPH_WIDTH {
+    // Вертикальная каретка высотой в знакоместо, как в tedit.
+    for row_index in 0..GLYPH_HEIGHT {
+        for col_index in 0..2 {
             fb_pixel(x + col_index, y + row_index, cursor_color);
         }
     }

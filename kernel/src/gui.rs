@@ -18,6 +18,10 @@ impl pdesk::Platform for KernelPlatform {
         (vga::pixel_width() as i32, vga::pixel_height() as i32)
     }
 
+    fn locale(&mut self) -> &'static [u8] {
+        crate::locale::code()
+    }
+
     fn fill_rect(&mut self, x: i32, y: i32, width: i32, height: i32, color: u32) {
         vga::fill_rect(x, y, width, height, color);
     }
@@ -258,16 +262,23 @@ impl pdesk::Platform for KernelPlatform {
         password: &[u8],
         super_password: &[u8],
         timezone_minutes: i32,
-    ) -> Result<(), &'static [u8]> {
-        crate::installer::install_with_format(
+        locale: &[u8],
+    ) -> Result<(), pdesk::InstallError> {
+        let result = crate::installer::install_with_format(
             partition_number as usize,
             format,
             username,
             password,
             super_password,
             timezone_minutes,
-        )
-        .map_err(|error| error.message())
+            locale,
+        );
+
+        if result.is_ok() {
+            crate::locale::set_code(locale);
+        }
+
+        result.map_err(install_error)
     }
 
     fn installer_available(&mut self) -> bool {
@@ -371,6 +382,30 @@ impl pdesk::Platform for KernelPlatform {
         unsafe {
             asm!("pause", options(nomem, nostack, preserves_flags));
         }
+    }
+}
+
+/// Переводит ошибку установщика ядра в код, который локализует pdesk.
+fn install_error(error: crate::installer::InstallError) -> pdesk::InstallError {
+    use crate::installer::InstallError;
+    use pdesk::InstallError as Desk;
+
+    match error {
+        InstallError::NoPayload => Desk::NoPayload,
+        InstallError::PartitionNotFound => Desk::PartitionNotFound,
+        InstallError::NotExt4 => Desk::NotExt4,
+        InstallError::NotMbr => Desk::NotMbr,
+        InstallError::NoGap => Desk::NoGap,
+        InstallError::MountFailed => Desk::MountFailed,
+        InstallError::KernelWriteFailed => Desk::KernelWriteFailed,
+        InstallError::BootWriteFailed => Desk::BootWriteFailed,
+        InstallError::CoreWriteFailed => Desk::CoreWriteFailed,
+        InstallError::GrubConfigWriteFailed => Desk::GrubConfigWriteFailed,
+        InstallError::MarkerWriteFailed => Desk::MarkerWriteFailed,
+        InstallError::AccountsWriteFailed => Desk::AccountsWriteFailed,
+        InstallError::SystemFilesWriteFailed => Desk::SystemFilesWriteFailed,
+        InstallError::InvalidCredentials => Desk::InvalidCredentials,
+        InstallError::FormatFailed => Desk::FormatFailed,
     }
 }
 

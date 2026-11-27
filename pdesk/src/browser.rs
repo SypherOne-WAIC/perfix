@@ -7,6 +7,7 @@
 //! Адреса `https://` ядро загружает по TLS 1.3 с проверкой сертификатов;
 //! ошибки (нет сети, отказ в доверии, таймаут) приходят текстом в статус.
 
+use crate::locale::{backend_message, tr, Text};
 use crate::{Key, PROMPT_COLOR, Platform, TEXT_COLOR, WINDOW_COLOR};
 
 /// Ширина клиентской области окна.
@@ -97,7 +98,7 @@ impl Browser {
 
     fn request_load(&mut self) {
         if self.url_len == 0 {
-            self.set_status(b"Enter a URL");
+            self.set_status(tr(Text::BrowserEnterUrl));
             return;
         }
 
@@ -106,7 +107,7 @@ impl Browser {
         // отказ в доверии, таймаут) ядро возвращает текстом в статус окна.
         self.pending = true;
         self.delay = 2;
-        self.set_status(b"Loading...");
+        self.set_status(tr(Text::BrowserLoading));
     }
 
     /// Обрабатывает клавишу. Возвращает `true`, если нужна перерисовка.
@@ -198,7 +199,7 @@ impl Browser {
                 self.page_len = 0;
                 self.total_lines = 0;
                 self.scroll = 0;
-                self.set_status(message);
+                self.set_status(backend_message(message));
             }
         }
 
@@ -211,12 +212,14 @@ impl Browser {
 
         // Адресная строка.
         platform.fill_rect(area.x, area.y, area.width, URL_HEIGHT, BAR_COLOR);
-        platform.draw_text(area.x + 6, area.y + 4, b"URL", PROMPT_COLOR, BAR_COLOR);
+        platform.draw_text(area.x + 6, area.y + 4, tr(Text::BrowserUrl), PROMPT_COLOR, BAR_COLOR);
 
-        let visible = (area.width as usize / CHAR_WIDTH as usize).saturating_sub(6);
+        let label = tr(Text::BrowserUrl);
+        let input_x = area.x + 6 + label.len() as i32 * CHAR_WIDTH + 8;
+        let visible = ((area.width - (input_x - area.x)) as usize / CHAR_WIDTH as usize).max(1);
         let start = self.url_len.saturating_sub(visible);
         platform.draw_text(
-            area.x + 6 + 4 * CHAR_WIDTH,
+            input_x,
             area.y + 4,
             &self.url[..self.url_len][start..],
             TEXT_COLOR,
@@ -246,7 +249,7 @@ impl Browser {
                 platform.draw_text(
                     area.x + 6,
                     top,
-                    b"Perfbrowse: type a URL and press Enter",
+                    tr(Text::BrowserHint),
                     TEXT_COLOR,
                     WINDOW_COLOR,
                 );

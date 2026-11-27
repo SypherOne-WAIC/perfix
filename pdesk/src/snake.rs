@@ -3,6 +3,7 @@
 //! Поле 20x20, шаг игры запускает оболочка по таймеру. Управление:
 //! стрелки, после проигрыша Enter начинает заново.
 
+use crate::locale::Text;
 use crate::{Key, Platform, WINDOW_COLOR};
 
 /// Ширина поля в клетках.
@@ -197,7 +198,7 @@ impl Snake {
         platform.fill_rect(x, y, CONTENT_WIDTH, HUD_HEIGHT, WINDOW_COLOR);
 
         let mut buffer = [0u8; 24];
-        let mut length = crate::push_text(&mut buffer, 0, b"SCORE ");
+        let mut length = crate::push_text(&mut buffer, 0, crate::locale::tr(Text::GameScore));
         length = crate::push_decimal(&mut buffer, length, self.score);
         platform.draw_text(x, y + 4, &buffer[..length], TEXT_COLOR, WINDOW_COLOR);
 
@@ -236,7 +237,7 @@ impl Snake {
             platform.draw_text(
                 field_x + 24,
                 field_y + field_height / 2 - 8,
-                b"PRESS ARROW",
+                crate::locale::tr(Text::GamePressArrow),
                 PIXEL_COLOR,
                 LCD_COLOR,
             );
@@ -246,14 +247,14 @@ impl Snake {
             platform.draw_text(
                 field_x + 48,
                 field_y + field_height / 2 - 16,
-                b"GAME OVER",
+                crate::locale::tr(Text::GameOver),
                 OVER_COLOR,
                 LCD_COLOR,
             );
             platform.draw_text(
                 field_x + 24,
                 field_y + field_height / 2 + 4,
-                b"ENTER - RESTART",
+                crate::locale::tr(Text::GameRestart),
                 PIXEL_COLOR,
                 LCD_COLOR,
             );

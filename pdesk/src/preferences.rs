@@ -6,6 +6,7 @@
 //! перезагрузку. На установочном носителе без домашнего каталога
 //! настройка действует только до выключения.
 
+use crate::locale::{tr, Text};
 use crate::{Platform, TEXT_COLOR, TITLE_COLOR, WINDOW_COLOR, window};
 
 /// Ширина клиентской области окна.
@@ -327,11 +328,7 @@ fn paint_tabs(platform: &mut dyn Platform, area: window::Rect, active: usize) {
             color,
         );
 
-        let label: &[u8] = match index {
-            0 => b"Look and Feel",
-            1 => b"About",
-            _ => b"Date & Time",
-        };
+        let label = tab_label(index);
 
         platform.draw_text(
             area.x + rect.x + 10,
@@ -360,7 +357,7 @@ fn paint_look_and_feel(
     platform.draw_text(
         area.x + PALETTE_X,
         area.y + 44,
-        b"Desktop background",
+        tr(Text::PrefDesktopBackground),
         SECTION_COLOR,
         WINDOW_COLOR,
     );
@@ -427,7 +424,7 @@ fn paint_look_and_feel(
     platform.draw_text(
         area.x + PALETTE_X,
         area.y + WALLPAPER_LABEL_TOP,
-        b"Wallpaper",
+        tr(Text::PrefWallpaper),
         SECTION_COLOR,
         WINDOW_COLOR,
     );
@@ -436,7 +433,7 @@ fn paint_look_and_feel(
         platform.draw_text(
             area.x + 112,
             area.y + WALLPAPER_LABEL_TOP,
-            b"None - open a photo in pview and press W",
+            tr(Text::PrefNoWallpaper),
             HINT_COLOR,
             WINDOW_COLOR,
         );
@@ -453,14 +450,14 @@ fn paint_look_and_feel(
             area.x + WALLPAPER_CLEAR_X,
             area.y + WALLPAPER_CLEAR_Y,
             WALLPAPER_CLEAR_WIDTH,
-            b"Clear",
+            tr(Text::PrefClear),
         );
     }
 
     platform.draw_text(
         area.x + PALETTE_X,
         area.y + 306,
-        b"Changes are saved automatically.",
+        tr(Text::PrefSavedAutomatically),
         HINT_COLOR,
         WINDOW_COLOR,
     );
@@ -550,7 +547,7 @@ fn paint_about(platform: &mut dyn Platform, area: window::Rect) {
         platform.draw_text(
             area.x + ABOUT_LABEL_X,
             y,
-            b"System information unavailable",
+            tr(Text::PrefNoSystemInfo),
             HINT_COLOR,
             WINDOW_COLOR,
         );
@@ -578,7 +575,7 @@ fn paint_timezone(
     platform.draw_text(
         area.x + 16,
         area.y + TIMEZONE_LABEL_TOP,
-        b"Time zone",
+        tr(Text::PrefTimeZone),
         SECTION_COLOR,
         WINDOW_COLOR,
     );
@@ -601,7 +598,7 @@ fn paint_timezone(
     platform.draw_text(
         area.x + 100,
         area.y + TIMEZONE_BUTTON_TOP + 6,
-        b"30 minutes",
+        tr(Text::PrefThirtyMinutes),
         HINT_COLOR,
         WINDOW_COLOR,
     );
@@ -609,7 +606,7 @@ fn paint_timezone(
     platform.draw_text(
         area.x + 16,
         area.y + TIMEZONE_BUTTON_TOP + 52,
-        b"Use - / + or the arrow keys to change the time zone.",
+        tr(Text::PrefTimeZoneHint),
         HINT_COLOR,
         WINDOW_COLOR,
     );
@@ -618,9 +615,9 @@ fn paint_timezone(
         area.x + 16,
         area.y + TIMEZONE_BUTTON_TOP + 76,
         if saved {
-            b"Saved to /etc/timezone."
+            tr(Text::PrefTimeZoneSaved)
         } else {
-            b"Applied for this session only (no writable /etc)."
+            tr(Text::PrefTimeZoneSession)
         },
         if saved { SECTION_COLOR } else { ERROR_COLOR },
         WINDOW_COLOR,
@@ -636,12 +633,12 @@ fn paint_timezone(
     platform.draw_text(
         area.x + 16,
         area.y + TIMEZONE_BUTTON_TOP + 108,
-        b"Local time:",
+        tr(Text::PrefLocalTime),
         SECTION_COLOR,
         WINDOW_COLOR,
     );
     platform.draw_text(
-        area.x + 120,
+        area.x + 16 + tr(Text::PrefLocalTime).len() as i32 * 8 + 12,
         area.y + TIMEZONE_BUTTON_TOP + 108,
         first_line,
         TEXT_COLOR,
@@ -689,28 +686,30 @@ fn paint_wide_button(
     );
 }
 
+/// Подпись вкладки.
+fn tab_label(index: usize) -> &'static [u8] {
+    match index {
+        0 => tr(Text::PrefLookAndFeel),
+        1 => tr(Text::PrefAbout),
+        _ => tr(Text::PrefDateTime),
+    }
+}
+
 fn tab_rect(index: usize) -> window::Rect {
-    if index == 0 {
-        window::Rect {
-            x: 8,
-            y: 0,
-            width: 140,
-            height: TAB_HEIGHT,
-        }
-    } else if index == 1 {
-        window::Rect {
-            x: 148,
-            y: 0,
-            width: 80,
-            height: TAB_HEIGHT,
-        }
-    } else {
-        window::Rect {
-            x: 228,
-            y: 0,
-            width: 110,
-            height: TAB_HEIGHT,
-        }
+    // Ширина вкладки подстраивается под перевод, поэтому подписи не
+    // наезжают друг на друга.
+    let base = [140, 80, 110];
+    let mut x = 8;
+
+    for previous in 0..index {
+        x += (tab_label(previous).len() as i32 * 8 + 20).max(base[previous]);
+    }
+
+    window::Rect {
+        x,
+        y: 0,
+        width: (tab_label(index).len() as i32 * 8 + 20).max(base[index]),
+        height: TAB_HEIGHT,
     }
 }
 

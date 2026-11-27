@@ -15,6 +15,7 @@
 #![no_std]
 
 mod image;
+mod locale;
 mod logo;
 mod login;
 mod timezone;
@@ -79,17 +80,19 @@ impl App {
     }
 
     /// Заголовок окна приложения.
-    pub const fn title(self) -> &'static [u8] {
+    pub fn title(self) -> &'static [u8] {
+        use locale::{tr, Text};
+
         match self {
-            App::Terminal => b"pterm",
-            App::Browser => b"perfbrowse",
-            App::Files => b"fmgr",
-            App::Pview => b"pview",
-            App::Tetris => b"tetris",
-            App::Snake => b"snake",
-            App::Editor => b"tedit",
-            App::Preferences => b"preferences",
-            App::Installer => b"install",
+            App::Terminal => tr(Text::AppTerminal),
+            App::Browser => tr(Text::AppBrowser),
+            App::Files => tr(Text::AppFiles),
+            App::Pview => tr(Text::AppPview),
+            App::Tetris => tr(Text::AppTetris),
+            App::Snake => tr(Text::AppSnake),
+            App::Editor => tr(Text::AppEditor),
+            App::Preferences => tr(Text::AppPreferences),
+            App::Installer => tr(Text::AppInstaller),
         }
     }
 
@@ -153,13 +156,13 @@ impl App {
         let (width, height) = match self {
             App::Terminal => (24 * terminal::CHAR_WIDTH, 8 * terminal::CHAR_HEIGHT),
             App::Browser => (320, 160),
-            App::Files => (400, 220),
+            App::Files => (fmgr::CONTENT_WIDTH, 220),
             App::Pview => (420, 300),
             App::Tetris => (tetris::CONTENT_WIDTH, tetris::CONTENT_HEIGHT),
             App::Snake => (snake::CONTENT_WIDTH, snake::CONTENT_HEIGHT),
             App::Editor => (480, 300),
             App::Preferences => (520, 330),
-            App::Installer => (420, 300),
+            App::Installer => (installer::CONTENT_WIDTH, installer::CONTENT_HEIGHT),
         };
 
         (width + chrome_width, height + chrome_height)
@@ -241,6 +244,54 @@ pub struct InstallTarget {
     pub ext4: bool,
 }
 
+/// Ошибка установки Perfix.
+///
+/// Ядро возвращает код, а текст на нужном языке выбирает оболочка —
+/// поэтому сообщение не зависит от языка ядра.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum InstallError {
+    NoPayload,
+    PartitionNotFound,
+    NotExt4,
+    NotMbr,
+    NoGap,
+    MountFailed,
+    KernelWriteFailed,
+    BootWriteFailed,
+    CoreWriteFailed,
+    GrubConfigWriteFailed,
+    MarkerWriteFailed,
+    AccountsWriteFailed,
+    SystemFilesWriteFailed,
+    InvalidCredentials,
+    FormatFailed,
+}
+
+impl InstallError {
+    /// Текст ошибки на текущем языке интерфейса.
+    pub fn message(self) -> &'static [u8] {
+        use locale::{tr, Text};
+
+        match self {
+            InstallError::NoPayload => tr(Text::ErrNoPayload),
+            InstallError::PartitionNotFound => tr(Text::ErrPartitionNotFound),
+            InstallError::NotExt4 => tr(Text::ErrNotExt4),
+            InstallError::NotMbr => tr(Text::ErrNotMbr),
+            InstallError::NoGap => tr(Text::ErrNoGap),
+            InstallError::MountFailed => tr(Text::ErrMountFailed),
+            InstallError::KernelWriteFailed => tr(Text::ErrKernelWriteFailed),
+            InstallError::BootWriteFailed => tr(Text::ErrBootWriteFailed),
+            InstallError::CoreWriteFailed => tr(Text::ErrCoreWriteFailed),
+            InstallError::GrubConfigWriteFailed => tr(Text::ErrGrubConfigWriteFailed),
+            InstallError::MarkerWriteFailed => tr(Text::ErrMarkerWriteFailed),
+            InstallError::AccountsWriteFailed => tr(Text::ErrAccountsWriteFailed),
+            InstallError::SystemFilesWriteFailed => tr(Text::ErrSystemFilesWriteFailed),
+            InstallError::InvalidCredentials => tr(Text::ErrInvalidCredentials),
+            InstallError::FormatFailed => tr(Text::ErrFormatFailed),
+        }
+    }
+}
+
 /// Максимальная длина имени в списке файлового менеджера.
 pub const FILE_NAME_CAPACITY: usize = 128;
 
@@ -309,6 +360,14 @@ pub struct LoadedText {
 pub trait Platform {
     /// Размер экрана в пикселях.
     fn screen_size(&mut self) -> (i32, i32);
+
+    /// Код языка из `/etc/locale` (`en`, `ru`, `be`, `pf`).
+    ///
+    /// Оболочка применяет его при запуске; неизвестный код означает
+    /// английский.
+    fn locale(&mut self) -> &'static [u8] {
+        b"en"
+    }
 
     /// Заливает прямоугольник.
     fn fill_rect(&mut self, x: i32, y: i32, width: i32, height: i32, color: u32);
@@ -469,7 +528,8 @@ pub trait Platform {
     /// Устанавливает Perfix на раздел с указанным номером.
     ///
     /// При `format` раздел сначала форматируется в ext4 (данные теряются).
-    /// `Ok(())` — ядро и GRUB записаны; иначе возвращается текст ошибки.
+    /// `locale` — код языка, который нужно записать в `/etc/locale`.
+    /// `Ok(())` — ядро и GRUB записаны; иначе возвращается код ошибки.
     fn install_perfix(
         &mut self,
         partition_number: u32,
@@ -478,7 +538,8 @@ pub trait Platform {
         password: &[u8],
         super_password: &[u8],
         timezone_minutes: i32,
-    ) -> Result<(), &'static [u8]>;
+        locale: &[u8],
+    ) -> Result<(), InstallError>;
 
     /// Записывает домашний каталог текущего пользователя.
     ///
@@ -499,7 +560,7 @@ pub trait Platform {
     /// Возвращает размер двоичного файла.
     fn file_size(&mut self, name: &[u8]) -> Result<u64, &'static [u8]> {
         let _ = name;
-        Err(b"file access is not available")
+        Err(locale::tr(locale::Text::ErrFileAccess))
     }
 
     /// Читает часть двоичного файла по смещению.
@@ -510,7 +571,7 @@ pub trait Platform {
         out: &mut [u8],
     ) -> Result<usize, &'static [u8]> {
         let _ = (name, offset, out);
-        Err(b"file access is not available")
+        Err(locale::tr(locale::Text::ErrFileAccess))
     }
 
     /// Выделяет буфер для изображений. Память освобождается при выходе
@@ -542,7 +603,7 @@ pub trait Platform {
     /// Ошибка — статическая строка для строки состояния браузера.
     fn browse(&mut self, url: &[u8], out: &mut [u8]) -> Result<usize, &'static [u8]> {
         let _ = (url, out);
-        Err(b"browser is not available")
+        Err(locale::tr(locale::Text::ErrBrowserUnavailable))
     }
 
     /// Вызывается, когда событий нет: позволяет ядру не грузить процессор.
@@ -1007,14 +1068,14 @@ impl Desktop {
         if !reuse {
             match image::Surface::allocate(platform, screen_width, screen_height) {
                 Some(surface) => self.wallpaper = Some(surface),
-                None => return Err(b"not enough memory for a wallpaper"),
+                None => return Err(locale::tr(locale::Text::ErrNoWallpaperMemory)),
             }
         }
 
         let surface = self
             .wallpaper
             .as_mut()
-            .ok_or(b"wallpaper is not ready" as &'static [u8])?;
+            .ok_or(locale::tr(locale::Text::ErrWallpaperNotReady))?;
         image::decode(platform, path, surface, image::Scale::Cover)?;
 
         self.wallpaper_path_len = path.len().min(self.wallpaper_path.len());
@@ -1467,7 +1528,7 @@ impl Desktop {
             self.terminal.set_secret(false);
 
             if command_len == 0 {
-                self.terminal.push_line(b"elev: cancelled");
+                self.terminal.push_line(locale::tr(locale::Text::TermElevCancelled));
                 return KeyOutcome::Redraw;
             }
 
@@ -1524,7 +1585,7 @@ impl Desktop {
         // elev: на установленной системе спрашиваем пароль прямо в pterm.
         if let Some(argument) = command_argument(command, b"elev") {
             if argument.is_empty() {
-                self.terminal.push_line(b"Usage: elev <command>");
+                self.terminal.push_line(locale::tr(locale::Text::TermElevUsage));
                 return KeyOutcome::Redraw;
             }
 
@@ -1590,7 +1651,7 @@ impl Desktop {
         let length = self.pview.current_path(&mut path);
 
         if length == 0 {
-            self.pview.set_error(b"Open an image before setting a wallpaper.");
+            self.pview.set_error(locale::tr(locale::Text::WallpaperOpenFirst));
             return KeyOutcome::Redraw;
         }
 
@@ -1601,10 +1662,10 @@ impl Desktop {
                     preferences::save(platform, self.background, &path[..length]);
 
                 if saved {
-                    self.pview.set_status(b"Wallpaper saved.");
+                    self.pview.set_status(locale::tr(locale::Text::WallpaperSaved));
                 } else {
                     self.pview
-                        .set_status(b"Wallpaper set for this session only.");
+                        .set_status(locale::tr(locale::Text::WallpaperSession));
                 }
 
                 KeyOutcome::Fullscreen
@@ -1627,7 +1688,7 @@ impl Desktop {
     ) -> KeyOutcome {
         if self.editor.is_dirty() {
             self.terminal
-                .push_line(b"tedit: unsaved changes in the editor");
+                .push_line(locale::tr(locale::Text::TermEditorUnsaved));
             return KeyOutcome::Redraw;
         }
 
@@ -1648,7 +1709,7 @@ impl Desktop {
                     length += 1;
                 }
 
-                length = push_text(&mut path, length, b"untitled");
+                length = push_text(&mut path, length, locale::tr(locale::Text::EditUntitled));
                 self.editor.open(&path[..length], b"", false, false);
             } else {
                 self.editor.reset();
@@ -1658,18 +1719,8 @@ impl Desktop {
             return KeyOutcome::Windows;
         }
 
-        let mut data = [0u8; editor::MAX_TEXT];
-        let mut path = [0u8; editor::PATH_CAPACITY];
-
-        match platform.load_text_file(argument, &mut data, &mut path) {
-            Ok(info) => {
-                let length = info.path_length.min(path.len());
-                self.editor.open(
-                    &path[..length],
-                    &data[..info.length],
-                    info.existed,
-                    info.truncated,
-                );
+        match self.editor.load(platform, argument) {
+            Ok(()) => {
                 self.open_app(App::Editor);
                 KeyOutcome::Windows
             }
@@ -1827,7 +1878,7 @@ impl Desktop {
                         self.open_app(App::ALL[index]);
                     } else if index == self.dock.apps {
                         if !platform.shutdown() {
-                            self.terminal.push_line(b"shutdown: failed");
+                            self.terminal.push_line(locale::tr(locale::Text::TermShutdownFailed));
                         }
                     } else {
                         // Exit to shell: выйти из pdesk в консольную оболочку.
@@ -2336,6 +2387,9 @@ pub fn push_decimal(buffer: &mut [u8], length: usize, value: u32) -> usize {
 /// `guinit`; после возврата управление переходит обратно в консольную
 /// оболочку Perfix.
 pub fn run(platform: &mut dyn Platform) -> ExitReason {
+    // Язык интерфейса выбирается при установке и хранится в /etc/locale.
+    locale::set_from_code(platform.locale());
+
     // На установленной системе сначала показываем графический вход.
     if platform.login_required() && !login::run(platform) {
         return ExitReason::Quit;

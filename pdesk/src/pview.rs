@@ -5,6 +5,7 @@
 //! рабочего стола.
 
 use crate::image::{self, Scale, Surface};
+use crate::locale::{backend_message, tr, Text};
 use crate::window::Rect;
 use crate::{push_decimal, push_text, Key, Platform, TEXT_COLOR};
 
@@ -112,7 +113,7 @@ impl Pview {
         let home_len = platform.home_dir(&mut home).min(home.len());
 
         if home_len == 0 {
-            self.set_error(b"No home directory. Open an image from fmgr or pterm.");
+            self.set_error(tr(Text::PvNoHome));
             return;
         }
 
@@ -148,15 +149,15 @@ impl Pview {
                 }
 
                 if self.count == 0 {
-                    self.set_status(b"No PNG or BMP images in the home directory.");
+                    self.set_status(tr(Text::PvNoImagesStatus));
                 } else {
                     let mut text = [0u8; MAX_STATUS];
-                    let mut length = push_text(&mut text, 0, b"Images: ");
+                    let mut length = push_text(&mut text, 0, tr(Text::PvImagesPrefix));
                     length = push_decimal(&mut text, length, self.count as u32);
                     self.set_status(&text[..length]);
                 }
             }
-            Err(message) => self.set_error(message),
+            Err(message) => self.set_error(backend_message(message)),
         }
     }
 
@@ -194,7 +195,7 @@ impl Pview {
                     }
                     None => {
                         self.show_list = true;
-                        self.set_error(b"Not enough memory for an image buffer.");
+                        self.set_error(tr(Text::PvNoMemory));
                         return;
                     }
                 }
@@ -212,7 +213,7 @@ impl Pview {
                 None => {
                     self.image = Some(surface);
                     self.show_list = true;
-                    self.set_error(b"Not enough memory for an image buffer.");
+                    self.set_error(tr(Text::PvNoMemory));
                     return;
                 }
             }
@@ -234,13 +235,13 @@ impl Pview {
                 length = push_decimal(&mut text, length, source_height);
 
                 if width != source_width || height != source_height {
-                    length = push_text(&mut text, length, b", shown as ");
+                    length = push_text(&mut text, length, tr(Text::PvShownAs));
                     length = push_decimal(&mut text, length, width);
                     length = push_text(&mut text, length, b"x");
                     length = push_decimal(&mut text, length, height);
                 }
 
-                length = push_text(&mut text, length, b"  W = wallpaper");
+                length = push_text(&mut text, length, tr(Text::PvWallpaperHint));
                 self.set_status(&text[..length]);
             }
             Err(message) => {
@@ -274,22 +275,23 @@ impl Pview {
             TOOLBAR_BORDER,
         );
 
-        paint_button(platform, area, list_button(area), b"Images", true);
+        paint_button(platform, area, list_button(area), tr(Text::PvImages), true);
         paint_button(
             platform,
             area,
             wallpaper_button(area),
-            b"Wallpaper",
+            tr(Text::PvWallpaper),
             self.image.is_some(),
         );
 
         let title = if self.show_list || self.image_path_len == 0 {
-            b"Choose an image".as_slice()
+            tr(Text::PvChooseImage)
         } else {
             file_name(&self.image_path[..self.image_path_len])
         };
+        let wallpaper = wallpaper_button(area);
         platform.draw_text(
-            area.x + WALLPAPER_BUTTON_X + WALLPAPER_BUTTON_WIDTH + 12,
+            wallpaper.x + wallpaper.width + 12,
             area.y + 9,
             title,
             TEXT_COLOR,
@@ -349,7 +351,7 @@ impl Pview {
             platform.draw_text(
                 content.x + 12,
                 content.y + 12,
-                b"No images. Put a PNG or BMP file in your home directory.",
+                tr(Text::PvNoImages),
                 MUTED_COLOR,
                 BACKGROUND,
             );
@@ -543,21 +545,30 @@ const WALLPAPER_BUTTON_X: i32 = 80;
 const WALLPAPER_BUTTON_WIDTH: i32 = 96;
 const BUTTON_TOP: i32 = 5;
 const BUTTON_HEIGHT: i32 = 24;
+/// Промежуток между кнопками панели.
+const BUTTON_GAP: i32 = 8;
+
+/// Ширина кнопки: не меньше исходной, но достаточно для перевода.
+fn button_label_width(label: &[u8], base: i32) -> i32 {
+    (label.len() as i32 * 8 + 16).max(base)
+}
 
 fn list_button(area: Rect) -> Rect {
     Rect {
         x: area.x + LIST_BUTTON_X,
         y: area.y + BUTTON_TOP,
-        width: LIST_BUTTON_WIDTH,
+        width: button_label_width(tr(Text::PvImages), LIST_BUTTON_WIDTH),
         height: BUTTON_HEIGHT,
     }
 }
 
 fn wallpaper_button(area: Rect) -> Rect {
+    let list = list_button(area);
+
     Rect {
-        x: area.x + WALLPAPER_BUTTON_X,
+        x: area.x + WALLPAPER_BUTTON_X.max(list.width + LIST_BUTTON_X + BUTTON_GAP),
         y: area.y + BUTTON_TOP,
-        width: WALLPAPER_BUTTON_WIDTH,
+        width: button_label_width(tr(Text::PvWallpaper), WALLPAPER_BUTTON_WIDTH),
         height: BUTTON_HEIGHT,
     }
 }

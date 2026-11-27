@@ -9,6 +9,7 @@
 //! палитра, 16-битный RGB555 и BI_BITFIELDS/RGB565, 24/32 бита;
 //! без RLE-сжатия).
 
+use crate::locale::{tr, Text};
 use crate::Platform;
 
 /// Максимальная длина строки изображения.
@@ -139,7 +140,7 @@ pub fn dimensions(
         return Ok((header.width, header.height));
     }
 
-    Err(b"unsupported image format (need PNG or BMP)")
+    Err(tr(Text::ImgFormat))
 }
 
 /// Декодирует изображение в `surface`.
@@ -159,13 +160,13 @@ pub fn decode(
     } else if signature[..2] == *b"BM" {
         decode_bmp(platform, name, surface, scale)
     } else {
-        Err(b"unsupported image format (need PNG or BMP)")
+        Err(tr(Text::ImgFormat))
     }
 }
 
 fn validate_size(width: u32, height: u32, row_bytes: usize) -> Result<(), &'static [u8]> {
     if width == 0 || height == 0 || row_bytes > MAX_ROW_BYTES {
-        Err(b"image is too large")
+        Err(tr(Text::ImgTooLarge))
     } else {
         Ok(())
     }
@@ -397,7 +398,7 @@ impl<'a> FileInput<'a> {
             .read_file_range(self.name, self.offset, &mut self.buffer[..want])?;
 
         if count == 0 {
-            return Err(b"unexpected end of file");
+            return Err(tr(Text::ImgUnexpectedFileEnd));
         }
 
         self.position = 0;
@@ -414,7 +415,7 @@ impl Input for FileInput<'_> {
             self.refill()?;
 
             if self.length == 0 {
-                return Err(b"unexpected end of file");
+                return Err(tr(Text::ImgUnexpectedFileEnd));
             }
         }
 
@@ -435,7 +436,7 @@ impl Input for FileInput<'_> {
         self.position = self.length;
 
         if rest > self.size.saturating_sub(self.offset) {
-            return Err(b"unexpected end of file");
+            return Err(tr(Text::ImgUnexpectedFileEnd));
         }
 
         self.offset += rest;
@@ -493,7 +494,7 @@ impl PngHeader {
         let bytes = bits.div_ceil(8);
 
         if bytes == 0 || bytes > MAX_ROW_BYTES {
-            Err(b"image is too large")
+            Err(tr(Text::ImgTooLarge))
         } else {
             Ok(bytes)
         }
@@ -527,7 +528,7 @@ impl<'a> PngInput<'a> {
         let source = if header.interlaced {
             Some(
                 Surface::allocate(platform, header.width, header.height)
-                    .ok_or(&b"not enough memory for interlaced PNG"[..])?,
+                    .ok_or(&tr(Text::ImgInterlacedMemory)[..])?,
             )
         } else {
             None
@@ -560,7 +561,7 @@ fn read_png_header(
         file.read_exact(&mut signature)?;
 
         if signature != *b"\x89PNG\r\n\x1a\n" {
-            return Err(b"not a PNG file");
+            return Err(tr(Text::ImgNotPng));
         }
 
         let mut header = PngHeader {
@@ -584,12 +585,12 @@ fn read_png_header(
             file.read_exact(&mut kind)?;
 
             if length > 64 * 1024 * 1024 {
-                return Err(b"corrupted PNG chunk");
+                return Err(tr(Text::ImgPngChunk));
             }
 
             if &kind == b"IHDR" {
                 if length != 13 {
-                    return Err(b"corrupted PNG header");
+                    return Err(tr(Text::ImgPngHeader));
                 }
 
                 let mut data = [0u8; 13];
@@ -600,7 +601,7 @@ fn read_png_header(
                 header.color = data[9];
 
                 if data[10] != 0 || data[11] != 0 || data[12] > 1 {
-                    return Err(b"unsupported PNG (compressed header)");
+                    return Err(tr(Text::ImgPngCompressedHeader));
                 }
 
                 header.interlaced = data[12] == 1;
@@ -615,7 +616,7 @@ fn read_png_header(
                 );
 
                 if !valid {
-                    return Err(b"unsupported PNG color format");
+                    return Err(tr(Text::ImgPngFormat));
                 }
 
                 have_header = true;
@@ -652,12 +653,12 @@ fn read_png_header(
                 }
             } else if &kind == b"IDAT" {
                 if !have_header {
-                    return Err(b"corrupted PNG (no header)");
+                    return Err(tr(Text::ImgPngNoHeader));
                 }
 
                 return Ok((header, file.position(), length));
             } else if &kind == b"IEND" {
-                return Err(b"PNG has no image data");
+                return Err(tr(Text::ImgPngNoData));
             } else {
                 file.skip(length as u64 + 4)?;
             }
@@ -690,7 +691,7 @@ impl Input for PngInput<'_> {
                     self.file.skip(4)?;
                     self.started = false;
                 } else if &kind == b"IEND" {
-                    return Err(b"unexpected end of PNG data");
+                    return Err(tr(Text::ImgUnexpectedPngEnd));
                 } else {
                     self.file.skip(length as u64 + 4)?;
                 }
@@ -727,7 +728,7 @@ fn decode_png(
     if header.interlaced {
         let source = match png.source.take() {
             Some(source) => source,
-            None => return Err(b"not enough memory for interlaced PNG"),
+            None => return Err(tr(Text::ImgInterlacedMemory)),
         };
         return decode_png_interlaced(&mut png, &header, surface, scale, source);
     }
@@ -848,7 +849,7 @@ fn decode_png_interlaced(
         let row_bytes = pass_row_bytes(header, pass_width);
 
         if row_bytes == 0 || row_bytes > MAX_ROW_BYTES {
-            return Err(b"image is too large");
+            return Err(tr(Text::ImgTooLarge));
         }
 
         let (current, previous) = row_buffers();
@@ -1213,14 +1214,14 @@ fn huffman_decode(table: &Huffman, bits: &mut Bits<'_>) -> Result<u16, &'static 
                 .symbols
                 .get(symbol)
                 .copied()
-                .ok_or(b"corrupted DEFLATE code");
+                .ok_or(tr(Text::ImgDeflateCode));
         }
 
         index += count as usize;
         first = (first + count) << 1;
     }
 
-    Err(b"corrupted DEFLATE code")
+    Err(tr(Text::ImgDeflateCode))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1250,11 +1251,11 @@ impl<'a> Deflate<'a> {
         input.read_exact(&mut header)?;
 
         if header[0] & 0x0f != 8 || (header[0] >> 4) > 7 {
-            return Err(b"unsupported zlib stream");
+            return Err(tr(Text::ImgZlibStream));
         }
 
         if ((header[0] as u16) << 8 | header[1] as u16) % 31 != 0 || header[1] & 0x20 != 0 {
-            return Err(b"corrupted zlib header");
+            return Err(tr(Text::ImgZlibHeader));
         }
 
         Ok(Self {
@@ -1311,7 +1312,7 @@ impl<'a> Deflate<'a> {
                                 u16::from_le_bytes([length[2], length[3]]);
 
                             if stored_length ^ complement != 0xffff {
-                                return Err(b"corrupted stored block");
+                                return Err(tr(Text::ImgStoredBlock));
                             }
 
                             self.block = Block::Stored(stored_length as u32);
@@ -1329,16 +1330,16 @@ impl<'a> Deflate<'a> {
                             }
 
                             self.literal =
-                                build_huffman(&literal).ok_or(b"corrupted DEFLATE table" as &'static [u8])?;
+                                build_huffman(&literal).ok_or(tr(Text::ImgDeflateTable))?;
                             self.distance = build_huffman(&[5u8; 32])
-                                .ok_or(b"corrupted DEFLATE table" as &'static [u8])?;
+                                .ok_or(tr(Text::ImgDeflateTable))?;
                             self.block = Block::Huffman;
                         }
                         2 => {
                             self.build_dynamic()?;
                             self.block = Block::Huffman;
                         }
-                        _ => return Err(b"invalid DEFLATE block"),
+                        _ => return Err(tr(Text::ImgDeflateBlock)),
                     }
                 }
                 Block::Stored(remaining) => {
@@ -1390,13 +1391,13 @@ impl<'a> Deflate<'a> {
                     let distance = distance as usize + extra;
 
                     if distance == 0 || distance > self.have {
-                        return Err(b"corrupted DEFLATE distance");
+                        return Err(tr(Text::ImgDeflateDistance));
                     }
 
                     self.copy_distance = distance;
                     self.copy_remaining = length;
                 }
-                Block::Done => return Err(b"unexpected end of image data"),
+                Block::Done => return Err(tr(Text::ImgUnexpectedImageEnd)),
             }
         }
     }
@@ -1411,7 +1412,7 @@ impl<'a> Deflate<'a> {
         let code_count = self.bits.read(4)? as usize + 4;
 
         if literal_count > 288 || distance_count > 32 || code_count > 19 {
-            return Err(b"corrupted DEFLATE header");
+            return Err(tr(Text::ImgDeflateHeader));
         }
 
         let mut code_lengths = [0u8; 19];
@@ -1421,7 +1422,7 @@ impl<'a> Deflate<'a> {
         }
 
         let code_table =
-            build_huffman(&code_lengths).ok_or(b"corrupted DEFLATE table" as &'static [u8])?;
+            build_huffman(&code_lengths).ok_or(tr(Text::ImgDeflateTable))?;
         let mut lengths = [0u8; 320];
         let total = literal_count + distance_count;
         let mut index = 0usize;
@@ -1436,7 +1437,7 @@ impl<'a> Deflate<'a> {
                 }
                 16 => {
                     if index == 0 {
-                        return Err(b"corrupted DEFLATE repeat");
+                        return Err(tr(Text::ImgDeflateRepeat));
                     }
 
                     let count = self.bits.read(2)? as usize + 3;
@@ -1444,7 +1445,7 @@ impl<'a> Deflate<'a> {
 
                     for _ in 0..count {
                         if index >= total {
-                            return Err(b"corrupted DEFLATE repeat");
+                            return Err(tr(Text::ImgDeflateRepeat));
                         }
 
                         lengths[index] = value;
@@ -1455,7 +1456,7 @@ impl<'a> Deflate<'a> {
                     let count = self.bits.read(3)? as usize + 3;
 
                     if index + count > total {
-                        return Err(b"corrupted DEFLATE repeat");
+                        return Err(tr(Text::ImgDeflateRepeat));
                     }
 
                     index += count;
@@ -1464,19 +1465,19 @@ impl<'a> Deflate<'a> {
                     let count = self.bits.read(7)? as usize + 11;
 
                     if index + count > total {
-                        return Err(b"corrupted DEFLATE repeat");
+                        return Err(tr(Text::ImgDeflateRepeat));
                     }
 
                     index += count;
                 }
-                _ => return Err(b"corrupted DEFLATE repeat"),
+                _ => return Err(tr(Text::ImgDeflateRepeat)),
             }
         }
 
         self.literal = build_huffman(&lengths[..literal_count])
-            .ok_or(b"corrupted DEFLATE table" as &'static [u8])?;
+            .ok_or(tr(Text::ImgDeflateTable))?;
         self.distance = build_huffman(&lengths[literal_count..total])
-            .ok_or(b"corrupted DEFLATE table" as &'static [u8])?;
+            .ok_or(tr(Text::ImgDeflateTable))?;
         Ok(())
     }
 }
@@ -1491,10 +1492,10 @@ fn length_code(symbol: u16) -> Result<(u16, u8), &'static [u8]> {
         4, 5, 5, 5, 5, 0,
     ];
 
-    let index = symbol.checked_sub(257).ok_or(b"bad DEFLATE length" as &'static [u8])? as usize;
+    let index = symbol.checked_sub(257).ok_or(tr(Text::ImgDeflateLength) as &'static [u8])? as usize;
 
     if index >= BASE.len() {
-        return Err(b"bad DEFLATE length");
+        return Err(tr(Text::ImgDeflateLength));
     }
 
     Ok((BASE[index], EXTRA[index]))
@@ -1514,7 +1515,7 @@ fn distance_code(symbol: u16) -> Result<(u16, u8), &'static [u8]> {
     let index = symbol as usize;
 
     if index >= BASE.len() {
-        return Err(b"bad DEFLATE distance");
+        return Err(tr(Text::ImgDeflateDistance));
     }
 
     Ok((BASE[index], EXTRA[index]))
@@ -1551,7 +1552,7 @@ fn read_bmp_header_from(input: &mut dyn Input) -> Result<BmpHeader, &'static [u8
     input.read_exact(&mut file_header)?;
 
     if &file_header[..2] != b"BM" {
-        return Err(b"not a BMP file");
+        return Err(tr(Text::ImgNotBmp));
     }
 
     let data_offset = u32::from_le_bytes([
@@ -1566,7 +1567,7 @@ fn read_bmp_header_from(input: &mut dyn Input) -> Result<BmpHeader, &'static [u8
     let dib_size = u32::from_le_bytes([dib[0], dib[1], dib[2], dib[3]]);
 
     if dib_size < 40 {
-        return Err(b"unsupported BMP header");
+        return Err(tr(Text::ImgBmpHeader));
     }
 
     let width = i32::from_le_bytes([dib[4], dib[5], dib[6], dib[7]]);
@@ -1576,11 +1577,11 @@ fn read_bmp_header_from(input: &mut dyn Input) -> Result<BmpHeader, &'static [u8
     let colors_used = u32::from_le_bytes([dib[32], dib[33], dib[34], dib[35]]);
 
     if width == 0 || height == 0 {
-        return Err(b"corrupted BMP size");
+        return Err(tr(Text::ImgBmpSize));
     }
 
     if !matches!(depth, 1 | 4 | 8 | 16 | 24 | 32) {
-        return Err(b"unsupported BMP color depth");
+        return Err(tr(Text::ImgBmpDepth));
     }
 
     // BI_RGB (0) — обычный порядок; BI_BITFIELDS (3) и
@@ -1589,11 +1590,11 @@ fn read_bmp_header_from(input: &mut dyn Input) -> Result<BmpHeader, &'static [u8
         0 => 0,
         3 => 12,
         6 => 16,
-        _ => return Err(b"unsupported compressed BMP"),
+        _ => return Err(tr(Text::ImgBmpCompressed)),
     };
 
     if mask_bytes > 0 && !matches!(depth, 16 | 32) {
-        return Err(b"unsupported BMP bitfields");
+        return Err(tr(Text::ImgBmpBitfields));
     }
 
     let mut red_mask = 0u32;
@@ -1618,7 +1619,7 @@ fn read_bmp_header_from(input: &mut dyn Input) -> Result<BmpHeader, &'static [u8
     let row_bytes = ((width as usize * depth as usize).div_ceil(32)) * 4;
 
     if row_bytes == 0 || row_bytes > MAX_ROW_BYTES {
-        return Err(b"image is too large");
+        return Err(tr(Text::ImgTooLarge));
     }
 
     // Маски входят либо в DIB-заголовок (V3+), либо идут сразу за
@@ -1660,7 +1661,7 @@ fn read_bmp_header_from(input: &mut dyn Input) -> Result<BmpHeader, &'static [u8
     let consumed = 14 + dib_size as u64 + external_masks + palette_len as u64 * 4;
 
     if (data_offset as u64) < consumed {
-        return Err(b"corrupted BMP palette offset");
+        return Err(tr(Text::ImgBmpPalette));
     }
 
     if data_offset as u64 > consumed {

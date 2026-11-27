@@ -10,7 +10,9 @@ use crate::keyboard::{self, Key};
 use crate::vga;
 
 /// Максимальный размер редактируемого текста.
-const MAX_TEXT: usize = 8192;
+///
+/// 64 КиБ достаточно для полного текста GNU GPL v3.0 (около 35 КБ).
+const MAX_TEXT: usize = 65536;
 /// UTF-8 представление не может быть длиннее двух байт на символ CP866.
 const MAX_UTF8: usize = MAX_TEXT * 2;
 
@@ -359,7 +361,7 @@ pub fn run(name: &[u8]) -> Result<Outcome, FsError> {
     }
 
     if editor.truncated {
-        editor.set_status(b"File truncated to 8192 bytes");
+        editor.set_status(b"File truncated to 65536 bytes");
     }
 
     let mut needs_render = true;

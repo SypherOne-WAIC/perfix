@@ -5,6 +5,7 @@
 //! `kernel/src/pterm.rs`). Здесь хранятся только прокручиваемый буфер
 //! вывода, строка ввода и приглашение с раскладкой и каталогом.
 
+use crate::locale::{tr, Text};
 use crate::{Key, Platform, PROMPT_COLOR, TEXT_COLOR, WINDOW_COLOR};
 
 /// Ширина терминала в символах.
@@ -33,6 +34,8 @@ pub struct Terminal {
     count: usize,
     input: [u8; COLS],
     input_len: usize,
+    /// Позиция каретки в строке ввода (0..=input_len).
+    cursor: usize,
     prompt: [u8; PROMPT_CAPACITY],
     prompt_len: usize,
     /// История команд: 0 — самая старая, `history_count - 1` — последняя.
@@ -56,6 +59,7 @@ impl Terminal {
             count: 0,
             input: [0; COLS],
             input_len: 0,
+            cursor: 0,
             prompt: [0; PROMPT_CAPACITY],
             prompt_len: 0,
             history: [[0; COLS]; HISTORY_DEPTH],
@@ -146,6 +150,7 @@ impl Terminal {
         let length = self.input_len.min(out.len());
         out[..length].copy_from_slice(&self.input[..length]);
         self.input_len = 0;
+        self.cursor = 0;
         self.history_pos = None;
         self.draft_len = 0;
         length
@@ -196,6 +201,7 @@ impl Terminal {
         self.input = [0; COLS];
         self.input[..length].copy_from_slice(&self.history[index][..length]);
         self.input_len = length;
+        self.cursor = length;
         self.history_pos = Some(index);
     }
 
@@ -237,6 +243,7 @@ impl Terminal {
         self.input = [0; COLS];
         self.input[..length].copy_from_slice(&self.draft[..length]);
         self.input_len = length;
+        self.cursor = length;
         self.history_pos = None;
         true
     }
@@ -250,13 +257,14 @@ impl Terminal {
     pub fn reset(&mut self) {
         self.clear();
         self.input_len = 0;
+        self.cursor = 0;
         self.history_pos = None;
         self.draft_len = 0;
         self.secret = false;
 
-        self.push_line(b"Perfix pterm");
-        self.push_line(b"Commands are executed by the Perfix shell.");
-        self.push_line(b"Type help to list commands, exit to close pdesk.");
+        self.push_line(tr(Text::TermWelcome));
+        self.push_line(tr(Text::TermCommands));
+        self.push_line(tr(Text::TermHelp));
         self.push_line(b"");
     }
 
@@ -268,8 +276,11 @@ impl Terminal {
             Key::Char(ch) => {
                 // Оставляем место под приглашение и каретку.
                 if self.input_len + self.prompt_len < COLS {
-                    self.input[self.input_len] = ch;
+                    self.input
+                        .copy_within(self.cursor..self.input_len, self.cursor + 1);
+                    self.input[self.cursor] = ch;
                     self.input_len += 1;
+                    self.cursor += 1;
                     true
                 } else {
                     false
@@ -277,8 +288,58 @@ impl Terminal {
             }
 
             Key::Backspace => {
-                if self.input_len > 0 {
+                if self.cursor > 0 {
+                    self.input
+                        .copy_within(self.cursor..self.input_len, self.cursor - 1);
                     self.input_len -= 1;
+                    self.cursor -= 1;
+                    true
+                } else {
+                    false
+                }
+            }
+
+            Key::Delete => {
+                if self.cursor < self.input_len {
+                    self.input
+                        .copy_within(self.cursor + 1..self.input_len, self.cursor);
+                    self.input_len -= 1;
+                    true
+                } else {
+                    false
+                }
+            }
+
+            Key::ArrowLeft => {
+                if self.cursor > 0 {
+                    self.cursor -= 1;
+                    true
+                } else {
+                    false
+                }
+            }
+
+            Key::ArrowRight => {
+                if self.cursor < self.input_len {
+                    self.cursor += 1;
+                    true
+                } else {
+                    false
+                }
+            }
+
+            Key::Home => {
+                if self.cursor > 0 {
+                    self.cursor = 0;
+                    true
+                } else {
+                    false
+                }
+            }
+
+            Key::End => {
+                if self.cursor < self.input_len {
+                    self.cursor = self.input_len;
                     true
                 } else {
                     false
@@ -323,7 +384,7 @@ impl Terminal {
 
         if self.secret {
             // Пароль не показываем: только подпись и звёздочки.
-            let label = b"password: ";
+            let label = tr(Text::TermPassword);
             let label_len = label.len().min(columns);
             let stars_len = self
                 .input_len
@@ -346,7 +407,8 @@ impl Terminal {
                 WINDOW_COLOR,
             );
 
-            caret_x = area.x + (label_len + stars_len) as i32 * CHAR_WIDTH;
+            let cursor = self.cursor.min(stars_len);
+            caret_x = area.x + (label_len + cursor) as i32 * CHAR_WIDTH;
         } else {
             let prompt_len = self.prompt_len.min(columns);
             let input_len = self.input_len.min(columns - prompt_len);
@@ -366,15 +428,16 @@ impl Terminal {
                 WINDOW_COLOR,
             );
 
-            caret_x = area.x + (prompt_len + input_len) as i32 * CHAR_WIDTH;
+            let cursor = self.cursor.min(input_len);
+            caret_x = area.x + (prompt_len + cursor) as i32 * CHAR_WIDTH;
         }
 
-        // Каретка ввода подчёркивает позицию следующего символа.
+        // Каретка — тонкая вертикальная черта, как в tedit.
         platform.fill_rect(
             caret_x,
-            input_y + CHAR_HEIGHT - 2,
-            CHAR_WIDTH,
+            input_y,
             2,
+            CHAR_HEIGHT,
             PROMPT_COLOR,
         );
     }

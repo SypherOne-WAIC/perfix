@@ -6,6 +6,7 @@
 //! Ctrl+X — выйти, Ctrl+K — вырезать строку, Ctrl+U — вставить, Ctrl+G —
 //! подсказка, Ctrl+C — очистить строку состояния.
 
+use crate::locale::{backend_message, tr, Text};
 use crate::window::Rect;
 use crate::{push_decimal, push_text, Key, Platform};
 
@@ -15,7 +16,11 @@ pub const CONTENT_WIDTH: i32 = 732;
 pub const CONTENT_HEIGHT: i32 = 556;
 
 /// Максимальный размер редактируемого текста (как в консольном tedit).
-pub const MAX_TEXT: usize = 8192;
+///
+/// 64 КиБ хватает для полного текста GNU GPL v3.0 (около 35 КБ) и
+/// оставляет место для правок. Буфер редактора хранится в [`Editor`],
+/// поэтому файл не приходится копировать через промежуточный массив.
+pub const MAX_TEXT: usize = 65536;
 /// Ёмкость абсолютного пути к файлу.
 pub const PATH_CAPACITY: usize = 512;
 
@@ -71,15 +76,34 @@ enum Menu {
 }
 
 /// Пункты строки меню: меню, подпись и смещение от левого края области.
-const MENU_BUTTONS: [(Menu, &[u8], i32); 5] = [
-    (Menu::File, b"File", 8),
-    (Menu::Edit, b"Edit", 56),
-    (Menu::Format, b"Format", 104),
-    (Menu::View, b"View", 168),
-    (Menu::Help, b"Help", 216),
+const MENU_BUTTONS: [(Menu, Text); 5] = [
+    (Menu::File, Text::EditFile),
+    (Menu::Edit, Text::EditEdit),
+    (Menu::Format, Text::EditFormat),
+    (Menu::View, Text::EditView),
+    (Menu::Help, Text::EditHelp),
 ];
 
 const MENU_BUTTON_PAD: i32 = 6;
+/// Промежуток между кнопками строки меню.
+const MENU_BUTTON_GAP: i32 = 4;
+/// Отступ первой кнопки от левого края.
+const MENU_BUTTON_LEFT: i32 = 8;
+
+/// Кнопки меню с учётом длины перевода: подписи не наезжают друг на друга.
+fn menu_buttons() -> [(Menu, Text, i32); 5] {
+    let mut result = [(Menu::File, Text::EditFile, MENU_BUTTON_LEFT); 5];
+    let mut offset = MENU_BUTTON_LEFT;
+
+    for (index, &(menu, label)) in MENU_BUTTONS.iter().enumerate() {
+        result[index] = (menu, label, offset);
+        offset += tr(label).len() as i32 * CHAR_WIDTH
+            + 2 * MENU_BUTTON_PAD
+            + MENU_BUTTON_GAP;
+    }
+
+    result
+}
 const MENU_PANEL_WIDTH: i32 = 190;
 const MENU_ROW_HEIGHT: i32 = 20;
 const MENU_PANEL_PAD: i32 = 4;
@@ -195,8 +219,40 @@ impl Editor {
         existed: bool,
         truncated: bool,
     ) {
-        self.len = text.len().min(MAX_TEXT);
-        self.data[..self.len].copy_from_slice(&text[..self.len]);
+        let length = text.len().min(MAX_TEXT);
+        self.data[..length].copy_from_slice(&text[..length]);
+        self.set_loaded(path, length, existed, truncated);
+    }
+
+    /// Загружает файл прямо в буфер редактора.
+    ///
+    /// Текст читается непосредственно в `data`, без промежуточной копии
+    /// на стеке. Это позволяет открывать большие файлы (например, полный
+    /// текст GNU GPL v3.0) и не расходовать лишние 64 КиБ стека.
+    pub fn load(
+        &mut self,
+        platform: &mut dyn Platform,
+        name: &[u8],
+    ) -> Result<(), &'static [u8]> {
+        let mut path = [0u8; PATH_CAPACITY];
+        let info = platform.load_text_file(name, &mut self.data, &mut path)?;
+        let length = info.length.min(MAX_TEXT);
+        let path_length = info.path_length.min(PATH_CAPACITY);
+        self.set_loaded(&path[..path_length], length, info.existed, info.truncated);
+        Ok(())
+    }
+
+    /// Приводит состояние редактора к только что загруженному тексту.
+    ///
+    /// `length` — сколько байт уже лежит в `data`; `path` — имя файла.
+    fn set_loaded(
+        &mut self,
+        path: &[u8],
+        length: usize,
+        existed: bool,
+        truncated: bool,
+    ) {
+        self.len = length.min(MAX_TEXT);
         self.name_len = path.len().min(PATH_CAPACITY);
         self.name[..self.name_len].copy_from_slice(&path[..self.name_len]);
         self.cursor = 0;
@@ -210,9 +266,9 @@ impl Editor {
         self.clear_status();
 
         if truncated {
-            self.set_status(b"File truncated to 8192 bytes", true);
+            self.set_status(tr(Text::EditTruncatedFile), true);
         } else if !existed {
-            self.set_status(b"New file", false);
+            self.set_status(tr(Text::EditNewFile), false);
         }
     }
 
@@ -256,7 +312,7 @@ impl Editor {
         if self.dirty {
             self.mode = Mode::ConfirmExit;
             self.menu = None;
-            self.set_status(b"Save modified buffer? Y=yes N=no ^C=cancel", false);
+            self.set_status(tr(Text::EditSavePrompt), false);
             EditorOutcome::Redraw
         } else {
             EditorOutcome::Close
@@ -275,7 +331,7 @@ impl Editor {
             self.save_as_len = self.name_len.min(PATH_CAPACITY);
             self.save_as_path[..self.save_as_len]
                 .copy_from_slice(&self.name[..self.save_as_len]);
-            self.set_status(b"Save as: enter a file name", false);
+            self.set_status(tr(Text::EditSaveAsPrompt), false);
             return;
         }
 
@@ -294,7 +350,7 @@ impl Editor {
             }
         }
 
-        self.set_status(b"Save as: enter a file name", false);
+        self.set_status(tr(Text::EditSaveAsPrompt), false);
     }
 
     /// Ввод пути в диалоге Save As.
@@ -321,7 +377,7 @@ impl Editor {
             }
             Key::Enter => {
                 if self.save_as_len == 0 {
-                    self.set_status(b"Save failed: no file name", true);
+                    self.set_status(tr(Text::EditSaveNoName), true);
                     return EditorOutcome::Redraw;
                 }
 
@@ -350,7 +406,7 @@ impl Editor {
     /// Имя файла без каталога.
     fn base_name(&self) -> &[u8] {
         if self.name_len == 0 {
-            return b"untitled";
+            return tr(Text::EditUntitled);
         }
 
         let name = &self.name[..self.name_len];
@@ -397,7 +453,7 @@ impl Editor {
     /// Сохраняет файл. Возвращает `true` при успехе.
     fn save(&mut self, platform: &mut dyn Platform) -> bool {
         if self.name_len == 0 {
-            self.set_status(b"Save failed: no file name", true);
+            self.set_status(tr(Text::EditSaveNoName), true);
             return false;
         }
 
@@ -407,17 +463,17 @@ impl Editor {
                 self.existed = true;
 
                 let mut line = [0u8; STATUS_CAPACITY];
-                let mut length = push_text(&mut line, 0, b"Saved: ");
+                let mut length = push_text(&mut line, 0, tr(Text::EditSavedPrefix));
                 length = push_text(&mut line, length, self.base_name());
                 length = push_text(&mut line, length, b" (");
                 length = push_decimal(&mut line, length, bytes as u32);
-                length = push_text(&mut line, length, b" bytes)");
+                length = push_text(&mut line, length, tr(Text::EditBytesSuffix));
                 self.set_status(&line[..length], false);
 
                 true
             }
             Err(message) => {
-                self.set_error(b"Save failed: ", message);
+                self.set_error(tr(Text::EditSaveFailedPrefix), backend_message(message));
                 false
             }
         }
@@ -433,17 +489,17 @@ impl Editor {
                 self.existed = true;
 
                 let mut line = [0u8; STATUS_CAPACITY];
-                let mut length = push_text(&mut line, 0, b"Saved: ");
+                let mut length = push_text(&mut line, 0, tr(Text::EditSavedPrefix));
                 length = push_text(&mut line, length, self.base_name());
                 length = push_text(&mut line, length, b" (");
                 length = push_decimal(&mut line, length, bytes as u32);
-                length = push_text(&mut line, length, b" bytes)");
+                length = push_text(&mut line, length, tr(Text::EditBytesSuffix));
                 self.set_status(&line[..length], false);
 
                 true
             }
             Err(message) => {
-                self.set_error(b"Save failed: ", message);
+                self.set_error(tr(Text::EditSaveFailedPrefix), backend_message(message));
                 false
             }
         }
@@ -555,7 +611,7 @@ impl Editor {
             }
             Key::Control(b'g') => {
                 self.set_status(
-                    b"Arrows/Home/End/PgUp/PgDn move  ^O save  ^S save as  ^X exit  ^K cut  ^U paste",
+                    tr(Text::EditHelpHintFull),
                     false,
                 );
                 EditorOutcome::Redraw
@@ -603,7 +659,7 @@ impl Editor {
     fn insert(&mut self, bytes: &[u8]) {
         if bytes.is_empty() || self.len + bytes.len() > self.data.len() {
             if !bytes.is_empty() {
-                self.set_status(b"Buffer full: file is too large", true);
+                self.set_status(tr(Text::EditBufferFullFile), true);
             }
             return;
         }
@@ -678,7 +734,7 @@ impl Editor {
         let cut_len = content_len + if has_newline { 1 } else { 0 };
 
         if cut_len > CUT_CAPACITY {
-            self.set_status(b"Line is too long for the cut buffer", true);
+            self.set_status(tr(Text::EditLineTooLong), true);
             return;
         }
 
@@ -691,24 +747,24 @@ impl Editor {
         }
 
         if self.cut_len == 0 {
-            self.set_status(b"Nothing to cut", true);
+            self.set_status(tr(Text::EditNothingToCut), true);
             return;
         }
 
         self.delete_range(start, cut_len);
         self.cursor = start.min(self.len);
         self.dirty = true;
-        self.set_status(b"Cut current line  (^U to paste)", false);
+        self.set_status(tr(Text::EditCutLineHint), false);
     }
 
     fn paste(&mut self) {
         if self.cut_len == 0 {
-            self.set_status(b"Nothing to paste", true);
+            self.set_status(tr(Text::EditNothingToPaste), true);
             return;
         }
 
         if self.len + self.cut_len > self.data.len() {
-            self.set_status(b"Buffer full: cannot paste", true);
+            self.set_status(tr(Text::EditBufferFullPaste), true);
             return;
         }
 
@@ -732,8 +788,8 @@ impl Editor {
 
         // Строка меню.
         if y >= area.y && y < area.y + MENU_HEIGHT {
-            for &(menu, label, offset) in MENU_BUTTONS.iter() {
-                if menu_button_rect(area, offset, label).contains(x, y) {
+            for (menu, label, offset) in menu_buttons() {
+                if menu_button_rect(area, offset, tr(label)).contains(x, y) {
                     self.menu = if self.menu == Some(menu) {
                         None
                     } else {
@@ -840,13 +896,13 @@ impl Editor {
             }
             (Menu::Help, 0) => {
                 self.set_status(
-                    b"Arrows/Home/End/PgUp/PgDn move  ^O save  ^X exit  ^K cut  ^U paste",
+                    tr(Text::EditHelpHintShort),
                     false,
                 );
                 ClickOutcome::Redraw
             }
             (Menu::Help, _) => {
-                self.set_status(b"tedit 0.3.0 - Perfix Notepad-style editor", false);
+                self.set_status(tr(Text::EditAboutText), false);
                 ClickOutcome::Redraw
             }
         }
@@ -870,8 +926,8 @@ impl Editor {
         // Строка меню, как в «Блокноте».
         platform.fill_rect(area.x, area.y, area.width, MENU_HEIGHT, MENU_BG);
 
-        for &(menu, label, offset) in MENU_BUTTONS.iter() {
-            let button = menu_button_rect(area, offset, label);
+        for (menu, label, offset) in menu_buttons() {
+            let button = menu_button_rect(area, offset, tr(label));
             let background = if self.menu == Some(menu) {
                 MENU_PANEL_BG
             } else {
@@ -891,7 +947,7 @@ impl Editor {
             platform.draw_text(
                 area.x + offset,
                 area.y + 3,
-                label,
+                tr(label),
                 MENU_TEXT,
                 background,
             );
@@ -1003,14 +1059,14 @@ impl Editor {
         platform.draw_text(
             panel.x + 10,
             panel.y + 6,
-            b"Save As",
+            tr(Text::EditSaveAsTitle),
             MENU_TEXT,
             MENU_PANEL_BG,
         );
         platform.draw_text(
             panel.x + 10,
             panel.y + 30,
-            b"File name:",
+            tr(Text::EditFileName),
             MENU_TEXT,
             MENU_PANEL_BG,
         );
@@ -1035,7 +1091,7 @@ impl Editor {
             platform.draw_text(
                 text_x,
                 text_y,
-                b"/path/file.txt",
+                tr(Text::EditPathHint),
                 STATUS_TEXT,
                 PAPER,
             );
@@ -1055,7 +1111,7 @@ impl Editor {
         platform.draw_text(
             panel.x + 10,
             panel.y + 82,
-            b"Enter - save   Esc - cancel",
+            tr(Text::EditSaveCancel),
             STATUS_TEXT,
             MENU_PANEL_BG,
         );
@@ -1087,7 +1143,7 @@ impl Editor {
             platform.draw_text(
                 panel.x + 10,
                 row_y + 2,
-                label,
+                tr(label),
                 MENU_TEXT,
                 MENU_PANEL_BG,
             );
@@ -1158,11 +1214,11 @@ impl Editor {
             left_len = push_text(&mut left, left_len, self.base_name());
 
             if self.dirty {
-                left_len = push_text(&mut left, left_len, b"  [Modified]");
+                left_len = push_text(&mut left, left_len, tr(Text::EditModified));
             }
 
             if self.truncated {
-                left_len = push_text(&mut left, left_len, b"  [Truncated]");
+                left_len = push_text(&mut left, left_len, tr(Text::EditTruncated));
             }
         }
 
@@ -1181,9 +1237,9 @@ impl Editor {
         );
 
         let mut right = [0u8; 32];
-        let mut right_len = push_text(&mut right, 0, b"Ln ");
+        let mut right_len = push_text(&mut right, 0, tr(Text::EditLinePrefix));
         right_len = push_decimal(&mut right, right_len, line_number(data, self.cursor) as u32 + 1);
-        right_len = push_text(&mut right, right_len, b", Col ");
+        right_len = push_text(&mut right, right_len, tr(Text::EditColumnPrefix));
         right_len = push_decimal(
             &mut right,
             right_len,
@@ -1474,11 +1530,11 @@ fn menu_button_rect(area: Rect, offset: i32, label: &[u8]) -> Rect {
 
 /// Прямоугольник выпадающей панели меню.
 fn menu_panel_rect(area: Rect, menu: Menu) -> Rect {
-    let offset = MENU_BUTTONS
+    let offset = menu_buttons()
         .iter()
         .find(|(item, _, _)| *item == menu)
         .map(|(_, _, offset)| *offset)
-        .unwrap_or(8);
+        .unwrap_or(MENU_BUTTON_LEFT);
 
     let width = MENU_PANEL_WIDTH.min(area.width - offset);
     let height = MENU_PANEL_PAD * 2 + menu_len(menu) as i32 * MENU_ROW_HEIGHT;
@@ -1501,29 +1557,29 @@ fn menu_len(menu: Menu) -> usize {
 }
 
 /// Подпись пункта меню (зависит от текущих настроек).
-fn menu_label(menu: Menu, index: usize, wrap: bool, show_status: bool) -> &'static [u8] {
+fn menu_label(menu: Menu, index: usize, wrap: bool, show_status: bool) -> Text {
     match (menu, index) {
-        (Menu::File, 0) => b"Save",
-        (Menu::File, 1) => b"Save As...",
-        (Menu::File, _) => b"Exit",
-        (Menu::Edit, 0) => b"Cut line",
-        (Menu::Edit, _) => b"Paste",
+        (Menu::File, 0) => Text::EditSave,
+        (Menu::File, 1) => Text::EditSaveAs,
+        (Menu::File, _) => Text::EditExit,
+        (Menu::Edit, 0) => Text::EditCutLine,
+        (Menu::Edit, _) => Text::EditPaste,
         (Menu::Format, _) => {
             if wrap {
-                b"Word wrap: on"
+                Text::EditWrapOn
             } else {
-                b"Word wrap: off"
+                Text::EditWrapOff
             }
         }
         (Menu::View, _) => {
             if show_status {
-                b"Status bar: on"
+                Text::EditStatusOn
             } else {
-                b"Status bar: off"
+                Text::EditStatusOff
             }
         }
-        (Menu::Help, 0) => b"Keyboard shortcuts",
-        (Menu::Help, _) => b"About tedit",
+        (Menu::Help, 0) => Text::EditShortcuts,
+        (Menu::Help, _) => Text::EditAbout,
     }
 }
 

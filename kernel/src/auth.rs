@@ -589,6 +589,9 @@ fn set_session(account: &Account) {
 }
 
 /// Записывает строку в экран и читает ввод до Enter.
+///
+/// Строка редактируется как в tedit: стрелки влево/вправо, Home/End,
+/// Backspace и Delete двигают каретку и меняют текст в её позиции.
 pub(crate) fn read_line(
     prompt: &[u8],
     mask: bool,
@@ -596,34 +599,60 @@ pub(crate) fn read_line(
     row: &mut usize,
 ) -> usize {
     let mut length = 0usize;
-    let mut column = prompt.len();
+    let mut cursor = 0usize;
 
     vga::print_at(*row, 0, prompt);
+    vga::set_cursor(*row, prompt.len());
 
     loop {
         match keyboard::read_key() {
             keyboard::Key::Enter => {
+                vga::hide_cursor();
                 *row += 1;
                 return length;
             }
             keyboard::Key::Backspace => {
-                if length > 0 {
+                if cursor > 0 {
+                    out.copy_within(cursor..length, cursor - 1);
                     length -= 1;
-
-                    if column > prompt.len() {
-                        column -= 1;
-                        vga::print_at(*row, column, b" ");
-                    }
+                    cursor -= 1;
+                    redraw_line(prompt, out, length, cursor, mask, *row);
                 }
             }
+            keyboard::Key::Delete => {
+                if cursor < length {
+                    out.copy_within(cursor + 1..length, cursor);
+                    length -= 1;
+                    redraw_line(prompt, out, length, cursor, mask, *row);
+                }
+            }
+            keyboard::Key::ArrowLeft => {
+                if cursor > 0 {
+                    cursor -= 1;
+                    vga::set_cursor(*row, prompt.len() + cursor);
+                }
+            }
+            keyboard::Key::ArrowRight => {
+                if cursor < length {
+                    cursor += 1;
+                    vga::set_cursor(*row, prompt.len() + cursor);
+                }
+            }
+            keyboard::Key::Home => {
+                cursor = 0;
+                vga::set_cursor(*row, prompt.len());
+            }
+            keyboard::Key::End => {
+                cursor = length;
+                vga::set_cursor(*row, prompt.len() + cursor);
+            }
             keyboard::Key::Character(ch) => {
-                if ch >= 0x20 && length < out.len() && column < 79 {
-                    out[length] = ch;
+                if ch >= 0x20 && length < out.len() && prompt.len() + length < 79 {
+                    out.copy_within(cursor..length, cursor + 1);
+                    out[cursor] = ch;
                     length += 1;
-
-                    let shown = if mask { b'*' } else { ch };
-                    vga::print_at(*row, column, &[shown]);
-                    column += 1;
+                    cursor += 1;
+                    redraw_line(prompt, out, length, cursor, mask, *row);
                 }
             }
             keyboard::Key::None => unsafe {
@@ -632,6 +661,33 @@ pub(crate) fn read_line(
             _ => {}
         }
     }
+}
+
+/// Перерисовывает редактируемую строку и ставит каретку на её место.
+fn redraw_line(
+    prompt: &[u8],
+    out: &[u8],
+    length: usize,
+    cursor: usize,
+    mask: bool,
+    row: usize,
+) {
+    vga::print_at(row, 0, prompt);
+
+    let mut column = prompt.len();
+
+    for &byte in &out[..length.min(out.len())] {
+        let shown = if mask { b'*' } else { byte };
+        vga::print_at(row, column, &[shown]);
+        column += 1;
+    }
+
+    while column < vga::width() {
+        vga::print_at(row, column, b" ");
+        column += 1;
+    }
+
+    vga::set_cursor(row, prompt.len() + cursor);
 }
 
 /// Допустимое имя пользователя: 1–16 символов, безопасных для пути.

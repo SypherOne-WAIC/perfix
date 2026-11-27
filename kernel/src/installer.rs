@@ -187,7 +187,7 @@ const PERFIX_MANIFEST_PATH: &[u8] = b"/etc/pfpak/InstalledPaks/perfix/MANIFEST";
 /// показывает perfix, а `pfpak info perfix` — версию, мейнтейнера и файл
 /// `/perfix.elf`. Версия должна совпадать с версией собираемого образа.
 const PERFIX_MANIFEST: &[u8] = b"name: perfix\n\
-version: 0.3.0\n\
+version: 0.3.1\n\
 maintainer: Densikasrv\n\
 description: Perfix operating system kernel and boot files\n\
 size: 0\n\
@@ -536,6 +536,7 @@ pub fn install_with_format(
     password: &[u8],
     super_password: &[u8],
     timezone_minutes: i32,
+    locale: &[u8],
 ) -> Result<(), InstallError> {
     let kernel = kernel_payload().ok_or(InstallError::NoPayload)?;
     let boot_image = boot_image_payload().ok_or(InstallError::NoPayload)?;
@@ -656,6 +657,17 @@ pub fn install_with_format(
         .map_err(|_| InstallError::SystemFilesWriteFailed)?;
     crate::rtc::set_timezone_minutes(timezone_minutes);
 
+    // Язык интерфейса. Неизвестный код не пишем: при загрузке он всё
+    // равно означал бы английский, а так файл остаётся корректным.
+    if crate::locale::valid(locale) {
+        let mut locale_file = [0u8; 3];
+        locale_file[..2].copy_from_slice(&locale[..2]);
+        locale_file[2] = b'\n';
+        filesystem
+            .write_file_path(crate::locale::PATH, &locale_file)
+            .map_err(|_| InstallError::SystemFilesWriteFailed)?;
+    }
+
     filesystem
         .ensure_directory_path(b"/home")
         .map_err(|_| InstallError::AccountsWriteFailed)?;
@@ -688,7 +700,7 @@ pub fn install_with_format(
         .map_err(|_| InstallError::SystemFilesWriteFailed)?;
 
     // Базовый пакет perfix: установленная система сразу знает, что ядро
-    // /perfix.elf принадлежит пакету perfix 0.3.0 от Densikasrv.
+    // /perfix.elf принадлежит пакету perfix 0.3.1 от Densikasrv.
     filesystem
         .ensure_directory_path(PERFIX_PACKAGE_DIR)
         .map_err(|_| InstallError::SystemFilesWriteFailed)?;
@@ -978,6 +990,7 @@ pub fn shell_command(argument: &[u8], row: usize) -> usize {
         &credentials.password[..credentials.password_len],
         &credentials.super_password[..credentials.super_password_len],
         timezone_minutes,
+        crate::locale::code(),
     ) {
         Ok(()) => {
             crate::vga::print_at(

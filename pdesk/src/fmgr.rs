@@ -4,6 +4,7 @@
 //! список файлов. Поддерживаются навигация, открытие текста в tedit,
 //! создание и удаление каталогов, переименование, копирование и перенос.
 
+use crate::locale::{backend_message, tr, Text};
 use crate::window;
 use crate::{DiskEntry, DirEntry, Key, Platform, FILE_NAME_CAPACITY};
 
@@ -39,15 +40,15 @@ const FOLDER_COLOR: u32 = 0x00e0b040;
 const FILE_COLOR: u32 = 0x00a0b0c0;
 const STATUS_COLOR: u32 = 0x001a2430;
 
-const BUTTONS: [(&[u8], i32); 8] = [
-    (b"Up", 30),
-    (b"New", 36),
-    (b"Rename", 52),
-    (b"Delete", 50),
-    (b"Copy", 40),
-    (b"Cut", 32),
-    (b"Paste", 44),
-    (b"Open", 40),
+const BUTTONS: [(Text, i32); 8] = [
+    (Text::FmUp, 30),
+    (Text::FmNew, 36),
+    (Text::FmRename, 52),
+    (Text::FmDelete, 50),
+    (Text::FmCopy, 40),
+    (Text::FmCut, 32),
+    (Text::FmPaste, 44),
+    (Text::FmOpen, 40),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -169,7 +170,7 @@ impl Fmgr {
                 self.current_len = length;
                 self.current[..length].copy_from_slice(&path[..length]);
             } else {
-                self.set_status(b"No supported partitions found");
+                self.set_status(tr(Text::FmNoPartitions));
                 self.count = 0;
                 return;
             }
@@ -186,7 +187,7 @@ impl Fmgr {
                 if self.status_len == 0 {
                     let mut text = [0u8; STATUS_CAPACITY];
                     let mut length = 0usize;
-                    length = push_text(&mut text, length, b"Items: ");
+                    length = push_text(&mut text, length, tr(Text::FmItemsPrefix));
                     length = push_decimal(&mut text, length, self.count as u32);
                     self.set_status(&text[..length]);
                 }
@@ -313,7 +314,7 @@ impl Fmgr {
 
     fn commit_input(&mut self, platform: &mut dyn Platform) -> Outcome {
         if !self.valid_name() {
-            self.set_status(b"Invalid file name");
+            self.set_status(tr(Text::FmInvalidName));
             return Outcome::Redraw;
         }
 
@@ -325,7 +326,7 @@ impl Fmgr {
             Mode::NewFolder => platform.create_directory(&destination[..destination_len]),
             Mode::Rename => {
                 if self.selected >= self.count {
-                    Err(b"nothing selected" as &'static [u8])
+                    Err(tr(Text::FmNothingSelected) as &'static [u8])
                 } else {
                     let mut source = [0u8; PATH_CAPACITY];
                     let source_len = self.entry_path(self.selected, &mut source);
@@ -341,13 +342,13 @@ impl Fmgr {
         match result {
             Ok(()) => {
                 self.set_status(if creating {
-                    b"Folder created"
+                    tr(Text::FmFolderCreated)
                 } else {
-                    b"Renamed"
+                    tr(Text::FmRenamed)
                 });
                 self.needs_refresh = true;
             }
-            Err(message) => self.set_status(message),
+            Err(message) => self.set_status(backend_message(message)),
         }
 
         if self.needs_refresh {
@@ -368,11 +369,11 @@ impl Fmgr {
 
         match platform.remove_path(&path[..length]) {
             Ok(()) => {
-                self.set_status(b"Deleted");
+                self.set_status(tr(Text::FmDeleted));
                 self.needs_refresh = true;
                 self.refresh(platform);
             }
-            Err(message) => self.set_status(message),
+            Err(message) => self.set_status(backend_message(message)),
         }
 
         Outcome::Redraw
@@ -388,7 +389,7 @@ impl Fmgr {
         self.clipboard_len = length;
         self.clipboard[..length].copy_from_slice(&path[..length]);
         self.cut = cut;
-        self.set_status(if cut { b"Cut" } else { b"Copied" });
+        self.set_status(if cut { tr(Text::FmCutDone) } else { tr(Text::FmCopied) });
     }
 
     fn base_name(path: &[u8]) -> &[u8] {
@@ -405,7 +406,7 @@ impl Fmgr {
 
     fn paste(&mut self, platform: &mut dyn Platform) -> Outcome {
         if self.clipboard_len == 0 {
-            self.set_status(b"Clipboard is empty");
+            self.set_status(tr(Text::FmClipboardEmpty));
             return Outcome::Redraw;
         }
 
@@ -419,7 +420,7 @@ impl Fmgr {
             self.cut,
         ) {
             Ok(()) => {
-                self.set_status(if self.cut { b"Moved" } else { b"Copied" });
+                self.set_status(if self.cut { tr(Text::FmMoved) } else { tr(Text::FmCopied) });
 
                 if self.cut {
                     self.clipboard_len = 0;
@@ -429,7 +430,7 @@ impl Fmgr {
                 self.needs_refresh = true;
                 self.refresh(platform);
             }
-            Err(message) => self.set_status(message),
+            Err(message) => self.set_status(backend_message(message)),
         }
 
         Outcome::Redraw
@@ -700,7 +701,7 @@ impl Fmgr {
             platform.draw_text(
                 rect.x + 6,
                 rect.y + (rect.height - 16) / 2,
-                BUTTONS[index].0,
+                tr(BUTTONS[index].0),
                 TEXT_COLOR,
                 BUTTON_COLOR,
             );
@@ -730,7 +731,7 @@ impl Fmgr {
         platform.draw_text(
             area.x + 6,
             main_y + 1,
-            b"Disks",
+            tr(Text::FmDisks),
             MUTED_COLOR,
             SIDEBAR_COLOR,
         );
@@ -764,7 +765,7 @@ impl Fmgr {
             let label: &[u8] = match disk.kind {
                 1 => b"exFAT",
                 2 => b"ext4",
-                _ => b"other",
+                _ => tr(Text::FmOther),
             };
             platform.draw_text(
                 area.x + 70,
@@ -800,11 +801,11 @@ impl Fmgr {
 
         platform.fill_rect(list_x, main_y, width, main_height, BACKGROUND);
         platform.fill_rect(list_x, main_y, width, HEADER_HEIGHT, HEADER_COLOR);
-        platform.draw_text(list_x + 22, main_y + 1, b"Name", MUTED_COLOR, HEADER_COLOR);
+        platform.draw_text(list_x + 22, main_y + 1, tr(Text::FmName), MUTED_COLOR, HEADER_COLOR);
         platform.draw_text(
             list_x + width - 70,
             main_y + 1,
-            b"Size",
+            tr(Text::FmSize),
             MUTED_COLOR,
             HEADER_COLOR,
         );
@@ -845,7 +846,7 @@ impl Fmgr {
 
             let mut size = [0u8; 16];
             let size_len = if entry.is_dir {
-                push_text(&mut size, 0, b"DIR")
+                push_text(&mut size, 0, tr(Text::FmDir))
             } else {
                 push_size(&mut size, 0, entry.size)
             };
@@ -880,21 +881,21 @@ impl Fmgr {
 
         match self.mode {
             Mode::NewFolder => {
-                length = push_text(&mut line, length, b"New folder: ");
+                length = push_text(&mut line, length, tr(Text::FmNewFolderPrefix));
                 length = push_text(&mut line, length, &self.input[..self.input_len]);
                 length = push_text(&mut line, length, b"_");
             }
             Mode::Rename => {
-                length = push_text(&mut line, length, b"Rename to: ");
+                length = push_text(&mut line, length, tr(Text::FmRenameToPrefix));
                 length = push_text(&mut line, length, &self.input[..self.input_len]);
                 length = push_text(&mut line, length, b"_");
             }
             Mode::Delete => {
-                length = push_text(&mut line, length, b"Delete ");
+                length = push_text(&mut line, length, tr(Text::FmDeletePrefix));
                 if self.selected < self.count {
                     length = push_text(&mut line, length, self.entries[self.selected].name());
                 }
-                length = push_text(&mut line, length, b"? (y/n)");
+                length = push_text(&mut line, length, tr(Text::FmYesNo));
             }
             Mode::Browse => {
                 if self.status_len > 0 {
@@ -906,7 +907,7 @@ impl Fmgr {
                     if !entry.is_dir {
                         length = push_text(&mut line, length, b"  ");
                         length = push_size(&mut line, length, entry.size);
-                        length = push_text(&mut line, length, b" bytes");
+                        length = push_text(&mut line, length, tr(Text::FmBytes));
                     }
                 }
             }
@@ -920,15 +921,23 @@ fn button_rect(area: window::Rect, index: usize) -> window::Rect {
     let mut x = area.x + 6;
 
     for button_index in 0..index {
-        x += BUTTONS[button_index].1 + BUTTON_GAP;
+        x += button_width(button_index) + BUTTON_GAP;
     }
 
     window::Rect {
         x,
         y: area.y + 4,
-        width: BUTTONS[index].1,
+        width: button_width(index),
         height: TOOLBAR_HEIGHT - 8,
     }
+}
+
+/// Ширина кнопки: не меньше исходной, но достаточно для перевода.
+fn button_width(index: usize) -> i32 {
+    let base = BUTTONS[index].1;
+    let text_width = tr(BUTTONS[index].0).len() as i32 * 8 + 12;
+
+    text_width.max(base)
 }
 
 fn push_text(buffer: &mut [u8], mut length: usize, text: &[u8]) -> usize {

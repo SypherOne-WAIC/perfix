@@ -4,6 +4,7 @@
 //! установщик не принимает. Выбор раздела — стрелками или мышью,
 //! установка — Enter или кнопкой Install.
 
+use crate::locale::{tr, Text};
 use crate::window::Rect;
 use crate::{push_decimal, push_text, InstallTarget, Key, Platform, TEXT_COLOR, WINDOW_COLOR};
 
@@ -13,21 +14,28 @@ pub const CONTENT_WIDTH: i32 = 620;
 pub const CONTENT_HEIGHT: i32 = 480;
 
 const MAX_TARGETS: usize = 8;
-const LIST_TOP: i32 = 68;
+const LIST_TOP: i32 = 92;
 const ROW_HEIGHT: i32 = 24;
 const MAX_ROWS: usize = 5;
 const BUTTON_WIDTH: i32 = 200;
 const BUTTON_HEIGHT: i32 = 30;
 const BUTTON_BOTTOM: i32 = 60;
 
+/// Строка выбора языка над списком разделов.
+const LANGUAGE_TOP: i32 = 64;
+const LANGUAGE_HEIGHT: i32 = 22;
+const LANGUAGE_BUTTON_X: i32 = 160;
+const LANGUAGE_BUTTON_WIDTH: i32 = 52;
+const LANGUAGE_BUTTON_GAP: i32 = 8;
+
 /// Поля учётных записей.
-const FIELD_TOP: i32 = 200;
+const FIELD_TOP: i32 = 224;
 const FIELD_HEIGHT: i32 = 22;
 const FIELD_GAP: i32 = 30;
 const USERNAME_MAX: usize = 16;
 const PASSWORD_MAX: usize = 64;
 /// Поле часового пояса — после паролей.
-const TIMEZONE_TOP: i32 = 292;
+const TIMEZONE_TOP: i32 = 316;
 const TIMEZONE_HEIGHT: i32 = 22;
 const TIMEZONE_BUTTON: i32 = 22;
 /// Ни одно поле не выбрано: работают обычные горячие клавиши.
@@ -101,24 +109,35 @@ impl Installer {
         }
     }
 
+    /// Кнопка выбора языка в строке над списком разделов.
+    fn language_button_rect(&self, area: Rect, index: usize) -> Rect {
+        Rect {
+            x: area.x + LANGUAGE_BUTTON_X
+                + index as i32 * (LANGUAGE_BUTTON_WIDTH + LANGUAGE_BUTTON_GAP),
+            y: area.y + LANGUAGE_TOP,
+            width: LANGUAGE_BUTTON_WIDTH,
+            height: LANGUAGE_HEIGHT,
+        }
+    }
+
     /// Проверяет учётные данные перед установкой.
     fn credentials_error(&self) -> Option<&'static [u8]> {
         if self.username_len == 0 {
-            return Some(b"Enter a user name (1-16 characters).");
+            return Some(tr(Text::ErrEnterUserName));
         }
 
         for &byte in &self.username[..self.username_len] {
             if !(byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-') {
-                return Some(b"User name may contain only letters, digits, '_' and '-'.");
+                return Some(tr(Text::ErrUserNameChars));
             }
         }
 
         if self.password_len == 0 {
-            return Some(b"Enter a user password.");
+            return Some(tr(Text::ErrEnterPassword));
         }
 
         if self.super_password_len == 0 {
-            return Some(b"Enter a superuser password.");
+            return Some(tr(Text::ErrEnterSuperPassword));
         }
 
         None
@@ -216,12 +235,9 @@ impl Installer {
         self.loaded = true;
 
         if count == 0 {
-            self.set_status(b"No partitions found.", true);
+            self.set_status(tr(Text::NoPartitions), true);
         } else {
-            self.set_status(
-                b"Select a partition. Only ext4 installs without formatting.",
-                false,
-            );
+            self.set_status(tr(Text::SelectPartition), false);
         }
     }
 
@@ -269,10 +285,7 @@ impl Installer {
         let target = self.targets[self.selected];
 
         if !target.ext4 && !self.format {
-            self.set_status(
-                b"Partition is not ext4. Enable 'Format as ext4' to erase it.",
-                true,
-            );
+            self.set_status(tr(Text::ErrPartitionNotExt4), true);
             return;
         }
 
@@ -285,25 +298,20 @@ impl Installer {
             &self.password[..self.password_len],
             &self.super_password[..self.super_password_len],
             self.timezone,
+            crate::locale::language().code(),
         ) {
             Ok(()) => {
                 if self.format {
-                    self.set_status(
-                        b"Partition formatted as ext4, Perfix and GRUB installed.",
-                        false,
-                    );
+                    self.set_status(tr(Text::InstallOkFormat), false);
                 } else {
-                    self.set_status(
-                        b"Installed /perfix.elf and GRUB. Reboot to start Perfix.",
-                        false,
-                    );
+                    self.set_status(tr(Text::InstallOk), false);
                 }
                 // После форматирования файловая система стала ext4.
                 if self.format {
                     self.targets[self.selected].ext4 = true;
                 }
             }
-            Err(message) => self.set_error(b"Install failed: ", message),
+            Err(error) => self.set_error(tr(Text::InstallFailedPrefix), error.message()),
         }
     }
 
@@ -405,16 +413,15 @@ impl Installer {
             Key::Char(b' ') | Key::Char(b'f') | Key::Char(b'F') => {
                 self.format = !self.format;
                 if self.format {
-                    self.set_status(
-                        b"Format enabled: the selected partition will be erased.",
-                        false,
-                    );
+                    self.set_status(tr(Text::FormatEnabled), false);
                 } else {
-                    self.set_status(
-                        b"Format disabled: only existing ext4 can be installed.",
-                        false,
-                    );
+                    self.set_status(tr(Text::FormatDisabled), false);
                 }
+                true
+            }
+            Key::Char(b'l') | Key::Char(b'L') => {
+                crate::locale::next_language();
+                self.status_len = 0;
                 true
             }
             Key::Char(b'r') | Key::Char(b'R') => {
@@ -482,18 +489,20 @@ impl Installer {
             self.format = !self.format;
 
             if self.format {
-                self.set_status(
-                    b"Format enabled: the selected partition will be erased.",
-                    false,
-                );
+                self.set_status(tr(Text::FormatEnabled), false);
             } else {
-                self.set_status(
-                    b"Format disabled: only existing ext4 can be installed.",
-                    false,
-                );
+                self.set_status(tr(Text::FormatDisabled), false);
             }
 
             return true;
+        }
+
+        for index in 0..crate::locale::Language::ALL.len() {
+            if self.language_button_rect(area, index).contains(x, y) {
+                crate::locale::set_language(crate::locale::Language::from_index(index));
+                self.status_len = 0;
+                return true;
+            }
         }
 
         if self.button_rect(area).contains(x, y) {
@@ -529,17 +538,52 @@ impl Installer {
         platform.draw_text(
             area.x + 16,
             area.y + 12,
-            b"Install Perfix on an ext4 partition",
+            tr(Text::InstallTitle),
             HEADER_COLOR,
             WINDOW_COLOR,
         );
         platform.draw_text(
             area.x + 16,
             area.y + 38,
-            b"Only ext4 installs without formatting. The disk must use an MBR table.",
+            tr(Text::InstallSubtitle),
             HINT_COLOR,
             WINDOW_COLOR,
         );
+
+        // Выбор языка сразу меняет весь интерфейс и записывается в
+        // /etc/locale при установке.
+        platform.draw_text(
+            area.x + 16,
+            area.y + LANGUAGE_TOP + 3,
+            tr(Text::Language),
+            HINT_COLOR,
+            WINDOW_COLOR,
+        );
+
+        for index in 0..crate::locale::Language::ALL.len() {
+            let button = self.language_button_rect(area, index);
+            let active = crate::locale::language() == crate::locale::Language::from_index(index);
+            let background = if active { SELECTED_COLOR } else { WINDOW_COLOR };
+
+            platform.fill_rect(button.x, button.y, button.width, button.height, background);
+            platform.draw_rect(
+                button.x,
+                button.y,
+                button.width,
+                button.height,
+                if active { BUTTON_BORDER } else { ROW_BORDER },
+            );
+
+            let code = crate::locale::Language::from_index(index).code();
+            let upper = [code[0].to_ascii_uppercase(), code[1].to_ascii_uppercase()];
+            platform.draw_text(
+                button.x + (button.width - 2 * 8) / 2,
+                button.y + (LANGUAGE_HEIGHT - 16) / 2,
+                &upper,
+                TEXT_COLOR,
+                background,
+            );
+        }
 
         let list_top = area.y + LIST_TOP;
 
@@ -547,7 +591,7 @@ impl Installer {
             platform.draw_text(
                 area.x + 16,
                 list_top + 8,
-                b"No partitions found.",
+                tr(Text::NoPartitions),
                 ERROR_COLOR,
                 WINDOW_COLOR,
             );
@@ -571,19 +615,19 @@ impl Installer {
             let mut line = [b' '; 64];
             let mut length = 0usize;
 
-            length = push_text(&mut line, length, b"Partition ");
+            length = push_text(&mut line, length, tr(Text::PartitionPrefix));
             length = push_decimal(&mut line, length, target.number as u32);
             length = push_text(
                 &mut line,
                 length,
-                if target.ext4 { b"   ext4   " } else { b"   other  " },
+                if target.ext4 { tr(Text::Ext4Tag) } else { tr(Text::OtherTag) },
             );
             length = push_decimal(
                 &mut line,
                 length,
                 (target.sectors / 2048) as u32,
             );
-            length = push_text(&mut line, length, b" MiB");
+            length = push_text(&mut line, length, tr(Text::MibSuffix));
 
             platform.draw_text(
                 row.x + 10,
@@ -599,9 +643,9 @@ impl Installer {
         }
 
         let labels: [&[u8]; 3] = [
-            b"User name",
-            b"User password",
-            b"Superuser password",
+            tr(Text::UserName),
+            tr(Text::UserPassword),
+            tr(Text::SuperuserPassword),
         ];
 
         for index in 0..3 {
@@ -631,7 +675,10 @@ impl Installer {
                 background,
             );
 
-            let value_x = field.x + 160;
+            let value_x = field.x
+                + 8
+                + labels[index].len() as i32 * crate::terminal::CHAR_WIDTH
+                + 16;
 
             match index {
                 0 => platform.draw_text(
@@ -689,7 +736,7 @@ impl Installer {
         platform.draw_text(
             timezone.x + 8,
             timezone.y + (TIMEZONE_HEIGHT - 16) / 2,
-            b"Time zone",
+            tr(Text::TimeZone),
             HINT_COLOR,
             timezone_background,
         );
@@ -734,7 +781,7 @@ impl Installer {
         platform.draw_text(
             area.x + 16,
             area.y + TIMEZONE_TOP + 32,
-            b"Tab switches fields. Enter installs. Passwords are case-sensitive.",
+            tr(Text::InstallHint),
             HINT_COLOR,
             WINDOW_COLOR,
         );
@@ -759,7 +806,7 @@ impl Installer {
         platform.draw_text(
             checkbox.x + box_size + 8,
             checkbox.y + 4,
-            b"Format as ext4 (erases partition data)  [Space]",
+            tr(Text::FormatCheckbox),
             if self.format { ERROR_COLOR } else { HINT_COLOR },
             WINDOW_COLOR,
         );
@@ -782,7 +829,7 @@ impl Installer {
         platform.draw_text(
             button.x + 56,
             button.y + (BUTTON_HEIGHT - 16) / 2,
-            b"Install",
+            tr(Text::InstallButton),
             TEXT_COLOR,
             BUTTON_COLOR,
         );

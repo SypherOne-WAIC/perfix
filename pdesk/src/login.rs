@@ -5,6 +5,7 @@
 //! Ввод целиком с клавиатуры: `Tab`/`Enter` переключают поля, `Enter`
 //! в поле пароля выполняет вход, `Esc` возвращает в текстовую консоль.
 
+use crate::locale::{tr, Text};
 use crate::{Platform, TEXT_COLOR};
 
 /// Ширина панели входа.
@@ -200,7 +201,7 @@ fn paint(platform: &mut dyn Platform, state: &State) {
     let password_label_y = login_y + FIELD_HEIGHT + 16;
     let password_y = password_label_y + 20;
 
-    platform.draw_text(field_x, login_label_y, b"login", LABEL_COLOR, PANEL_COLOR);
+    platform.draw_text(field_x, login_label_y, tr(Text::Login), LABEL_COLOR, PANEL_COLOR);
     draw_field(
         platform,
         field_x,
@@ -214,7 +215,7 @@ fn paint(platform: &mut dyn Platform, state: &State) {
     platform.draw_text(
         field_x,
         password_label_y,
-        b"password",
+        tr(Text::Password),
         LABEL_COLOR,
         PANEL_COLOR,
     );
@@ -231,11 +232,11 @@ fn paint(platform: &mut dyn Platform, state: &State) {
     let error_y = password_y + FIELD_HEIGHT + 10;
 
     if state.error {
-        let message = b"Login incorrect";
+        let message = tr(Text::LoginIncorrect);
         let message_x = x + (PANEL_WIDTH - message.len() as i32 * 8) / 2;
         platform.draw_text(message_x, error_y, message, ERROR_COLOR, PANEL_COLOR);
     } else {
-        let hint = b"Enter - sign in    Esc - console";
+        let hint = tr(Text::LoginHint);
         let hint_x = x + (PANEL_WIDTH - hint.len() as i32 * 8) / 2;
         platform.draw_text(hint_x, error_y, hint, PLACEHOLDER_COLOR, PANEL_COLOR);
     }

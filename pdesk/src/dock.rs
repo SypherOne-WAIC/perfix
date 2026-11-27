@@ -5,6 +5,7 @@
 //! GUI-приложений. Нажатие на перфоратор открывает над доком меню со всеми
 //! приложениями и кнопкой выключения компьютера.
 
+use crate::locale::{tr, Text};
 use crate::{App, Platform, PROMPT_COLOR, TEXT_COLOR};
 
 /// Максимальное количество GUI-приложений pdesk.
@@ -473,9 +474,9 @@ pub fn menu_label(index: usize, apps: usize) -> &'static [u8] {
     if index < apps {
         App::ALL[index].title()
     } else if index == apps {
-        b"Shutdown".as_slice()
+        tr(Text::Shutdown)
     } else {
-        b"Exit to shell".as_slice()
+        tr(Text::ExitToShell)
     }
 }
 
