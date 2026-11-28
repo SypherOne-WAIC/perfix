@@ -730,6 +730,27 @@ pub fn save_text(path: &[u8], text: &[u8]) -> Result<usize, &'static [u8]> {
     Ok(utf8_len)
 }
 
+/// Сохраняет двоичные данные по указанному пути.
+pub fn save_binary(path: &[u8], data: &[u8]) -> Result<usize, &'static [u8]> {
+    if !crate::auth::can_write(path) {
+        return Err(b"permission denied. use elev");
+    }
+
+    match crate::disk::selected_kind() {
+        crate::disk::FsKind::Exfat => {
+            exfat::save_file(path, data).map_err(|error| error.message())?;
+        }
+        crate::disk::FsKind::Ext4 => {
+            save_ext4_file(path, data)?;
+        }
+        crate::disk::FsKind::Other => {
+            return Err(b"unsupported filesystem");
+        }
+    }
+
+    Ok(data.len())
+}
+
 /// Сохраняет файл GUI-редактора.
 ///
 /// Путь может быть относительным (тогда он считается от текущего каталога)
@@ -762,6 +783,38 @@ pub fn gui_save(path: &[u8], text: &[u8]) -> Result<usize, &'static [u8]> {
     }
 
     save_text(&resolved[..length], text)
+}
+
+/// Сохраняет двоичный файл GUI-приложения (например, картинку Paint).
+///
+/// Путь разрешается так же, как у `gui_save`, но содержимое не
+/// перекодируется в UTF-8: байты пишутся как есть.
+pub fn gui_save_binary(path: &[u8], data: &[u8]) -> Result<usize, &'static [u8]> {
+    let mut resolved = [0u8; 512];
+    let Some(length) = crate::shell::resolve_path(path, &mut resolved) else {
+        return Err(b"path is too long");
+    };
+
+    if resolved[..length].starts_with(b"/dsk/") {
+        if !crate::auth::can_write(&resolved[..length]) {
+            return Err(b"permission denied. use elev");
+        }
+
+        let mut location_path = [0u8; 512];
+        let location = crate::shell::parse_file_location(
+            &resolved[..length],
+            &mut location_path,
+        )?;
+        crate::fs::write_file(&location, data)
+            .map_err(|error| error.message())?;
+        return Ok(data.len());
+    }
+
+    if crate::shell::reserved_path(&resolved[..length]) {
+        return Err(b"reserved path");
+    }
+
+    save_binary(&resolved[..length], data)
 }
 
 fn save(buffer: &Buffer, editor: &mut Editor) -> bool {

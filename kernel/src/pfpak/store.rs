@@ -116,6 +116,15 @@ pub fn exists(filesystem: &Ext4<'_, AtaDevice>, path: &[u8]) -> bool {
     matches!(filesystem.find_inode_path(path), Ok(Some(_)))
 }
 
+/// Устанавливает права доступа к файлу пакета.
+pub fn set_mode(
+    filesystem: &Ext4<'_, AtaDevice>,
+    path: &[u8],
+    mode: u16,
+) -> Result<(), Error> {
+    filesystem.set_mode_path(path, mode).map_err(map_error)
+}
+
 pub fn is_directory(filesystem: &Ext4<'_, AtaDevice>, path: &[u8]) -> bool {
     match filesystem.find_inode_path(path) {
         Ok(Some(inode_number)) => filesystem

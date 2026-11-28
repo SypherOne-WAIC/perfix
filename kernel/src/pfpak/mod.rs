@@ -505,8 +505,29 @@ impl tar::Target for InstallTarget<'_> {
             rollback_record(path);
         }
 
-        store::write_file(self.filesystem, path, data)
+        store::write_file(self.filesystem, path, data)?;
+
+        // Исполняемые файлы должны иметь режим 0755, а не 0644 по
+        // умолчанию: так их видно в ls и они согласованы с FHS.
+        if executable_path(path) {
+            store::set_mode(self.filesystem, path, 0o755)?;
+        }
+
+        Ok(())
     }
+}
+
+/// Лежат ли файлы пакета в каталогах исполняемых файлов.
+fn executable_path(path: &[u8]) -> bool {
+    const DIRS: [&[u8]; 5] = [
+        b"/bin/",
+        b"/sbin/",
+        b"/usr/bin/",
+        b"/usr/sbin/",
+        b"/usr/local/bin/",
+    ];
+
+    DIRS.iter().any(|prefix| path.starts_with(prefix))
 }
 
 fn remove_command(argument: &[u8], printer: &mut Printer) -> Result<(), store::Error> {

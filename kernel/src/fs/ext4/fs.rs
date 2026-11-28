@@ -3574,6 +3574,30 @@ pub fn write_file_path(
     }
 }
 
+/// Изменяет права доступа существующего файла/каталога.
+///
+/// Тип файла (старшие 4 бита режима) сохраняется; меняются только
+/// младшие 12 бит (rwx-права).
+pub fn set_mode_path(&self, path: &[u8], mode: u16) -> Result<(), Ext4Error> {
+    self.ensure_writable()?;
+
+    let inode_number = self
+        .find_inode_path(path)?
+        .ok_or(Ext4Error::OutOfBounds)?;
+
+    let mut inode = [0u8; INODE_SIZE_MAX];
+    self.read_inode_raw(inode_number, &mut inode)?;
+
+    let old = Self::read_u16(&inode, INODE_MODE)?;
+    Self::write_u16(
+        &mut inode,
+        INODE_MODE,
+        (old & 0xF000) | (mode & 0x0FFF),
+    );
+
+    self.write_inode_raw(inode_number, &mut inode)
+}
+
 /// Перезаписывает данные существующего ext4-файла.
 ///
 /// При offset == 0 файл целиком перезаписывается с возможным

@@ -1,0 +1,8 @@
+AppName: ExampleApp
+AppID: example.app
+Version: 1.0.0
+Executable: /apps/example/ExampleApp.elf
+Icon: /apps/example/icon.bmp
+Category: Utility
+ShowInDock: true
+ShowInPerforator: true

@@ -44,14 +44,19 @@ pub fn run_command(command: &[u8], output: &mut [u8], prompt: &mut [u8]) -> pdes
         return result;
     }
 
-    if is_console_command(name) {
+    if is_console_command(name) || shell::is_program_command(command) {
         // Отдаём команде настоящий экран: pdesk перерисуется после возврата.
+        // Теневой буфер GUI на время команды отключаем, иначе вывод
+        // интерактивной программы остаётся в нём и экран выглядит чёрным.
+        let shadow = vga::gui_shadow_suspend();
+
         vga::clear_screen();
 
         let mut row = 0usize;
         shell::execute(command, &mut row);
 
         vga::clear_screen();
+        vga::gui_shadow_resume(shadow);
         result.fullscreen = true;
         return result;
     }

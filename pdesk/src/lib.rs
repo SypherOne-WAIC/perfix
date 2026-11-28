@@ -26,8 +26,10 @@ pub mod dock;
 pub mod editor;
 pub mod fmgr;
 pub mod installer;
+pub mod paint;
 pub mod preferences;
 pub mod pview;
+pub mod sdk;
 pub mod snake;
 pub mod terminal;
 pub mod tetris;
@@ -40,6 +42,7 @@ pub enum App {
     Browser,
     Files,
     Pview,
+    Paint,
     Tetris,
     Snake,
     Editor,
@@ -52,11 +55,12 @@ impl App {
     ///
     /// Установщик всегда последний: на установленной системе он скрывается
     /// простым уменьшением количества видимых приложений на единицу.
-    pub const ALL: [App; 9] = [
+    pub const ALL: [App; 10] = [
         App::Terminal,
         App::Browser,
         App::Files,
         App::Pview,
+        App::Paint,
         App::Tetris,
         App::Snake,
         App::Editor,
@@ -71,11 +75,12 @@ impl App {
             App::Browser => 1,
             App::Files => 2,
             App::Pview => 3,
-            App::Tetris => 4,
-            App::Snake => 5,
-            App::Editor => 6,
-            App::Preferences => 7,
-            App::Installer => 8,
+            App::Paint => 4,
+            App::Tetris => 5,
+            App::Snake => 6,
+            App::Editor => 7,
+            App::Preferences => 8,
+            App::Installer => 9,
         }
     }
 
@@ -88,6 +93,7 @@ impl App {
             App::Browser => tr(Text::AppBrowser),
             App::Files => tr(Text::AppFiles),
             App::Pview => tr(Text::AppPview),
+            App::Paint => tr(Text::AppPaint),
             App::Tetris => tr(Text::AppTetris),
             App::Snake => tr(Text::AppSnake),
             App::Editor => tr(Text::AppEditor),
@@ -118,6 +124,10 @@ impl App {
             App::Pview => (
                 pview::CONTENT_WIDTH + chrome_width,
                 pview::CONTENT_HEIGHT + chrome_height,
+            ),
+            App::Paint => (
+                paint::CONTENT_WIDTH + chrome_width,
+                paint::CONTENT_HEIGHT + chrome_height,
             ),
             App::Tetris => (
                 tetris::CONTENT_WIDTH + chrome_width,
@@ -158,6 +168,7 @@ impl App {
             App::Browser => (320, 160),
             App::Files => (fmgr::CONTENT_WIDTH, 220),
             App::Pview => (420, 300),
+            App::Paint => (paint::CONTENT_WIDTH, paint::CONTENT_HEIGHT),
             App::Tetris => (tetris::CONTENT_WIDTH, tetris::CONTENT_HEIGHT),
             App::Snake => (snake::CONTENT_WIDTH, snake::CONTENT_HEIGHT),
             App::Editor => (480, 300),
@@ -598,12 +609,36 @@ pub trait Platform {
     /// Возвращает размер записанного UTF-8 текста в байтах.
     fn save_text_file(&mut self, path: &[u8], text: &[u8]) -> Result<usize, &'static [u8]>;
 
+    /// Сохраняет двоичный файл (например, картинку Paint) по абсолютному пути.
+    ///
+    /// Текст не перекодируется: байты пишутся как есть. Возвращает размер
+    /// записанного файла.
+    fn save_binary_file(
+        &mut self,
+        path: &[u8],
+        data: &[u8],
+    ) -> Result<usize, &'static [u8]> {
+        let _ = (path, data);
+        Err(locale::tr(locale::Text::ErrFileAccess))
+    }
+
     /// Загружает страницу Perfbrowse и возвращает её текст (CP866/ASCII).
     ///
     /// Ошибка — статическая строка для строки состояния браузера.
     fn browse(&mut self, url: &[u8], out: &mut [u8]) -> Result<usize, &'static [u8]> {
         let _ = (url, out);
         Err(locale::tr(locale::Text::ErrBrowserUnavailable))
+    }
+
+    /// Запускает ELF-программу и ждёт её завершения.
+    ///
+    /// Используется SDK сторонних приложений: ядро загружает статический
+    /// ELF32 (`ET_EXEC`, i386) и передаёт ему управление. Пока программа
+    /// работает, каждый её графический вызов обслуживает [`sdk::dispatch`].
+    /// Возвращает 0 при успехе и отрицательный код ошибки.
+    fn launch_program(&mut self, path: &[u8]) -> i32 {
+        let _ = path;
+        -1
     }
 
     /// Вызывается, когда событий нет: позволяет ядру не грузить процессор.
@@ -742,7 +777,7 @@ struct Desktop {
     screen_width: i32,
     screen_height: i32,
     /// Окна приложений в порядке [`App::ALL`].
-    windows: [AppWindow; 9],
+    windows: [AppWindow; 10],
     /// Сколько приложений видно в доке и меню (установщик скрывается).
     app_count: usize,
     /// Активное приложение: получает клавиатуру и рисуется поверх остальных.
@@ -753,6 +788,7 @@ struct Desktop {
     snake: snake::Snake,
     files: fmgr::Fmgr,
     pview: pview::Pview,
+    paint: paint::Paint,
     editor: editor::Editor,
     preferences: preferences::Preferences,
     installer: installer::Installer,
@@ -800,6 +836,12 @@ struct Desktop {
     /// Путь к выбранной фотографии для `~/.pdesk.conf`.
     wallpaper_path: [u8; WALLPAPER_CAPACITY],
     wallpaper_path_len: usize,
+    /// Сторонние приложения из `/apps/*/APP.MANIFEST`.
+    external: sdk::Registry,
+    /// Иконки сторонних приложений, уменьшенные до размера дока.
+    external_icons: [Option<image::Surface>; sdk::MAX_APPS],
+    /// Какие сторонние приложения сейчас запущены.
+    external_running: [bool; sdk::MAX_APPS],
 }
 
 /// Ёмкость пути к фотографии на рабочем столе.
@@ -957,6 +999,7 @@ impl Desktop {
                 AppWindow::new(App::Browser, screen_width, screen_height, false),
                 AppWindow::new(App::Files, screen_width, screen_height, false),
                 AppWindow::new(App::Pview, screen_width, screen_height, false),
+                AppWindow::new(App::Paint, screen_width, screen_height, false),
                 AppWindow::new(App::Tetris, screen_width, screen_height, false),
                 AppWindow::new(App::Snake, screen_width, screen_height, false),
                 AppWindow::new(App::Editor, screen_width, screen_height, false),
@@ -971,11 +1014,12 @@ impl Desktop {
             snake: snake::Snake::new(),
             files: fmgr::Fmgr::new(),
             pview: pview::Pview::new(),
+            paint: paint::Paint::new(),
             editor,
             preferences: preferences::Preferences::new(),
             installer: installer::Installer::new(),
             cursor: cursor::Cursor::new(screen_width / 2, screen_height / 2),
-            dock: dock::Dock::new(screen_width, screen_height, app_count),
+            dock: dock::Dock::new(screen_width, screen_height, app_count, 0),
             menu_open: false,
             hover: None,
             control_hover: None,
@@ -1002,11 +1046,14 @@ impl Desktop {
             wallpaper: None,
             wallpaper_path: [0; WALLPAPER_CAPACITY],
             wallpaper_path_len: 0,
+            external: sdk::Registry::new(),
+            external_icons: core::array::from_fn(|_| None),
+            external_running: [false; sdk::MAX_APPS],
         }
     }
 
     /// Порядок отрисовки: активное окно последним (оно сверху).
-    fn draw_order(&self) -> [App; 9] {
+    fn draw_order(&self) -> [App; 10] {
         let mut order = App::ALL;
 
         let mut index = 0;
@@ -1272,6 +1319,7 @@ impl Desktop {
             App::Browser => self.browser.paint(platform, area),
             App::Files => self.files.paint(platform, area),
             App::Pview => self.pview.paint(platform, area),
+            App::Paint => self.paint.paint(platform, area),
             App::Tetris => self.tetris.paint(platform, area.x, area.y),
             App::Snake => self.snake.paint(platform, area.x, area.y),
             App::Editor => self.editor.paint(platform, area),
@@ -1287,11 +1335,20 @@ impl Desktop {
             self.menu_open,
             self.hover,
             &self.clock[..self.clock_len],
+            &self.external_icons,
+            &self.external_running,
         );
 
         if self.menu_open {
             let menu = dock::menu_rect(&self.dock, self.screen_width);
-            dock::paint_menu(platform, &menu, self.hover, self.dock.apps);
+            dock::paint_menu(
+                platform,
+                &menu,
+                self.hover,
+                &self.dock,
+                &self.external,
+                &self.external_icons,
+            );
         }
     }
 
@@ -1369,6 +1426,68 @@ impl Desktop {
         self.menu_open = false;
         self.drag = None;
         self.resize = None;
+    }
+
+    /// Сканирует `/apps` и подготавливает Dock и меню к сторонним приложениям.
+    fn load_external(&mut self, platform: &mut dyn Platform) {
+        self.external.scan(platform);
+
+        for index in 0..self.external.count() {
+            let mut path = [0u8; 192];
+            let mut length = 0usize;
+
+            if let Some(app) = self.external.app(index) {
+                length = app.icon_path().len().min(path.len());
+                path[..length].copy_from_slice(&app.icon_path()[..length]);
+            }
+
+            if length > 0 {
+                self.external_icons[index] = sdk::load_icon(platform, &path[..length]);
+            }
+        }
+
+        self.dock = dock::Dock::new(
+            self.screen_width,
+            self.screen_height,
+            self.app_count,
+            self.external.count(),
+        );
+    }
+
+    /// Запускает стороннее приложение в его окне.
+    ///
+    /// Программа выполняется синхронно: пока она работает, рабочий стол
+    /// ждёт её завершения (архитектура Perfix не имеет планировщика).
+    fn launch_external(&mut self, platform: &mut dyn Platform, index: usize) -> Repaint {
+        if index >= self.external.count() || self.external_running[index] {
+            return Repaint::None;
+        }
+
+        let length = match self.external.app(index) {
+            Some(app) => app.executable().len(),
+            None => 0,
+        };
+
+        if length == 0 {
+            return Repaint::None;
+        }
+
+        self.external_running[index] = true;
+        self.cursor.erase(platform);
+
+        {
+            if let Some(app) = self.external.app(index) {
+                let _ = sdk::run(
+                    platform,
+                    app,
+                    self.screen_width,
+                    self.screen_height,
+                );
+            }
+        }
+
+        self.external_running[index] = false;
+        Repaint::Full
     }
 
     /// После закрытия активного окна выбирает другое открытое.
@@ -1456,6 +1575,13 @@ impl Desktop {
                 pview::Outcome::Redraw => KeyOutcome::Redraw,
                 pview::Outcome::Wallpaper => self.apply_wallpaper(platform),
             },
+            App::Paint => {
+                if self.paint.handle_key(platform, key) {
+                    KeyOutcome::Redraw
+                } else {
+                    KeyOutcome::Ignore
+                }
+            }
             App::Tetris => {
                 if self.tetris.handle_key(key) {
                     KeyOutcome::Redraw
@@ -1563,6 +1689,12 @@ impl Desktop {
             return KeyOutcome::Redraw;
         }
 
+        // paint открывает рисовалку из терминала.
+        if command == b"paint" {
+            self.open_app(App::Paint);
+            return KeyOutcome::Windows;
+        }
+
         // tedit в pterm открывает графический редактор, а не консольный.
         if let Some(argument) = command_argument(command, b"tedit") {
             return self.open_editor(platform, argument);
@@ -1604,6 +1736,15 @@ impl Desktop {
                 platform.run_elevated_command(argument, b"", &mut output, &mut prompt);
 
             return self.command_outcome(result, &output, &prompt);
+        }
+
+        // Стороннее приложение из манифеста: имя, AppID или путь
+        // запускают его в собственном окне PDesk без `exec`.
+        if let Some(index) = self.external.find_command(command) {
+            return match self.launch_external(platform, index) {
+                Repaint::Full => KeyOutcome::Fullscreen,
+                _ => KeyOutcome::Ignore,
+            };
         }
 
         let mut output = [0u8; terminal::OUTPUT_CAPACITY];
@@ -1837,6 +1978,8 @@ impl Desktop {
         let moved = mouse.x != self.last_mouse.x || mouse.y != self.last_mouse.y;
         let left_was = self.last_mouse.buttons & BUTTON_LEFT != 0;
         let left_is = mouse.buttons & BUTTON_LEFT != 0;
+        let right_was = self.last_mouse.buttons & BUTTON_RIGHT != 0;
+        let right_is = mouse.buttons & BUTTON_RIGHT != 0;
         self.last_mouse = mouse;
 
         let mut repaint = Repaint::None;
@@ -1861,6 +2004,23 @@ impl Desktop {
             repaint = repaint.max(Repaint::Window);
         }
 
+        // Правая кнопка в Paint берёт цвет пипеткой.
+        if right_is && !right_was {
+            if let Some(App::Paint) = self.window_at(mouse.x, mouse.y) {
+                let index = App::Paint.index();
+                let content = self.windows[index].window.content();
+
+                if content.contains(mouse.x, mouse.y) {
+                    self.focus = App::Paint;
+
+                    if self.paint.pick_color(content, mouse.x, mouse.y) {
+                        self.dirty_app = Some(App::Paint);
+                        return repaint.max(Repaint::Window);
+                    }
+                }
+            }
+        }
+
         let mut closed_menu = false;
 
         if left_is && !left_was {
@@ -1874,8 +2034,12 @@ impl Desktop {
                     self.resize = None;
                     self.damage = Some(dock_rect(menu));
 
-                    if index < self.dock.apps {
+                    if index < self.dock.builtin {
                         self.open_app(App::ALL[index]);
+                    } else if index < self.dock.apps {
+                        // Стороннее приложение из манифеста.
+                        let external = index - self.dock.builtin;
+                        return self.launch_external(platform, external).max(Repaint::Windows);
                     } else if index == self.dock.apps {
                         if !platform.shutdown() {
                             self.terminal.push_line(locale::tr(locale::Text::TermShutdownFailed));
@@ -1916,9 +2080,13 @@ impl Desktop {
                     }
 
                     return repaint.max(Repaint::Chrome);
-                } else {
-                    // Приложение: показать окно и вывести его на передний план.
+                } else if index - 1 < self.dock.builtin {
+                    // Встроенное приложение: показать окно.
                     self.open_app(App::ALL[index - 1]);
+                } else {
+                    // Стороннее приложение: запустить его ELF-файл.
+                    let external = index - 1 - self.dock.builtin;
+                    return self.launch_external(platform, external).max(Repaint::Windows);
                 }
 
                 return repaint.max(Repaint::Windows);
@@ -1958,6 +2126,11 @@ impl Desktop {
                         // Закрытие редактора сбрасывает документ.
                         if app == App::Editor {
                             self.editor.reset();
+                        }
+
+                        // Закрытие Paint очищает холст.
+                        if app == App::Paint {
+                            self.paint.reset();
                         }
 
                         self.damage = Some(old);
@@ -2096,6 +2269,34 @@ impl Desktop {
                     }
                 }
 
+                if app == App::Paint {
+                    let content = self.windows[index].window.content();
+
+                    if content.contains(mouse.x, mouse.y) {
+                        let outcome =
+                            self.paint.handle_click(platform, content, mouse.x, mouse.y);
+
+                        return match outcome {
+                            paint::ClickOutcome::Ignored => {
+                                if focus_changed {
+                                    repaint.max(Repaint::Windows)
+                                } else {
+                                    repaint
+                                }
+                            }
+                            paint::ClickOutcome::Redraw
+                            | paint::ClickOutcome::StrokeStarted => {
+                                if focus_changed {
+                                    repaint.max(Repaint::Windows)
+                                } else {
+                                    self.dirty_app = Some(App::Paint);
+                                    repaint.max(Repaint::Window)
+                                }
+                            }
+                        };
+                    }
+                }
+
                 if app == App::Files {
                     let content = self.windows[index].window.content();
 
@@ -2211,6 +2412,29 @@ impl Desktop {
         } else if !left_is && left_was {
             self.drag = None;
             self.resize = None;
+
+            // Отпускание кнопки завершает фигуру в Paint.
+            if self.paint.stroke_active() {
+                let index = App::Paint.index();
+                let content = self.windows[index].window.content();
+                self.paint.handle_release(content, mouse.x, mouse.y);
+                self.dirty_app = Some(App::Paint);
+                return repaint.max(Repaint::Window);
+            }
+        }
+
+        // Движение с зажатой кнопкой продолжает штрих Paint.
+        if left_is && self.paint.stroke_active() {
+            let index = App::Paint.index();
+
+            if self.windows[index].open {
+                let content = self.windows[index].window.content();
+
+                if self.paint.handle_drag(content, mouse.x, mouse.y) {
+                    self.dirty_app = Some(App::Paint);
+                    return repaint.max(Repaint::Window);
+                }
+            }
         }
 
         if let Some((app, edge, origin, press_x, press_y)) = self.resize {
@@ -2431,6 +2655,9 @@ pub fn run(platform: &mut dyn Platform) -> ExitReason {
     let mut prompt = [0u8; terminal::PROMPT_CAPACITY];
     let prompt_len = platform.prompt(&mut prompt);
     desktop.terminal.set_prompt(&prompt[..prompt_len]);
+
+    // Сторонние приложения регистрируются манифестами в /apps.
+    desktop.load_external(platform);
 
     desktop.refresh_clock_initial(platform);
 

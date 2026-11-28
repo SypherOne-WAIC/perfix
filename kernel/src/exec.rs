@@ -52,6 +52,8 @@ const ELF_HEADER_SIZE: usize = 52;
 const PROGRAM_HEADER_SIZE: usize = 32;
 
 static mut RUNNING: bool = false;
+/// Программа запущена из графической оболочки: вывод в VGA не нужен.
+static mut SILENT: bool = false;
 static mut OUT_ROW: usize = 0;
 static mut OUT_COL: usize = 0;
 static mut FRAME_NEXT: u32 = 0;
@@ -99,9 +101,9 @@ pub fn exit_program(_code: u32) -> ! {
 }
 
 /// Выводит буфер программы в консоль (в pterm — в виртуальный экран).
-pub fn write_output(pointer: u32, length: u32) {
+pub fn write_output(pointer: u32, length: u32) -> u32 {
     if pointer == 0 || length == 0 {
-        return;
+        return 0;
     }
 
     // Ограничиваем один вызов, чтобы ошибка в программе не заставила
@@ -112,6 +114,7 @@ pub fn write_output(pointer: u32, length: u32) {
     };
 
     emit(bytes);
+    length as u32
 }
 
 /// Реализация `writev(fd, iovec *iov, iovcnt)` (номер 146).
@@ -157,7 +160,7 @@ pub fn uname_output(pointer: u32) -> i32 {
         b"Linux",
         b"perfix",
         b"6.1.0",
-        b"Perfix 0.3.1",
+        b"Perfix 0.3.2",
         b"i686",
         b"(none)",
     ];
@@ -183,6 +186,11 @@ pub fn uname_output(pointer: u32) -> i32 {
 /// Загружает и запускает ELF-файл. Возвращает строку, на которой нужно
 /// показать следующее приглашение.
 pub fn run(location: &FileLocation, start_row: usize) -> usize {
+    run_with_args(location, start_row, b"")
+}
+
+/// Запускает ELF и передаёт строку аргументов как `argv[1]`.
+pub fn run_with_args(location: &FileLocation, start_row: usize, args: &[u8]) -> usize {
     unsafe {
         OUT_ROW = start_row;
         OUT_COL = 0;
@@ -190,13 +198,44 @@ pub fn run(location: &FileLocation, start_row: usize) -> usize {
 
     // Буфер ELF и стек программы живут только на время запуска. Метка
     // позволяет вернуть всю арену одним вызовом при любом исходе.
+    crate::sysfile::reset();
     let mark = arena::mark();
-    let result = run_loaded(location, start_row);
+    let result = run_loaded(location, start_row, args);
+    // Программа могла не закрыть файлы: сохраняем изменения, пока буферы
+    // ещё живы, и только затем освобождаем арену.
+    crate::sysfile::close_all();
     arena::release(mark);
     result
 }
 
-fn run_loaded(location: &FileLocation, start_row: usize) -> usize {
+/// Загружает и запускает ELF-программу по пути.
+///
+/// Используется графической оболочкой PDesk: программа работает в своём
+/// окне, поэтому её консольный вывод подавляется. Возвращает 0 при
+/// успешном запуске и -1, если путь или файл не удалось разобрать.
+pub fn run_path(path: &[u8]) -> i32 {
+    let mut resolved = [0u8; 512];
+
+    let location = match crate::shell::parse_file_location(path, &mut resolved) {
+        Ok(location) => location,
+        Err(_) => return -1,
+    };
+
+    unsafe {
+        SILENT = true;
+    }
+
+    let result = run(&location, 0);
+
+    unsafe {
+        SILENT = false;
+    }
+
+    let _ = result;
+    0
+}
+
+fn run_loaded(location: &FileLocation, start_row: usize, args: &[u8]) -> usize {
     let size = match fs::file_size(location) {
         Ok(size) => size,
         Err(error) => return fail(start_row, error.message()),
@@ -245,7 +284,7 @@ fn run_loaded(location: &FileLocation, start_row: usize) -> usize {
         return fail(start_row, message);
     }
 
-    let stack = build_stack(location.path(), &header, data, stack_base);
+    let stack = build_stack(location.path(), &header, data, stack_base, args);
 
     unsafe {
         RUNNING = true;
@@ -730,12 +769,16 @@ fn build_stack(
     header: &Header,
     data: &[u8],
     base: u32,
+    args: &[u8],
 ) -> u32 {
     let top = (base + PROGRAM_STACK_SIZE as u32) & !0xF;
 
     // Строки и случайные байты размещаем в верхней части стека.
     let name_pointer = top - 1024;
     let name_length = path.len().min(1000);
+    let args_pointer = top - 2048;
+    let args_length = args.len().min(1000);
+    let has_args = !args.is_empty();
     let random_pointer = top - 32;
 
     let phdr = program_header_vaddr(data, header).unwrap_or(0);
@@ -765,6 +808,17 @@ fn build_stack(
         );
         (name_pointer as *mut u8).add(name_length).write_volatile(0);
 
+        if has_args {
+            core::ptr::copy_nonoverlapping(
+                args.as_ptr(),
+                args_pointer as *mut u8,
+                args_length,
+            );
+            (args_pointer as *mut u8)
+                .add(args_length)
+                .write_volatile(0);
+        }
+
         // AT_RANDOM: 16 байт для stack guard glibc. Криптостойкость
         // здесь не требуется, главное — ненулевые значения.
         for index in 0..16u32 {
@@ -773,15 +827,22 @@ fn build_stack(
             );
         }
 
-        // argc(1) + argv[0] + NULL + envp NULL + auxv + AT_NULL.
-        let words = 1 + 2 + 1 + auxv.len() * 2 + 2;
-        let frame = ((name_pointer - (words as u32 * 4)) & !0xF) - 16;
+        // argc + argv[...] + NULL + envp NULL + auxv + AT_NULL.
+        let argc = if has_args { 2 } else { 1 };
+        let words = 1 + (argc + 1) + 1 + auxv.len() * 2 + 2;
+        let strings_min = if has_args { args_pointer } else { name_pointer };
+        let frame = ((strings_min - (words as u32 * 4)) & !0xF) - 16;
         let mut cursor = frame as *mut u32;
 
-        cursor.write_volatile(1);
+        cursor.write_volatile(argc as u32);
         cursor = cursor.add(1);
         cursor.write_volatile(name_pointer);
         cursor = cursor.add(1);
+
+        if has_args {
+            cursor.write_volatile(args_pointer);
+            cursor = cursor.add(1);
+        }
 
         // Конец argv и пустой envp.
         cursor.write_volatile(0);
@@ -805,6 +866,10 @@ fn build_stack(
 }
 
 fn fail(row: usize, message: &[u8]) -> usize {
+    if unsafe { SILENT } {
+        return row;
+    }
+
     vga::print_at(row, 0, b"exec: ");
     vga::print_at(row, 6, message);
 
@@ -836,6 +901,10 @@ fn advance_line() {
 }
 
 fn emit(bytes: &[u8]) {
+    if unsafe { SILENT } {
+        return;
+    }
+
     let width = vga::width();
     let height = vga::height();
 

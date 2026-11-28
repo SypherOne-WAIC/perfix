@@ -535,9 +535,9 @@ fn parse_datetime(input: &[u8]) -> Option<(u32, u32, u32, u32, u32, u32)> {
 fn command_lines(input: &[u8]) -> usize {
     if input == b"help" {
         if crate::installer::available() {
-            44
+            45
         } else {
-            42
+            43
         }
     } else if input == b"version" {
         6
@@ -769,6 +769,156 @@ fn make_room(row: &mut usize, extra: usize) {
     }
 }
 
+/// Каталоги, в которых оболочка ищет исполняемые файлы без `exec`.
+///
+/// Аналог `PATH`: имя программы можно набрать сразу, например `ExampleApp`.
+const PROGRAM_DIRS: [&[u8]; 5] = [
+    b"/bin",
+    b"/usr/bin",
+    b"/lib",
+    b"/usr/lib",
+    b"/apps",
+];
+
+/// Склеивает части пути в буфер и возвращает длину.
+fn join_path(parts: &[&[u8]], out: &mut [u8; PATH_MAX]) -> Option<usize> {
+    let mut length = 0usize;
+
+    for part in parts {
+        if length + part.len() > out.len() {
+            return None;
+        }
+
+        out[length..length + part.len()].copy_from_slice(part);
+        length += part.len();
+    }
+
+    Some(length)
+}
+
+/// Существует ли непустой файл по пути (в выбранной файловой системе).
+fn executable_exists(path: &[u8]) -> bool {
+    let mut resolved = [0u8; PATH_MAX];
+
+    match parse_file_location(path, &mut resolved) {
+        Ok(location) => matches!(fs::file_size(&location), Ok(size) if size > 0),
+        Err(_) => false,
+    }
+}
+
+/// Ищет `Executable` в `/apps/<имя>/APP.MANIFEST`.
+///
+/// Позволяет запускать приложение по имени каталога/AppName, даже если
+/// исполняемый файл называется иначе (например, `firmware.elf`).
+fn manifest_executable(name: &[u8], out: &mut [u8; PATH_MAX]) -> Option<usize> {
+    let mut path = [0u8; PATH_MAX];
+    let length = join_path(&[b"/apps/", name, b"/APP.MANIFEST"], &mut path)?;
+    let mut resolved = [0u8; PATH_MAX];
+    let location = parse_file_location(&path[..length], &mut resolved).ok()?;
+    let size = fs::file_size(&location).ok()? as usize;
+
+    if size == 0 || size > 4096 {
+        return None;
+    }
+
+    let mut buffer = [0u8; 4096];
+    let read = fs::read_file(&location, &mut buffer[..size]).ok()?;
+
+    for line in buffer[..read].split(|&byte| byte == b'\n') {
+        let line = trim_ascii_space(line);
+        let value = line
+            .strip_prefix(b"Executable:")
+            .or_else(|| line.strip_prefix(b"Exec:"));
+
+        if let Some(value) = value {
+            let value = trim_ascii_space(value);
+
+            if !value.is_empty() {
+                let length = join_path(&[value], out)?;
+
+                if executable_exists(&out[..length]) {
+                    return Some(length);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Есть ли по этому имени/пути исполняемая программа.
+///
+/// Используется pterm: ELF-программы нужно запускать на настоящем экране,
+/// потому что виртуальная консоль pterm не перерисовывается, пока
+/// команда не завершится.
+pub fn is_program_command(input: &[u8]) -> bool {
+    let mut candidate = [0u8; PATH_MAX];
+    find_executable(input, &mut candidate).is_some()
+}
+
+/// Находит программу: явный путь или имя в [`PROGRAM_DIRS`].
+///
+/// Для имён без пути дополнительно проверяется суффикс `.elf`, а в `/apps`
+/// — вложенный каталог приложения (`/apps/<имя>/<имя>[.elf]`).
+fn find_executable(input: &[u8], out: &mut [u8; PATH_MAX]) -> Option<usize> {
+    let name = match input.iter().position(|&byte| byte == b' ' || byte == b'\t') {
+        Some(index) => &input[..index],
+        None => input,
+    };
+
+    if name.is_empty() {
+        return None;
+    }
+
+    if name.iter().any(|&byte| byte == b'/') {
+        let length = join_path(&[name], out)?;
+
+        if executable_exists(&out[..length]) {
+            return Some(length);
+        }
+
+        let length = join_path(&[name, b".elf"], out)?;
+
+        if executable_exists(&out[..length]) {
+            return Some(length);
+        }
+
+        return None;
+    }
+
+    for directory in PROGRAM_DIRS {
+        for suffix in [&b""[..], &b".elf"[..]] {
+            let length = join_path(&[directory, b"/", name, suffix], out)?;
+
+            if executable_exists(&out[..length]) {
+                return Some(length);
+            }
+        }
+
+        // Приложения в /apps обычно лежат в подкаталоге со своим именем.
+        if directory == b"/apps" {
+            for suffix in [&b""[..], &b".elf"[..]] {
+                let length = join_path(
+                    &[directory, b"/", name, b"/", name, suffix],
+                    out,
+                )?;
+
+                if executable_exists(&out[..length]) {
+                    return Some(length);
+                }
+            }
+
+            // Исполняемый файл может называться иначе — берём путь из
+            // манифеста приложения.
+            if let Some(length) = manifest_executable(name, out) {
+                return Some(length);
+            }
+        }
+    }
+
+    None
+}
+
 pub fn execute(input: &[u8], row: &mut usize) {
     // elev <команда>: спрашивает пароль суперпользователя и выполняет
     // ровно одну команду с повышенными правами.
@@ -971,17 +1121,18 @@ pub fn execute(input: &[u8], row: &mut usize) {
         let output_row = *row + 1;
 
         if argument.is_empty() {
-            vga::print_at(output_row, 0, b"Usage: exec <file>");
+            vga::print_at(output_row, 0, b"Usage: exec <file> [args]");
             *row = output_row + 1;
             prompt(*row);
             return;
         }
 
+        let (program, program_args) = split_first_space(argument);
         let mut path = [0u8; PATH_MAX];
 
-        match parse_file_location(argument, &mut path) {
+        match parse_file_location(program, &mut path) {
             Ok(location) => {
-                *row = crate::exec::run(&location, output_row);
+                *row = crate::exec::run_with_args(&location, output_row, program_args);
             }
             Err(message) => {
                 vga::print_at(output_row, 0, message);
@@ -1108,10 +1259,15 @@ pub fn execute(input: &[u8], row: &mut usize) {
         vga::print_at(output_row + 38, 0, b"pfpak     - package manager (pfpak for help)");
         vga::print_at(output_row + 39, 0, b"usb       - USB controller and devices");
         vga::print_at(output_row + 40, 0, b"mtrr      - memory type ranges");
+        vga::print_at(
+            output_row + 41,
+            0,
+            b"program   - run from /bin,/usr/bin,/lib,/apps",
+        );
 
         if crate::installer::available() {
-            vga::print_at(output_row + 41, 0, b"install [n] [format] - install Perfix");
-            vga::print_at(output_row + 42, 0, b"setup [n] [format]   - alias for install");
+            vga::print_at(output_row + 42, 0, b"install [n] [format] - install Perfix");
+            vga::print_at(output_row + 43, 0, b"setup [n] [format]   - alias for install");
         }
     } else if input == b"about" {
         vga::print_at(output_row, 0, b"Perfix");
@@ -1825,6 +1981,33 @@ entries += 1;
         prompt(*row);
         return;
     } else {
+        // Имя программы или путь без `exec`: ищем в стандартных каталогах
+        // и запускаем найденный ELF-файл.
+        let mut candidate = [0u8; PATH_MAX];
+
+        if let Some(length) = find_executable(input, &mut candidate) {
+            let mut resolved = [0u8; PATH_MAX];
+            let split = input
+                .iter()
+                .position(|&byte| byte == b' ' || byte == b'\t')
+                .unwrap_or(input.len());
+            let program_args = trim_ascii_space(&input[split..]);
+
+            if let Ok(location) =
+                parse_file_location(&candidate[..length], &mut resolved)
+            {
+                make_room(row, 2);
+                let program_row = *row + 1;
+                *row = crate::exec::run_with_args(
+                    &location,
+                    program_row,
+                    program_args,
+                );
+                prompt(*row);
+                return;
+            }
+        }
+
         vga::print_at(output_row, 0, b"Unknown command. Type help.");
     }
 

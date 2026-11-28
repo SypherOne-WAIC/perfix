@@ -37,6 +37,7 @@ mod pterm;
 mod auth;
 mod arena;
 mod exec;
+mod sysfile;
 mod pci;
 mod port;
 mod drivers;

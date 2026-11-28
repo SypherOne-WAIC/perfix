@@ -1,0 +1,25 @@
+//! Коды ошибок и глобальная переменная `errno`.
+
+use core::ffi::c_int;
+
+pub const ENOENT: c_int = 2;
+pub const EIO: c_int = 5;
+pub const EBADF: c_int = 9;
+pub const ENOMEM: c_int = 12;
+pub const EACCES: c_int = 13;
+pub const EINVAL: c_int = 22;
+pub const EMFILE: c_int = 24;
+pub const ENOSPC: c_int = 28;
+
+/// Глобальная переменная `errno` (в C объявляется как `extern int errno;`).
+#[unsafe(no_mangle)]
+pub static mut errno: c_int = 0;
+
+/// Устанавливает `errno` и возвращает `-1`.
+pub fn fail(code: c_int) -> c_int {
+    unsafe {
+        errno = code;
+    }
+
+    -1
+}

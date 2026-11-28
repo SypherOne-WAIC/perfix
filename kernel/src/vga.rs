@@ -918,6 +918,49 @@ pub fn gui_shadow_begin(width: usize, height: usize, buffer: &'static mut [u8]) 
     true
 }
 
+/// Состояние теневого буфера, временно отключённого на время
+/// полноэкранной команды (например, ELF-программы в pterm).
+#[derive(Clone, Copy)]
+pub struct GuiShadowState {
+    buffer: *mut u32,
+    width: usize,
+    height: usize,
+}
+
+/// Временно выключает теневой буфер.
+///
+/// Нужно для интерактивных программ в pterm: пока GUI-оболочка ждёт
+/// завершения команды, она не вызывает `gui_present`, поэтому вывод в
+/// теневой буфер остаётся невидимым. На время команды рисуем напрямую во
+/// фреймбуфер, а затем возвращаем буфер на место.
+pub fn gui_shadow_suspend() -> GuiShadowState {
+    unsafe {
+        let state = GuiShadowState {
+            buffer: GUI_SHADOW,
+            width: GUI_SHADOW_WIDTH,
+            height: GUI_SHADOW_HEIGHT,
+        };
+
+        GUI_SHADOW = core::ptr::null_mut();
+        GUI_SHADOW_WIDTH = 0;
+        GUI_SHADOW_HEIGHT = 0;
+        state
+    }
+}
+
+/// Возвращает ранее приостановленный теневой буфер.
+pub fn gui_shadow_resume(state: GuiShadowState) {
+    if state.buffer.is_null() {
+        return;
+    }
+
+    unsafe {
+        GUI_SHADOW = state.buffer;
+        GUI_SHADOW_WIDTH = state.width;
+        GUI_SHADOW_HEIGHT = state.height;
+    }
+}
+
 /// Выключает теневой буфер: дальнейшая отрисовка идёт напрямую.
 pub fn gui_shadow_end() {
     unsafe {

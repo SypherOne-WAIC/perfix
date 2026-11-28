@@ -353,6 +353,18 @@ impl pdesk::Platform for KernelPlatform {
         crate::tedit::gui_save(path, text)
     }
 
+    fn save_binary_file(
+        &mut self,
+        path: &[u8],
+        data: &[u8],
+    ) -> Result<usize, &'static [u8]> {
+        crate::tedit::gui_save_binary(path, data)
+    }
+
+    fn launch_program(&mut self, path: &[u8]) -> i32 {
+        crate::exec::run_path(path)
+    }
+
     fn clock(&mut self, out: &mut [u8]) -> usize {
         let (year, month, day, hour, minute) = match crate::rtc::now() {
             Some(value) => value,

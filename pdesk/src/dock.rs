@@ -5,7 +5,9 @@
 //! GUI-приложений. Нажатие на перфоратор открывает над доком меню со всеми
 //! приложениями и кнопкой выключения компьютера.
 
+use crate::image;
 use crate::locale::{tr, Text};
+use crate::sdk::Registry;
 use crate::{App, Platform, PROMPT_COLOR, TEXT_COLOR};
 
 /// Максимальное количество GUI-приложений pdesk.
@@ -49,6 +51,8 @@ pub enum Icon {
     Files,
     /// Просмотрщик изображений.
     Pview,
+    /// Растровая рисовалка.
+    Paint,
     /// Тетрис.
     Tetris,
     /// Змейка.
@@ -59,6 +63,8 @@ pub enum Icon {
     Preferences,
     /// Установщик Perfix на ext4.
     Installer,
+    /// Стороннее приложение, зарегистрированное манифестом.
+    External(usize),
 }
 
 /// Элемент дока или меню под указателем мыши.
@@ -94,13 +100,24 @@ pub struct Dock {
     pub height: i32,
     /// Количество иконок: лончер и видимые приложения.
     pub items: usize,
-    /// Количество видимых приложений (без лончера).
+    /// Количество видимых приложений (встроенные + сторонние).
     pub apps: usize,
+    /// Сколько первых приложений — встроенные.
+    pub builtin: usize,
+    /// Сколько приложений зарегистрировано манифестами.
+    pub external: usize,
 }
 
 impl Dock {
-    pub fn new(screen_width: i32, screen_height: i32, apps: usize) -> Self {
-        let apps = apps.min(APP_COUNT);
+    pub fn new(
+        screen_width: i32,
+        screen_height: i32,
+        builtin: usize,
+        external: usize,
+    ) -> Self {
+        let builtin = builtin.min(APP_COUNT);
+        let external = external.min(crate::sdk::MAX_APPS);
+        let apps = builtin + external;
         let items = apps + 1;
         let count = items as i32;
         let icons_width = count * ICON_SIZE + (count - 1) * ICON_GAP;
@@ -115,21 +132,31 @@ impl Dock {
             height: DOCK_HEIGHT,
             items,
             apps,
+            builtin,
+            external,
         }
     }
 
     /// Иконка по номеру: 0 — перфоратор, дальше приложения.
     pub fn icon(&self, index: usize) -> Icon {
+        if index == 0 {
+            return Icon::Perforator;
+        }
+
+        if index - 1 >= self.builtin {
+            return Icon::External(index - 1 - self.builtin);
+        }
+
         match index {
-            0 => Icon::Perforator,
             1 => Icon::Terminal,
             2 => Icon::Browser,
             3 => Icon::Files,
             4 => Icon::Pview,
-            5 => Icon::Tetris,
-            6 => Icon::Snake,
-            7 => Icon::Editor,
-            8 => Icon::Preferences,
+            5 => Icon::Paint,
+            6 => Icon::Tetris,
+            7 => Icon::Snake,
+            8 => Icon::Editor,
+            9 => Icon::Preferences,
             _ => Icon::Installer,
         }
     }
@@ -161,6 +188,8 @@ impl Dock {
         menu_open: bool,
         hover: Option<Hover>,
         clock: &[u8],
+        external_icons: &[Option<image::Surface>],
+        running: &[bool],
     ) {
         platform.fill_rect(self.x, self.y, self.width, self.height, DOCK_COLOR);
         platform.draw_rect(self.x, self.y, self.width, self.height, DOCK_BORDER);
@@ -169,7 +198,21 @@ impl Dock {
             let highlighted = matches!(hover, Some(Hover::Dock(hovered)) if hovered == index)
                 || (index == 0 && menu_open);
 
-            paint_icon(platform, self.icon(index), self.item_rect(index), highlighted);
+            paint_icon(
+                platform,
+                self.icon(index),
+                self.item_rect(index),
+                highlighted,
+                external_icons,
+            );
+
+            // Индикатор запущенного стороннего приложения.
+            if let Icon::External(external) = self.icon(index) {
+                if running.get(external).copied().unwrap_or(false) {
+                    let rect = self.item_rect(index);
+                    platform.fill_rect(rect.x + 18, rect.y + rect.height - 4, 12, 2, 0x0060e080);
+                }
+            }
         }
 
         // Разделитель между иконками и часами.
@@ -229,7 +272,13 @@ fn paint_clock(platform: &mut dyn Platform, rect: Rect, clock: &[u8]) {
 
 
 /// Рисует иконку на плитке.
-fn paint_icon(platform: &mut dyn Platform, icon: Icon, rect: Rect, highlighted: bool) {
+fn paint_icon(
+    platform: &mut dyn Platform,
+    icon: Icon,
+    rect: Rect,
+    highlighted: bool,
+    external_icons: &[Option<image::Surface>],
+) {
     let tile = if highlighted { ICON_HOVER_COLOR } else { ICON_COLOR };
 
     platform.fill_rect(rect.x, rect.y, rect.width, rect.height, tile);
@@ -241,12 +290,43 @@ fn paint_icon(platform: &mut dyn Platform, icon: Icon, rect: Rect, highlighted: 
         Icon::Browser => paint_browser(platform, rect),
         Icon::Files => paint_files_icon(platform, rect),
         Icon::Pview => paint_pview(platform, rect),
+        Icon::Paint => paint_paint(platform, rect),
         Icon::Tetris => paint_tetris(platform, rect),
         Icon::Snake => paint_snake(platform, rect),
         Icon::Editor => paint_editor(platform, rect),
         Icon::Preferences => paint_preferences(platform, rect),
         Icon::Installer => paint_installer(platform, rect),
+        Icon::External(index) => paint_external(platform, rect, external_icons.get(index)),
     }
+}
+
+/// Иконка стороннего приложения: BMP из манифеста или заглушка.
+fn paint_external(
+    platform: &mut dyn Platform,
+    rect: Rect,
+    surface: Option<&Option<image::Surface>>,
+) {
+    if let Some(Some(surface)) = surface {
+        image::blit_fit(
+            platform,
+            surface,
+            rect.x + 4,
+            rect.y + 4,
+            rect.width - 8,
+            rect.height - 8,
+        );
+        return;
+    }
+
+    // Если иконки нет, рисуем рамку и вопросительный знак.
+    platform.draw_rect(rect.x + 8, rect.y + 8, rect.width - 16, rect.height - 16, 0x00a8bccc);
+    platform.draw_text(
+        rect.x + 18,
+        rect.y + 16,
+        b"?",
+        0x00a8bccc,
+        ICON_COLOR,
+    );
 }
 
 /// Иконка терминала: тёмный экран с зелёным приглашением.
@@ -317,6 +397,28 @@ fn paint_pview(platform: &mut dyn Platform, rect: Rect) {
     platform.fill_rect(x + 14, y + 27, 12, 5, 0x0090d020);
     platform.fill_rect(x + 18, y + 23, 5, 5, 0x00b0e060);
     platform.fill_rect(x + 26, y + 28, 8, 8, 0x0030a040);
+}
+
+/// Иконка Paint: палитра с кистью.
+fn paint_paint(platform: &mut dyn Platform, rect: Rect) {
+    let x = rect.x;
+    let y = rect.y;
+
+    // Лист бумаги.
+    platform.fill_rect(x + 11, y + 12, 26, 26, 0x00ffffff);
+    platform.draw_rect(x + 11, y + 12, 26, 26, 0x00506070);
+
+    // Цветные мазки.
+    platform.fill_rect(x + 15, y + 16, 6, 6, 0x00e04040);
+    platform.fill_rect(x + 22, y + 16, 6, 6, 0x0040a0e0);
+    platform.fill_rect(x + 15, y + 23, 6, 6, 0x00f0c020);
+    platform.fill_rect(x + 22, y + 23, 6, 6, 0x0040c060);
+
+    // Кисть по диагонали.
+    for offset in 0..10 {
+        platform.fill_rect(x + 30 + offset, y + 30 - offset, 2, 2, 0x00c08040);
+    }
+    platform.fill_rect(x + 38, y + 19, 4, 4, 0x00f0d020);
 }
 
 /// Иконка тетриса: несколько цветных блоков.
@@ -416,7 +518,7 @@ const MENU_SEPARATOR: i32 = 8;
 
 /// Сколько пунктов в меню при заданном числе приложений.
 pub fn menu_items(apps: usize) -> usize {
-    apps.min(APP_COUNT) + MENU_EXTRA
+    apps + MENU_EXTRA
 }
 
 /// Прямоугольник меню — над иконкой перфоратора.
@@ -439,7 +541,7 @@ pub fn menu_rect(dock: &Dock, screen_width: i32) -> Rect {
 
 /// Прямоугольник пункта меню: сначала приложения, затем системные пункты.
 pub fn menu_item_rect(menu: &Rect, index: usize, apps: usize) -> Rect {
-    let apps = apps.min(APP_COUNT) as i32;
+    let apps = apps as i32;
     let index = index as i32;
 
     let offset = if index < apps {
@@ -468,12 +570,22 @@ pub fn menu_hit(menu: &Rect, x: i32, y: i32, apps: usize) -> Option<usize> {
 }
 
 /// Название пункта меню.
-pub fn menu_label(index: usize, apps: usize) -> &'static [u8] {
-    let apps = apps.min(APP_COUNT);
+pub fn menu_label<'a>(index: usize, builtin: usize, registry: &'a Registry) -> &'a [u8] {
+    if index < builtin {
+        return App::ALL[index].title();
+    }
+
+    let external = registry.count();
+    let apps = builtin + external;
 
     if index < apps {
-        App::ALL[index].title()
-    } else if index == apps {
+        return match registry.app(index - builtin) {
+            Some(app) => app.name(),
+            None => b"",
+        };
+    }
+
+    if index == apps {
         tr(Text::Shutdown)
     } else {
         tr(Text::ExitToShell)
@@ -485,7 +597,9 @@ pub fn paint_menu(
     platform: &mut dyn Platform,
     menu: &Rect,
     hover: Option<Hover>,
-    apps: usize,
+    dock: &Dock,
+    registry: &Registry,
+    external_icons: &[Option<image::Surface>],
 ) {
     platform.fill_rect(menu.x, menu.y, menu.width, menu.height, DOCK_BORDER);
     platform.fill_rect(
@@ -496,7 +610,8 @@ pub fn paint_menu(
         MENU_COLOR,
     );
 
-    let apps = apps.min(APP_COUNT);
+    let builtin = dock.builtin;
+    let apps = dock.apps;
 
     for index in 0..menu_items(apps) {
         let rect = menu_item_rect(menu, index, apps);
@@ -507,10 +622,19 @@ pub fn paint_menu(
             platform.fill_rect(rect.x, rect.y, rect.width, rect.height, background);
         }
 
+        let mut text_x = rect.x + 8;
+
+        if index >= builtin && index < apps {
+            if let Some(Some(surface)) = external_icons.get(index - builtin) {
+                image::blit_fit(platform, surface, rect.x + 5, rect.y + 5, 16, 16);
+                text_x = rect.x + 28;
+            }
+        }
+
         platform.draw_text(
-            rect.x + 8,
+            text_x,
             rect.y + (rect.height - 16) / 2,
-            menu_label(index, apps),
+            menu_label(index, builtin, registry),
             TEXT_COLOR,
             background,
         );

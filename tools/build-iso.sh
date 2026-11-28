@@ -44,13 +44,13 @@ fi
 
 mkdir -p "$TARGET_DIR" "$BUILD_DIR/iso/boot/grub"
 
-echo "[1/5] Объектные файлы загрузчика"
+echo "[1/6] Объектные файлы загрузчика"
 nasm -f elf32 "$ROOT/boot/boot.asm" -o "$TARGET_DIR/boot.o"
 nasm -f elf32 "$ROOT/boot/gdt.asm" -o "$TARGET_DIR/boot-gdt.o"
 nasm -f elf32 "$ROOT/boot/idt.asm" -o "$TARGET_DIR/boot-idt.o"
 nasm -f elf32 "$ROOT/boot/exec.asm" -o "$TARGET_DIR/boot-exec.o"
 
-echo "[2/5] Сборка ядра"
+echo "[2/6] Сборка ядра"
 export RUSTFLAGS="-C link-arg=-T$KERNEL_DIR/linker.ld \
 -C link-arg=-m -C link-arg=elf_i386 \
 -C link-arg=$TARGET_DIR/boot.o \
@@ -89,7 +89,7 @@ printf '%s\n' "$BUILD_OUTPUT"
 
 if [ "$BUILD_STATUS" -ne 0 ]; then
     if printf '%s' "$BUILD_OUTPUT" | grep -q 'json-target-spec'; then
-        echo "[2/5] Повторная сборка с -Z json-target-spec"
+        echo "[2/6] Повторная сборка с -Z json-target-spec"
         build_kernel -Z build-std=core -Z json-target-spec
     else
         exit "$BUILD_STATUS"
@@ -101,7 +101,41 @@ if [ ! -f "$ELF" ]; then
     exit 1
 fi
 
-echo "[3/5] Подготовка каталога ISO и установщика"
+echo "[3/6] Сборка plibc"
+
+PLIBC_LIB="$ROOT/plibc/target/i686-perfix/release/libplibc.a"
+
+build_plibc() {
+    cargo +nightly build \
+        --release \
+        --manifest-path "$ROOT/plibc/Cargo.toml" \
+        "$@" \
+        --target "$TARGET_SPEC"
+}
+
+# Как и для ядра, версии cargo различаются поддержкой -Z json-target-spec.
+set +e
+PLIBC_OUTPUT="$(build_plibc -Z build-std=core -Z json-target-spec 2>&1)"
+PLIBC_STATUS=$?
+set -e
+
+printf '%s\n' "$PLIBC_OUTPUT"
+
+if [ "$PLIBC_STATUS" -ne 0 ]; then
+    if printf '%s' "$PLIBC_OUTPUT" | grep -q 'json-target-spec'; then
+        echo "[3/6] Повторная сборка plibc без -Z json-target-spec"
+        build_plibc -Z build-std=core
+    else
+        exit "$PLIBC_STATUS"
+    fi
+fi
+
+if [ ! -f "$PLIBC_LIB" ]; then
+    echo "error: не найден $PLIBC_LIB" >&2
+    exit 1
+fi
+
+echo "[4/6] Подготовка каталога ISO и установщика"
 cp "$ELF" "$BUILD_DIR/iso/boot/perfix.elf"
 
 # Multiboot-модуль загружается в RAM целиком, поэтому отладочные секции
@@ -113,7 +147,7 @@ cp "$BOOT_IMG" "$BUILD_DIR/iso/boot/boot.img"
 
 # core.img ищет установленное ядро на любом разделе по файлу /perfix.elf,
 # поэтому номер раздела не зашивается в загрузчик.
-echo "[4/5] Генерация core.img"
+echo "[5/6] Генерация core.img"
 # Установленное ядро грузится этим core.img. По умолчанию выбирается
 # режим 1024x768: его понимают старые VBE-адаптеры (например, ATI Rage
 # Pro на Dell Optiplex GX1) и ЭЛТ-мониторы. Если монитор не поддерживает
@@ -209,7 +243,7 @@ menuentry "Perfix (VGA text mode)" {
 }
 EOF
 
-echo "[5/5] grub-mkrescue"
+echo "[6/6] grub-mkrescue"
 grub-mkrescue \
     --modules="multiboot" \
     --fonts="" \

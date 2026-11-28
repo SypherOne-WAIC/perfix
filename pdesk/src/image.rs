@@ -90,7 +90,8 @@ impl Surface {
         &self.data[..length]
     }
 
-    fn pixels_mut(&mut self) -> &mut [u16] {
+    /// Изменяемый доступ к пикселям RGB565 (для Paint).
+    pub fn pixels_mut(&mut self) -> &mut [u16] {
         let length = (self.width as usize * self.height as usize).min(self.data.len());
         &mut self.data[..length]
     }

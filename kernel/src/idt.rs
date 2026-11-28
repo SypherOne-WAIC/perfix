@@ -98,10 +98,28 @@ pub extern "C" fn syscall_handler(frame: *mut u32) {
     match number {
         // exit / exit_group
         0 | 1 | 252 => crate::exec::exit_program(registers[4]),
+        // read(fd, buf, count)
+        3 => {
+            registers[7] =
+                crate::sysfile::read(registers[4], registers[6], registers[5]) as u32;
+        }
         // write(fd, buf, count)
         4 => {
-            crate::exec::write_output(registers[6], registers[5]);
-            registers[7] = 0;
+            registers[7] =
+                crate::sysfile::write(registers[4], registers[6], registers[5]) as u32;
+        }
+        // open(path, flags, mode)
+        5 => {
+            registers[7] = crate::sysfile::open(registers[4], registers[6]) as u32;
+        }
+        // close(fd)
+        6 => {
+            registers[7] = crate::sysfile::close(registers[4]) as u32;
+        }
+        // lseek(fd, offset, whence)
+        19 => {
+            registers[7] =
+                crate::sysfile::lseek(registers[4], registers[6] as i32, registers[5]) as u32;
         }
         // writev(fd, iovec *, iovcnt)
         146 => {
@@ -130,6 +148,13 @@ pub extern "C" fn syscall_handler(frame: *mut u32) {
         // set_thread_area(user_desc *)
         243 => {
             registers[7] = crate::gdt::set_thread_area(registers[4]) as u32;
+        }
+        // Графический вызов SDK сторонних приложений PDesk.
+        // EBX указывает на структуру pdesk::sdk::Call.
+        0x500 => {
+            registers[7] = unsafe {
+                pdesk::sdk::dispatch(registers[4] as *mut pdesk::sdk::Call)
+            } as u32;
         }
         _ => {
             registers[7] = u32::MAX;

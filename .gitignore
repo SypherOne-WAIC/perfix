@@ -2,6 +2,7 @@
 /build/
 /kernel/target/
 /pdesk/target/
+/plibc/target/
 /pdesk/Cargo.lock
 /tools/exfat-check/target/
 /tools/__pycache__/

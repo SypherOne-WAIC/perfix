@@ -1,0 +1,58 @@
+//! plibc — стандартная C-библиотека Perfix.
+//!
+//! Крейт собирается в статическую библиотеку и предоставляет C-программам
+//! привычный интерфейс: строки и память, `printf`, `malloc` и файловый
+//! ввод-вывод. Общение с ядром идёт через `int 0x80` с номерами вызовов
+//! Linux i386.
+
+#![no_std]
+#![allow(clippy::missing_safety_doc)]
+
+use core::ffi::{c_char, c_int};
+
+pub mod alloc;
+pub mod errno;
+pub mod fcntl;
+pub mod pdesk;
+pub mod stdio;
+pub mod stdlib;
+pub mod string;
+pub mod syscall;
+pub mod unistd;
+
+// Точка входа статической C-программы. Ядро передаёт управление на
+// `_start`, а начальный стек содержит `argc`, `argv` и вспомогательный
+// вектор. Для `main` достаточно первых двух значений.
+core::arch::global_asm!(
+    ".global _start",
+    "_start:",
+    "xor ebp, ebp",
+    "mov eax, esp",
+    "and esp, -16",
+    "sub esp, 8",
+    "push eax",
+    "call __plibc_start",
+    "hlt",
+);
+
+unsafe extern "C" {
+    fn main(argc: c_int, argv: *const *const c_char) -> c_int;
+}
+
+/// Готовит аргументы и вызывает `main`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __plibc_start(stack: u32) -> ! {
+    let argc = unsafe { (stack as *const c_int).read() };
+    let argv = unsafe { (stack as *const *const c_char).add(1) };
+
+    let code = unsafe { main(argc, argv) };
+
+    unsafe { stdlib::exit(code) }
+}
+
+#[panic_handler]
+fn panic(_info: &core::panic::PanicInfo) -> ! {
+    // У программы нет обработчика паники: сообщаем об ошибке и выходим.
+    stdio::write_stderr(b"plibc: panic\n");
+    unsafe { stdlib::abort() }
+}
