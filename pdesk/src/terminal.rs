@@ -49,6 +49,15 @@ pub struct Terminal {
     draft_len: usize,
     /// Вводится пароль: символы не показываются, строка подписана `password:`.
     secret: bool,
+    /// Идёт сеанс интерактивной программы: экран программы занимает всё окно.
+    session_active: bool,
+    /// Экран интерактивной программы (80x40, без строки приглашения).
+    session_cells: [[u8; COLS]; ROWS],
+    session_row: usize,
+    session_col: usize,
+    /// Состояние разбора escape-последовательностей вывода программы.
+    session_esc: u8,
+    session_param: u32,
 }
 
 impl Terminal {
@@ -69,6 +78,12 @@ impl Terminal {
             draft: [0; COLS],
             draft_len: 0,
             secret: false,
+            session_active: false,
+            session_cells: [[b' '; COLS]; ROWS],
+            session_row: 0,
+            session_col: 0,
+            session_esc: 0,
+            session_param: 0,
         }
     }
 
@@ -350,6 +365,271 @@ impl Terminal {
             Key::ArrowDown => self.history_next(),
 
             _ => false,
+        }
+    }
+
+    /// Начинает сеанс интерактивной программы в окне pterm.
+    ///
+    /// Экран программы — это отдельная сетка 80x40. В неё переносится
+    /// видимый хвост прокрутки, чтобы запуск программы не выглядел как
+    /// очистка терминала. Строка ввода pterm на время сеанса скрыта.
+    pub fn begin_session(&mut self) {
+        self.session_active = true;
+        self.session_cells = [[b' '; COLS]; ROWS];
+
+        let rows = self.count.min(ROWS - 1);
+        let start = self.count - rows;
+
+        for row in 0..rows {
+            self.session_cells[row] = self.lines[start + row];
+        }
+
+        self.session_row = rows;
+        self.session_col = 0;
+        self.session_esc = 0;
+        self.session_param = 0;
+
+        // История перенесена в экран сеанса: при завершении программы
+        // прокрутка будет собрана из него, без дублирования строк.
+        self.count = 0;
+    }
+
+    /// Завершает сеанс и переносит экран программы в прокрутку pterm.
+    pub fn end_session(&mut self) {
+        if !self.session_active {
+            return;
+        }
+
+        self.session_active = false;
+
+        for row in 0..ROWS {
+            let line = self.session_cells[row];
+            let mut length = 0usize;
+
+            for col in 0..COLS {
+                if line[col] != b' ' {
+                    length = col + 1;
+                }
+            }
+
+            if length > 0 {
+                self.push_line(&line[..length]);
+            }
+        }
+
+        self.input_len = 0;
+        self.cursor = 0;
+        self.history_pos = None;
+        self.draft_len = 0;
+    }
+
+    /// Принимает вывод интерактивной программы.
+    ///
+    /// Поддерживаются перевод строки, возврат каретки, забой и основные
+    /// VT100-последовательности, которые использует readline MicroPython:
+    /// `ESC[<n>D`, `ESC[<n>C`, `ESC[K`, `ESC[J`. Ничего не поддерживается
+    /// вслепую: всё, что не разобрано, отбрасывается и не попадает в текст.
+    pub fn session_feed(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.session_feed_byte(byte);
+        }
+    }
+
+    fn session_feed_byte(&mut self, byte: u8) {
+        match self.session_esc {
+            0 => match byte {
+                27 => self.session_esc = 1,
+                b'\n' => self.session_newline(),
+                b'\r' => self.session_col = 0,
+                8 => self.session_move_back(1),
+                b'\t' => {
+                    let next = (self.session_col / 8 + 1) * 8;
+                    self.session_move_forward(next - self.session_col);
+                }
+                7 => {}
+                0x0b | 0x0c => {
+                    self.session_cells = [[b' '; COLS]; ROWS];
+                    self.session_row = 0;
+                    self.session_col = 0;
+                }
+                0..=31 => {}
+                _ => {
+                    if self.session_col >= COLS {
+                        self.session_newline();
+                    }
+
+                    self.session_cells[self.session_row][self.session_col] = byte;
+                    self.session_col += 1;
+                }
+            },
+            1 => {
+                if byte == b'[' {
+                    self.session_esc = 2;
+                    self.session_param = 0;
+                } else {
+                    self.session_esc = 0;
+                }
+            }
+            2 | 3 => {
+                if byte.is_ascii_digit() {
+                    self.session_param = self
+                        .session_param
+                        .saturating_mul(10)
+                        .saturating_add((byte - b'0') as u32);
+                    self.session_esc = 3;
+                } else {
+                    let param = self.session_param;
+                    self.session_esc = 0;
+                    self.session_param = 0;
+                    self.session_command(byte, param);
+                }
+            }
+            _ => self.session_esc = 0,
+        }
+    }
+
+    fn session_command(&mut self, command: u8, param: u32) {
+        match command {
+            b'D' => self.session_move_back(param.max(1) as usize),
+            b'C' => self.session_move_forward(param.max(1) as usize),
+            b'A' => {
+                let step = param.max(1) as usize;
+                self.session_row = self.session_row.saturating_sub(step);
+            }
+            b'B' => {
+                let step = param.max(1) as usize;
+
+                for _ in 0..step {
+                    if self.session_row + 1 < ROWS {
+                        self.session_row += 1;
+                    } else {
+                        self.session_scroll();
+                    }
+                }
+            }
+            b'H' | b'f' => {
+                self.session_row = 0;
+                self.session_col = 0;
+            }
+            b'K' => match param {
+                0 => self.session_erase_to_end(),
+                1 => {
+                    for col in 0..=self.session_col.min(COLS - 1) {
+                        self.session_cells[self.session_row][col] = b' ';
+                    }
+                }
+                _ => self.session_cells[self.session_row] = [b' '; COLS],
+            },
+            b'J' => match param {
+                0 => {
+                    self.session_erase_to_end();
+
+                    for row in self.session_row + 1..ROWS {
+                        self.session_cells[row] = [b' '; COLS];
+                    }
+                }
+                1 => {
+                    for row in 0..self.session_row {
+                        self.session_cells[row] = [b' '; COLS];
+                    }
+
+                    for col in 0..=self.session_col.min(COLS - 1) {
+                        self.session_cells[self.session_row][col] = b' ';
+                    }
+                }
+                _ => {
+                    self.session_cells = [[b' '; COLS]; ROWS];
+                    self.session_row = 0;
+                    self.session_col = 0;
+                }
+            },
+            _ => {}
+        }
+    }
+
+    fn session_newline(&mut self) {
+        self.session_col = 0;
+
+        if self.session_row + 1 < ROWS {
+            self.session_row += 1;
+        } else {
+            self.session_scroll();
+        }
+    }
+
+    fn session_scroll(&mut self) {
+        self.session_cells.copy_within(1..ROWS, 0);
+        self.session_cells[ROWS - 1] = [b' '; COLS];
+        self.session_row = ROWS - 1;
+    }
+
+    fn session_move_back(&mut self, count: usize) {
+        for _ in 0..count {
+            if self.session_col > 0 {
+                self.session_col -= 1;
+            } else if self.session_row > 0 {
+                self.session_row -= 1;
+                self.session_col = COLS - 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn session_move_forward(&mut self, count: usize) {
+        for _ in 0..count {
+            if self.session_col + 1 < COLS {
+                self.session_col += 1;
+            } else {
+                self.session_newline();
+            }
+        }
+    }
+
+    fn session_erase_to_end(&mut self) {
+        for col in self.session_col..COLS {
+            self.session_cells[self.session_row][col] = b' ';
+        }
+    }
+
+    /// Рисует экран работающей интерактивной программы.
+    pub fn session_paint(&self, platform: &mut dyn Platform, area: crate::window::Rect) {
+        platform.fill_rect(area.x, area.y, area.width, area.height, WINDOW_COLOR);
+
+        let columns = (area.width / CHAR_WIDTH).max(1) as usize;
+        let rows = (area.height / CHAR_HEIGHT).max(1) as usize;
+        let columns = columns.min(COLS);
+        let rows = rows.min(ROWS);
+
+        for row in 0..rows {
+            let line = &self.session_cells[row];
+            let mut length = 0usize;
+
+            for col in 0..columns {
+                if line[col] != b' ' {
+                    length = col + 1;
+                }
+            }
+
+            if length > 0 {
+                platform.draw_text(
+                    area.x,
+                    area.y + row as i32 * CHAR_HEIGHT,
+                    &line[..length],
+                    TEXT_COLOR,
+                    WINDOW_COLOR,
+                );
+            }
+        }
+
+        if self.session_row < rows && self.session_col < columns {
+            platform.fill_rect(
+                area.x + self.session_col as i32 * CHAR_WIDTH,
+                area.y + self.session_row as i32 * CHAR_HEIGHT,
+                2,
+                CHAR_HEIGHT,
+                PROMPT_COLOR,
+            );
         }
     }
 

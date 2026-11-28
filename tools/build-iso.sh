@@ -135,6 +135,9 @@ if [ ! -f "$PLIBC_LIB" ]; then
     exit 1
 fi
 
+# cargo пересоздаёт staticlib, поэтому C-часть добавляем после сборки.
+bash "$ROOT/tools/build-plibc-csrc.sh"
+
 echo "[4/6] Подготовка каталога ISO и установщика"
 cp "$ELF" "$BUILD_DIR/iso/boot/perfix.elf"
 

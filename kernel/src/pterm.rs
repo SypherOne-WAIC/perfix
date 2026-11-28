@@ -10,9 +10,76 @@
 //! * `guinit` из pterm запрещён, чтобы не запустить оболочку рекурсивно.
 
 use crate::{auth, shell, vga};
+use pdesk::terminal::Terminal;
+use pdesk::window::Rect;
 
 /// Виртуальная консоль, в которую пишет вывод команд pterm.
 static mut CONSOLE: vga::CaptureConsole = vga::CaptureConsole::new();
+
+/// Терминал pdesk, в который выводит интерактивная программа.
+static mut SESSION_TERMINAL: *mut Terminal = core::ptr::null_mut();
+static mut SESSION_AREA: Rect = Rect {
+    x: 0,
+    y: 0,
+    width: 0,
+    height: 0,
+};
+static mut SESSION_ACTIVE: bool = false;
+
+/// Работает ли сейчас интерактивная программа в окне pterm.
+pub fn session_active() -> bool {
+    unsafe { SESSION_ACTIVE }
+}
+
+/// Принимает вывод интерактивной программы и перерисовывает окно.
+pub fn session_write(bytes: &[u8]) {
+    if !session_active() {
+        return;
+    }
+
+    unsafe {
+        if let Some(terminal) = SESSION_TERMINAL.as_mut() {
+            terminal.session_feed(bytes);
+            crate::gui::paint_terminal_session(terminal, SESSION_AREA);
+        }
+    }
+}
+
+/// Выполняет ELF-программу в окне pterm.
+///
+/// Программа получает клавиатуру через `read(0)`, а её вывод через
+/// `write(1/2)` попадает в экран терминала. Рабочий стол и окно pterm
+/// остаются на месте: после завершения программы pdesk перерисует окно
+/// из обновлённой прокрутки терминала.
+pub fn run_interactive(
+    command: &[u8],
+    terminal: &mut Terminal,
+    area: Rect,
+) -> pdesk::CommandResult {
+    let result = pdesk::CommandResult::default();
+
+    unsafe {
+        SESSION_TERMINAL = terminal as *mut Terminal;
+        SESSION_AREA = area;
+        SESSION_ACTIVE = true;
+    }
+
+    terminal.begin_session();
+    crate::gui::paint_terminal_session(terminal, area);
+
+    if !shell::run_program(command, 0) {
+        terminal.session_feed(b"exec: program not found\n");
+    }
+
+    terminal.end_session();
+
+    unsafe {
+        SESSION_ACTIVE = false;
+        SESSION_TERMINAL = core::ptr::null_mut();
+    }
+
+    result
+}
 
 /// Команды, которым нужен настоящий экран целиком.
 const CONSOLE_COMMANDS: [&[u8]; 5] = [b"tedit", b"mouse", b"divzero", b"pagefault", b"halt"];
@@ -44,7 +111,7 @@ pub fn run_command(command: &[u8], output: &mut [u8], prompt: &mut [u8]) -> pdes
         return result;
     }
 
-    if is_console_command(name) || shell::is_program_command(command) {
+    if is_console_command(name) {
         // Отдаём команде настоящий экран: pdesk перерисуется после возврата.
         // Теневой буфер GUI на время команды отключаем, иначе вывод
         // интерактивной программы остаётся в нём и экран выглядит чёрным.

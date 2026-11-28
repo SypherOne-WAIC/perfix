@@ -18,10 +18,16 @@ pub const O_APPEND: c_int = 0o2000;
 pub unsafe extern "C" fn open(
     path: *const c_char,
     flags: c_int,
-    _mode: ...,
+    mut args: ...
 ) -> c_int {
+    let mode = if flags & O_CREAT != 0 {
+        unsafe { args.next_arg::<c_int>() }
+    } else {
+        0
+    };
+
     let result = unsafe {
-        syscall3(SYS_OPEN, path as u32, flags as u32, 0)
+        syscall3(SYS_OPEN, path as u32, flags as u32, mode as u32)
     };
 
     if result < 0 {

@@ -848,12 +848,77 @@ fn manifest_executable(name: &[u8], out: &mut [u8; PATH_MAX]) -> Option<usize> {
 
 /// Есть ли по этому имени/пути исполняемая программа.
 ///
-/// Используется pterm: ELF-программы нужно запускать на настоящем экране,
-/// потому что виртуальная консоль pterm не перерисовывается, пока
-/// команда не завершится.
+/// Понимает `exec <файл>`, `run <файл>` и имя программы без префикса.
+/// Используется pterm, чтобы отдать ELF-программе клавиатуру и экран
+/// прямо в окне терминала.
 pub fn is_program_command(input: &[u8]) -> bool {
+    let input = trim_ascii_space(input);
     let mut candidate = [0u8; PATH_MAX];
+
+    if let Some(argument) = command_arg(input, b"exec")
+        .or_else(|| command_arg(input, b"run"))
+    {
+        if argument.is_empty() {
+            return false;
+        }
+
+        let (program, _) = split_first_space(argument);
+        return find_executable(program, &mut candidate).is_some();
+    }
+
     find_executable(input, &mut candidate).is_some()
+}
+
+/// Запускает программу из команды без вывода приглашения оболочки.
+///
+/// Понимает `exec <файл> [аргументы]`, `run <файл>` и имя программы без
+/// префикса. Возвращает `true`, если программа найдена и запущена.
+/// Используется pterm: интерактивная программа работает прямо в окне,
+/// поэтому оболочка не должна рисовать своё приглашение на экране.
+pub fn run_program(input: &[u8], start_row: usize) -> bool {
+    let input = trim_ascii_space(input);
+    let mut resolved = [0u8; PATH_MAX];
+
+    if let Some(argument) = command_arg(input, b"exec")
+        .or_else(|| command_arg(input, b"run"))
+    {
+        if argument.is_empty() {
+            return false;
+        }
+
+        let (program, program_args) = split_first_space(argument);
+        let mut candidate = [0u8; PATH_MAX];
+        let path = match find_executable(program, &mut candidate) {
+            Some(length) => &candidate[..length],
+            None => program,
+        };
+
+        let Ok(location) = parse_file_location(path, &mut resolved) else {
+            return false;
+        };
+
+        crate::exec::run_with_args(&location, start_row, program_args);
+        return true;
+    }
+
+    let mut candidate = [0u8; PATH_MAX];
+
+    let Some(length) = find_executable(input, &mut candidate) else {
+        return false;
+    };
+
+    let split = input
+        .iter()
+        .position(|&byte| byte == b' ' || byte == b'\t')
+        .unwrap_or(input.len());
+    let program_args = trim_ascii_space(&input[split..]);
+
+    let Ok(location) = parse_file_location(&candidate[..length], &mut resolved) else {
+        return false;
+    };
+
+    crate::exec::run_with_args(&location, start_row, program_args);
+    true
 }
 
 /// Находит программу: явный путь или имя в [`PROGRAM_DIRS`].
@@ -1129,12 +1194,39 @@ pub fn execute(input: &[u8], row: &mut usize) {
 
         let (program, program_args) = split_first_space(argument);
         let mut path = [0u8; PATH_MAX];
+        let parsed = parse_file_location(program, &mut path);
+        let mut location = None;
 
-        match parse_file_location(program, &mut path) {
-            Ok(location) => {
-                *row = crate::exec::run_with_args(&location, output_row, program_args);
+        // Сначала путь как есть (от текущего каталога или абсолютный).
+        if executable_exists(program) {
+            if let Ok(found) = parse_file_location(program, &mut path) {
+                location = Some(found);
             }
-            Err(message) => {
+        }
+
+        // Затем — поиск по /bin, /usr/bin и /apps, как у команды без `exec`.
+        if location.is_none() {
+            let mut candidate = [0u8; PATH_MAX];
+
+            if let Some(length) = find_executable(program, &mut candidate) {
+                if let Ok(found) =
+                    parse_file_location(&candidate[..length], &mut path)
+                {
+                    location = Some(found);
+                }
+            }
+        }
+
+        match location {
+            Some(found) => {
+                *row = crate::exec::run_with_args(&found, output_row, program_args);
+            }
+            None => {
+                let message = match parsed {
+                    Err(message) => message,
+                    Ok(_) => b"exec: path not found" as &'static [u8],
+                };
+
                 vga::print_at(output_row, 0, message);
                 *row = output_row + 1;
             }
@@ -1271,7 +1363,7 @@ pub fn execute(input: &[u8], row: &mut usize) {
         }
     } else if input == b"about" {
         vga::print_at(output_row, 0, b"Perfix");
-        vga::print_at(output_row + 1, 0, b"Copyright (C) 2026 Densikasrv");
+        vga::print_at(output_row + 1, 0, b"Copyright (C) 2026 SypherOne WAIC");
         vga::print_at(output_row + 3, 0, b"This program comes with ABSOLUTELY NO WARRANTY.");
         vga::print_at(output_row + 4, 0, b"This is free software, and you are welcome to");
         vga::print_at(output_row + 5, 0, b"redistribute it under certain conditions.");

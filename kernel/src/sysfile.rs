@@ -277,38 +277,133 @@ pub fn close(fd: u32) -> i32 {
 /// Читает один байт с клавиатуры консоли.
 ///
 /// Используется стандартным вводом программ (например, интерактивным REPL):
-/// `read(0, &c, 1)` блокируется до нажатия клавиши.
+/// `read(0, &c, 1)` блокируется до нажатия клавиши. Специальные клавиши
+/// превращаются в те же escape-последовательности, что присылает обычный
+/// терминал VT100, чтобы readline MicroPython понимал стрелки, Home/End
+/// и Delete.
 fn read_console(pointer: u32, count: u32) -> i32 {
     if pointer == 0 || count == 0 {
         return 0;
     }
 
-    loop {
-        let byte = match crate::keyboard::read_key() {
+    // Хвост escape-последовательности, не поместившийся в текущий read().
+    static mut QUEUE: [u8; 8] = [0; 8];
+    static mut QUEUE_LEN: usize = 0;
+    static mut QUEUE_POS: usize = 0;
+
+    let count = count as usize;
+    let output = unsafe { core::slice::from_raw_parts_mut(pointer as *mut u8, count) };
+
+    // Сначала отдаём то, что осталось от предыдущей специальной клавиши.
+    let mut written = 0usize;
+
+    unsafe {
+        while written < count && QUEUE_POS < QUEUE_LEN {
+            output[written] = QUEUE[QUEUE_POS];
+            written += 1;
+            QUEUE_POS += 1;
+        }
+    }
+
+    if written > 0 {
+        return written as i32;
+    }
+
+    let (bytes, length) = loop {
+        match crate::keyboard::read_key() {
             crate::keyboard::Key::None => {
                 unsafe {
                     core::arch::asm!("pause", options(nomem, nostack, preserves_flags));
                 }
                 continue;
             }
-            crate::keyboard::Key::Character(byte) => byte,
-            crate::keyboard::Key::Enter => b'\n',
-            crate::keyboard::Key::Backspace => 8,
-            crate::keyboard::Key::Tab => b'\t',
-            crate::keyboard::Key::Escape => 27,
-            crate::keyboard::Key::Delete => 127,
-            crate::keyboard::Key::Control(letter) => {
-                letter.wrapping_sub(b'a').wrapping_add(1)
-            }
             crate::keyboard::Key::LayoutChanged => continue,
-            _ => continue,
-        };
-
-        unsafe {
-            core::ptr::write_volatile(pointer as *mut u8, byte);
+            key => break key_bytes(key),
         }
+    };
 
-        return 1;
+    let take = length.min(count);
+
+    unsafe {
+        output[..take].copy_from_slice(&bytes[..take]);
+
+        QUEUE = [0; 8];
+        QUEUE[..length - take].copy_from_slice(&bytes[take..length]);
+        QUEUE_LEN = length - take;
+        QUEUE_POS = 0;
+    }
+
+    take as i32
+}
+
+/// Представление клавиши в байтах терминала.
+fn key_bytes(key: crate::keyboard::Key) -> ([u8; 8], usize) {
+    use crate::keyboard::Key;
+
+    let mut bytes = [0u8; 8];
+
+    match key {
+        Key::Character(byte) => {
+            bytes[0] = byte;
+            (bytes, 1)
+        }
+        Key::Enter => {
+            bytes[0] = b'\n';
+            (bytes, 1)
+        }
+        Key::Backspace => {
+            bytes[0] = 8;
+            (bytes, 1)
+        }
+        Key::Tab => {
+            bytes[0] = b'\t';
+            (bytes, 1)
+        }
+        Key::Escape => {
+            bytes[0] = 27;
+            (bytes, 1)
+        }
+        Key::Delete => {
+            bytes[..4].copy_from_slice(b"\x1b[3~");
+            (bytes, 4)
+        }
+        Key::ArrowUp => {
+            bytes[..3].copy_from_slice(b"\x1b[A");
+            (bytes, 3)
+        }
+        Key::ArrowDown => {
+            bytes[..3].copy_from_slice(b"\x1b[B");
+            (bytes, 3)
+        }
+        Key::ArrowRight => {
+            bytes[..3].copy_from_slice(b"\x1b[C");
+            (bytes, 3)
+        }
+        Key::ArrowLeft => {
+            bytes[..3].copy_from_slice(b"\x1b[D");
+            (bytes, 3)
+        }
+        Key::Home => {
+            bytes[..3].copy_from_slice(b"\x1b[H");
+            (bytes, 3)
+        }
+        Key::End => {
+            bytes[..3].copy_from_slice(b"\x1b[F");
+            (bytes, 3)
+        }
+        Key::PageUp => {
+            bytes[..4].copy_from_slice(b"\x1b[5~");
+            (bytes, 4)
+        }
+        Key::PageDown => {
+            bytes[..4].copy_from_slice(b"\x1b[6~");
+            (bytes, 4)
+        }
+        Key::Control(letter) => {
+            bytes[0] = letter.wrapping_sub(b'a').wrapping_add(1);
+            (bytes, 1)
+        }
+        Key::LayoutChanged | Key::None => (bytes, 0),
     }
 }
 
@@ -459,8 +554,15 @@ pub fn lseek(fd: u32, offset: i32, whence: u32) -> i32 {
     };
 
     let position = base + offset as i64;
+    // Записываемые файлы держим в буфере ограниченного размера, а
+    // read-only файлы читаются с диска и могут быть больше буфера.
+    let limit = if file.buffer.is_null() {
+        file.length as i64
+    } else {
+        FILE_BUFFER_SIZE as i64
+    };
 
-    if position < 0 || position > FILE_BUFFER_SIZE as i64 {
+    if position < 0 || position > limit {
         return -1;
     }
 

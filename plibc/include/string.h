@@ -13,6 +13,7 @@ void *memset(void *destination, int value, size_t count);
 int memcmp(const void *left, const void *right, size_t count);
 
 size_t strlen(const char *string);
+size_t strnlen(const char *string, size_t max_length);
 int strcmp(const char *left, const char *right);
 int strncmp(const char *left, const char *right, size_t count);
 char *strcpy(char *destination, const char *source);
@@ -21,6 +22,11 @@ char *strcat(char *destination, const char *source);
 char *strncat(char *destination, const char *source, size_t count);
 char *strchr(const char *string, int character);
 char *strrchr(const char *string, int character);
+char *strstr(const char *haystack, const char *needle);
+char *strpbrk(const char *string, const char *accept);
+char *strdup(const char *string);
+char *strndup(const char *string, size_t max_length);
+char *strerror(int error);
 
 #ifdef __cplusplus
 }

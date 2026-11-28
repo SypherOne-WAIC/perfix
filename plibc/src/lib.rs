@@ -37,6 +37,7 @@ core::arch::global_asm!(
 
 unsafe extern "C" {
     fn main(argc: c_int, argv: *const *const c_char) -> c_int;
+    static mut environ: *mut *mut c_char;
 }
 
 /// Готовит аргументы и вызывает `main`.
@@ -44,6 +45,9 @@ unsafe extern "C" {
 pub unsafe extern "C" fn __plibc_start(stack: u32) -> ! {
     let argc = unsafe { (stack as *const c_int).read() };
     let argv = unsafe { (stack as *const *const c_char).add(1) };
+
+    // argv[argc] == NULL, сразу за ним начинается envp.
+    unsafe { environ = argv.add(argc as usize + 1) as *mut *mut c_char };
 
     let code = unsafe { main(argc, argv) };
 

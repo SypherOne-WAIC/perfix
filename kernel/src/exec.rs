@@ -56,6 +56,9 @@ static mut RUNNING: bool = false;
 static mut SILENT: bool = false;
 static mut OUT_ROW: usize = 0;
 static mut OUT_COL: usize = 0;
+/// Разбор escape-последовательностей в выводе программы.
+static mut ESC_STATE: u8 = 0;
+static mut ESC_PARAM: u32 = 0;
 static mut FRAME_NEXT: u32 = 0;
 static mut FRAME_FLOOR_CURRENT: u32 = 0;
 static mut PROGRAM_BREAK: u32 = 0;
@@ -776,9 +779,10 @@ fn build_stack(
     // Строки и случайные байты размещаем в верхней части стека.
     let name_pointer = top - 1024;
     let name_length = path.len().min(1000);
-    let args_pointer = top - 2048;
-    let args_length = args.len().min(1000);
-    let has_args = !args.is_empty();
+    let args_pointer = top - 4096;
+    let max_args = 64;
+    let mut arg_pointers = [0u32; 64];
+    let mut arg_count = 0usize;
     let random_pointer = top - 32;
 
     let phdr = program_header_vaddr(data, header).unwrap_or(0);
@@ -808,15 +812,36 @@ fn build_stack(
         );
         (name_pointer as *mut u8).add(name_length).write_volatile(0);
 
-        if has_args {
-            core::ptr::copy_nonoverlapping(
-                args.as_ptr(),
-                args_pointer as *mut u8,
-                args_length,
-            );
-            (args_pointer as *mut u8)
-                .add(args_length)
-                .write_volatile(0);
+        {
+            let mut source = 0usize;
+            let mut cursor = args_pointer;
+
+            while source < args.len() && arg_count < max_args {
+                while source < args.len()
+                    && (args[source] == b' ' || args[source] == b'\t')
+                {
+                    source += 1;
+                }
+
+                if source >= args.len() {
+                    break;
+                }
+
+                arg_pointers[arg_count] = cursor;
+                arg_count += 1;
+
+                while source < args.len()
+                    && args[source] != b' '
+                    && args[source] != b'\t'
+                {
+                    (cursor as *mut u8).write_volatile(args[source]);
+                    cursor += 1;
+                    source += 1;
+                }
+
+                (cursor as *mut u8).write_volatile(0);
+                cursor += 1;
+            }
         }
 
         // AT_RANDOM: 16 байт для stack guard glibc. Криптостойкость
@@ -828,9 +853,9 @@ fn build_stack(
         }
 
         // argc + argv[...] + NULL + envp NULL + auxv + AT_NULL.
-        let argc = if has_args { 2 } else { 1 };
+        let argc = 1 + arg_count;
         let words = 1 + (argc + 1) + 1 + auxv.len() * 2 + 2;
-        let strings_min = if has_args { args_pointer } else { name_pointer };
+        let strings_min = if arg_count > 0 { args_pointer } else { name_pointer };
         let frame = ((strings_min - (words as u32 * 4)) & !0xF) - 16;
         let mut cursor = frame as *mut u32;
 
@@ -839,8 +864,8 @@ fn build_stack(
         cursor.write_volatile(name_pointer);
         cursor = cursor.add(1);
 
-        if has_args {
-            cursor.write_volatile(args_pointer);
+        for index in 0..arg_count {
+            cursor.write_volatile(arg_pointers[index]);
             cursor = cursor.add(1);
         }
 
@@ -901,38 +926,191 @@ fn advance_line() {
 }
 
 fn emit(bytes: &[u8]) {
+    // Программа в окне pterm пишет в экран терминала, а не в VGA.
+    if crate::pterm::session_active() {
+        crate::pterm::session_write(bytes);
+        return;
+    }
+
     if unsafe { SILENT } {
         return;
     }
 
-    let width = vga::width();
-    let height = vga::height();
-
-    if width == 0 || height == 0 {
+    if vga::width() == 0 || vga::height() == 0 {
         return;
     }
 
     for &byte in bytes {
-        match byte {
-            b'\n' => advance_line(),
-            b'\r' => unsafe {
-                OUT_COL = 0;
-            },
-            _ => unsafe {
-                if OUT_COL >= width {
-                    advance_line();
+        unsafe {
+            match ESC_STATE {
+                0 => match byte {
+                    27 => ESC_STATE = 1,
+                    b'\n' => advance_line(),
+                    b'\r' => OUT_COL = 0,
+                    8 => move_cursor_back(1),
+                    b'\t' => {
+                        let next = (OUT_COL / 8 + 1) * 8;
+                        move_cursor_forward(next - OUT_COL);
+                    }
+                    7 => {}
+                    0x0b | 0x0c => {
+                        vga::clear_screen();
+                        OUT_ROW = 0;
+                        OUT_COL = 0;
+                    }
+                    0..=31 => {}
+                    _ => print_byte(byte),
+                },
+                1 => {
+                    if byte == b'[' {
+                        ESC_STATE = 2;
+                        ESC_PARAM = 0;
+                    } else {
+                        ESC_STATE = 0;
+                    }
                 }
-
-                if OUT_ROW >= height {
-                    OUT_ROW = height - 1;
+                2 | 3 => {
+                    if byte.is_ascii_digit() {
+                        ESC_PARAM = ESC_PARAM
+                            .saturating_mul(10)
+                            .saturating_add((byte - b'0') as u32);
+                        ESC_STATE = 3;
+                    } else if byte == b';' {
+                        ESC_PARAM = 0;
+                        ESC_STATE = 2;
+                    } else {
+                        let param = ESC_PARAM;
+                        ESC_STATE = 0;
+                        ESC_PARAM = 0;
+                        escape_command(byte, param);
+                    }
                 }
-
-                vga::print_at(OUT_ROW, OUT_COL, &[byte]);
-                OUT_COL += 1;
-            },
+                _ => ESC_STATE = 0,
+            }
         }
     }
 }
+
+/// Выполняет простую VT100-последовательность, которую использует
+/// readline MicroPython и другие консольные программы.
+unsafe fn escape_command(command: u8, param: u32) {
+    unsafe {
+        match command {
+            b'D' => move_cursor_back(param.max(1) as usize),
+            b'C' => move_cursor_forward(param.max(1) as usize),
+            b'A' => {
+                OUT_ROW = OUT_ROW.saturating_sub(param.max(1) as usize);
+            }
+            b'B' => {
+                for _ in 0..param.max(1) {
+                    advance_line();
+                }
+            }
+            b'H' | b'f' => {
+                OUT_ROW = 0;
+                OUT_COL = 0;
+            }
+            b'K' => match param {
+                0 => erase_to_end(),
+                1 => {
+                    let width = vga::width();
+                    let end = (OUT_COL + 1).min(width);
+
+                    for col in 0..end {
+                        vga::print_at(OUT_ROW, col, b" ");
+                    }
+                }
+                _ => vga::fill_row(OUT_ROW, vga::COLOR_NORMAL),
+            },
+            b'J' => match param {
+                0 => {
+                    erase_to_end();
+
+                    for row in OUT_ROW + 1..vga::height() {
+                        vga::fill_row(row, vga::COLOR_NORMAL);
+                    }
+                }
+                1 => {
+                    let width = vga::width();
+
+                    for row in 0..OUT_ROW {
+                        vga::fill_row(row, vga::COLOR_NORMAL);
+                    }
+
+                    for col in 0..(OUT_COL + 1).min(width) {
+                        vga::print_at(OUT_ROW, col, b" ");
+                    }
+                }
+                _ => {
+                    vga::clear_screen();
+                    OUT_ROW = 0;
+                    OUT_COL = 0;
+                }
+            },
+            _ => {}
+        }
+    }
+}
+
+unsafe fn print_byte(byte: u8) {
+    unsafe {
+        let width = vga::width();
+        let height = vga::height();
+
+        if OUT_COL >= width {
+            advance_line();
+        }
+
+        if OUT_ROW >= height {
+            OUT_ROW = height - 1;
+        }
+
+        vga::print_at(OUT_ROW, OUT_COL, &[byte]);
+        OUT_COL += 1;
+    }
+}
+
+unsafe fn move_cursor_back(count: usize) {
+    unsafe {
+        let width = vga::width();
+
+        for _ in 0..count {
+            if OUT_COL > 0 {
+                OUT_COL -= 1;
+            } else if OUT_ROW > 0 {
+                OUT_ROW -= 1;
+                OUT_COL = width.saturating_sub(1);
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+unsafe fn move_cursor_forward(count: usize) {
+    unsafe {
+        let width = vga::width();
+
+        for _ in 0..count {
+            if OUT_COL + 1 < width {
+                OUT_COL += 1;
+            } else {
+                advance_line();
+            }
+        }
+    }
+}
+
+unsafe fn erase_to_end() {
+    unsafe {
+        let width = vga::width();
+
+        for col in OUT_COL..width {
+            vga::print_at(OUT_ROW, col, b" ");
+        }
+    }
+}
+
 
 fn push(out: &mut [u8], len: &mut usize, bytes: &[u8]) {
     for &byte in bytes {

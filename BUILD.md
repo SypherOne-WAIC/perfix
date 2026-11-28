@@ -391,6 +391,36 @@ cargo +nightly build --manifest-path pdesk/Cargo.toml \
 
 Готовая библиотека появится в pdesk/target/i686-perfix/debug/libpdesk.rlib. При обычной сборке ISO (tools/build-iso.sh) ядро собирает pdesk автоматически как path-зависимость.
 
+Сборка plibc и тестовой C-программы
+
+`plibc` — отдельный `no_std`-крейт со статической C-библиотекой Perfix. Он собирается тем же nightly-таргетом, что и ядро, и не требует установленной 32-битной glibc:
+
+```bash
+bash tools/build-plibc.sh
+```
+
+Скрипт создаёт:
+
+```
+plibc/target/i686-perfix/release/libplibc.a
+build/plibc_test.elf
+```
+
+Тестовую программу можно запустить в pterm командой `exec plibctest.elf`, если положить её на диск (например, через `debugfs` для ext4-образа). Отдельная сборка библиотеки и C-программы вручную:
+
+```bash
+cargo +nightly build --release -Z build-std=core -Z json-target-spec \
+    --target kernel/i686-perfix.json --manifest-path plibc/Cargo.toml
+
+gcc -m32 -ffreestanding -fno-builtin -fno-stack-protector -fno-pic \
+    -nostdlib -I plibc/include -c plibc/tests/plibc_test.c -o build/plibc_test.o
+
+ld -m elf_i386 -static -e _start build/plibc_test.o \
+    plibc/target/i686-perfix/release/libplibc.a -o build/plibc_test.elf
+```
+
+Заголовочные файлы (`stdio.h`, `stdlib.h`, `string.h`, `unistd.h`, `fcntl.h`, `errno.h`) лежат в `plibc/include`. ABI и список системных вызовов описаны в `plibc/README.md`.
+
 Проверка драйвера exFAT на хосте
 
 Драйвер файловой системы вынесен в kernel/src/exfat/fs.rs и не зависит от ATA и VGA: доступ к диску выполняется через трейт BlockReader. Благодаря этому его можно проверять обычными тестами на хосте, подставляя образ диска в памяти. Тесты лежат в tools/exfat-check и компилируют тот же файл драйвера, что и ядро.

@@ -9,7 +9,7 @@ Perfix (`int 0x80`).
 Крейт собирается тем же nightly-таргетом, что и ядро:
 
 ```bash
-cargo +nightly build --release -Z build-std=core \
+cargo +nightly build --release -Z build-std=core -Z json-target-spec \
     --target kernel/i686-perfix.json \
     --manifest-path plibc/Cargo.toml
 ```
@@ -32,16 +32,42 @@ ld -m elf_i386 -static -e _start program.o libplibc.a -o program.elf
 `_start` предоставляется самой библиотекой: она читает `argc/argv` из
 начального стека, вызывает `main` и завершает программу через `exit`.
 
+## C-часть библиотеки
+
+Форматирование с `va_list`, числа с плавающей точкой, `setjmp/longjmp` и
+`qsort` неудобно реализовывать в `no_std` Rust, поэтому часть функций
+написана на C в `plibc/csrc`. После сборки Rust-крейта их нужно добавить в
+архив:
+
+```bash
+bash tools/build-plibc.sh          # вся библиотека + тест
+# или только C-часть и crt-объекты:
+bash tools/build-plibc-csrc.sh
+```
+
+Объекты `crt/*.o` используются TCC и другими статическими компоновщиками
+как `crt1.o`/`crti.o`/`crtn.o`.
+
 ## Реализованные функции
 
-- `string.h`: `memcpy`, `memmove`, `memset`, `memcmp`, `strlen`, `strcmp`,
-  `strncmp`, `strcpy`, `strncpy`, `strcat`, `strncat`, `strchr`, `strrchr`.
-- `stdio.h`: `printf`, `sprintf`, `snprintf`, `putchar`, `puts`.
+- `string.h`: `memcpy`, `memmove`, `memset`, `memcmp`, `strlen`, `strnlen`,
+  `strcmp`, `strncmp`, `strcpy`, `strncpy`, `strcat`, `strncat`, `strchr`,
+  `strrchr`, `strstr`, `strpbrk`, `strdup`, `strndup`, `strerror`.
+- `stdio.h`: `printf`, `fprintf`, `sprintf`, `snprintf`, `vprintf`,
+  `vfprintf`, `vsprintf`, `vsnprintf`, `puts`, `putchar` и потоки
+  `FILE`: `fopen`, `fdopen`, `freopen`, `fclose`, `fread`, `fwrite`,
+  `fgetc`, `fgets`, `fputc`, `fputs`, `fflush`, `fseek`, `ftell`, `feof`,
+  `ferror`, `fileno`, `ungetc`.
 - `stdlib.h`: `malloc`, `calloc`, `realloc`, `free`, `exit`, `abort`,
-  `atoi`, `abs`.
-- `unistd.h`: `read`, `write`, `close`, `lseek`.
+  `atoi`, `atol`, `strtol`, `strtoul`, `strtoll`, `strtoull`, `strtod`,
+  `getenv`, `qsort`, `bsearch`.
+- `unistd.h`: `read`, `write`, `close`, `lseek`, `getcwd`, `unlink`,
+  `isatty`, `usleep`.
 - `fcntl.h`: `open` и флаги `O_*`.
 - `errno.h`: глобальная переменная `errno` и базовые коды ошибок.
+- `ctype.h`, `time.h`, `signal.h`, `setjmp.h`, `sys/stat.h`,
+  `sys/mman.h`, `sys/time.h`: минимальные реализации (часть заглушек,
+  достаточных для TCC и типовых программ).
 
 ## Системные вызовы
 
@@ -56,3 +82,20 @@ ld -m elf_i386 -static -e _start program.o libplibc.a -o program.elf
 | 6 | `close` | `ebx` — fd |
 | 19 | `lseek` | `ebx` — fd, `ecx` — смещение, `edx` — точка отсчёта |
 | 45 | `brk` | `ebx` — новая граница кучи |
+
+## ABI
+
+- Программа — статический ELF32 `ET_EXEC` для i386. Ядро размещает
+  сегменты `PT_LOAD`, обнуляет BSS и передаёт управление точке входа.
+- Начальный стек содержит `argc`, `argv`, `envp` и `auxv`. `_start`
+  библиотеки передаёт `argc`/`argv` в `main` и вызывает `exit`.
+- Системный вызов: `eax` — номер, `ebx`/`ecx`/`edx` — аргументы,
+  результат в `eax`. Отрицательный результат означает ошибку (`-1`).
+- Дескрипторы `0`/`1`/`2` — консоль. `open` выдаёт дескрипторы начиная
+  с `3`; относительные пути разрешаются от текущего каталога оболочки.
+- Память под `malloc` берётся из кучи программы: `brk` начинается с
+  адреса `0x40000000`, физические страницы отображаются по мере роста.
+  Запись в файл буферизуется (до 512 КиБ) и сохраняется при `close` или
+  завершении программы.
+- Программа работает в ring 0 без изоляции адресного пространства:
+  это среда для доверенных программ, а не песочница.

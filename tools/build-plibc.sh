@@ -28,17 +28,20 @@ if ! command -v gcc >/dev/null 2>&1 || ! command -v ld >/dev/null 2>&1; then
     exit 1
 fi
 
-echo "[1/3] Сборка libplibc.a"
+echo "[1/4] Сборка libplibc.a"
 cargo +nightly build --release -Z build-std=core -Z json-target-spec \
     --target "$ROOT/kernel/i686-perfix.json" \
     --manifest-path "$ROOT/plibc/Cargo.toml"
 
-echo "[2/3] Компиляция тестовой программы"
+echo "[2/4] C-часть libplibc"
+bash "$ROOT/tools/build-plibc-csrc.sh"
+
+echo "[3/4] Компиляция тестовой программы"
 gcc -m32 -ffreestanding -fno-builtin -fno-stack-protector -fno-pic \
     -nostdlib -I"$ROOT/plibc/include" \
     -c "$ROOT/plibc/tests/plibc_test.c" -o "$OBJECT"
 
-echo "[3/3] Компоновка"
+echo "[4/4] Компоновка"
 ld -m elf_i386 -static -e _start "$OBJECT" "$LIBRARY" -o "$PROGRAM"
 
 echo "Готово: $PROGRAM"

@@ -1,0 +1,2029 @@
+/*
+ * plibc: FILE-потоки, форматированный вывод и небольшие функции libc,
+ * которым нужен C (varargs, double, qsort).
+ *
+ * Собирается gcc -m32 -ffreestanding и добавляется в libplibc.a.
+ */
+
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <setjmp.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <time.h>
+#include <unistd.h>
+
+/* ------------------------------------------------------------------ */
+/* FILE                                                                */
+
+#define FILE_READ  0x01
+#define FILE_WRITE 0x02
+#define FILE_EOF   0x04
+#define FILE_ERR   0x08
+
+struct _PlibcFile {
+    int fd;
+    int flags;
+    int ungot;
+    int buffered;
+    unsigned int length;
+    unsigned char buffer[BUFSIZ];
+};
+
+char **environ;
+
+static FILE standard_input = { 0, FILE_READ, -1, 0, 0, { 0 } };
+static FILE standard_output = { 1, FILE_WRITE, -1, 0, 0, { 0 } };
+static FILE standard_error = { 2, FILE_WRITE, -1, 0, 0, { 0 } };
+
+FILE *stdin = &standard_input;
+FILE *stdout = &standard_output;
+FILE *stderr = &standard_error;
+
+static int write_all(int fd, const void *data, size_t length)
+{
+    const unsigned char *bytes = data;
+
+    while (length > 0) {
+        long written = write(fd, bytes, length);
+
+        if (written < 0) {
+            return -1;
+        }
+
+        if (written == 0) {
+            break;
+        }
+
+        bytes += written;
+        length -= (size_t)written;
+    }
+
+    return 0;
+}
+
+static int flush_file(FILE *file)
+{
+    if (file == NULL || file->length == 0) {
+        return 0;
+    }
+
+    if (write_all(file->fd, file->buffer, file->length) < 0) {
+        file->flags |= FILE_ERR;
+        file->length = 0;
+        return -1;
+    }
+
+    file->length = 0;
+    return 0;
+}
+
+static int file_put(FILE *file, int character)
+{
+    if (file == NULL || !(file->flags & FILE_WRITE)) {
+        errno = EBADF;
+        return EOF;
+    }
+
+    if (file->length >= sizeof(file->buffer) && flush_file(file) < 0) {
+        return EOF;
+    }
+
+    file->buffer[file->length++] = (unsigned char)character;
+    return (unsigned char)character;
+}
+
+int fputc(int character, FILE *file)
+{
+    return file_put(file, character);
+}
+
+int putc(int character, FILE *file)
+{
+    return file_put(file, character);
+}
+
+int fputs(const char *string, FILE *file)
+{
+    if (string == NULL || file == NULL) {
+        errno = EINVAL;
+        return EOF;
+    }
+
+    while (*string != '\0') {
+        if (file_put(file, *string++) == EOF) {
+            return EOF;
+        }
+    }
+
+    return 0;
+}
+
+int fflush(FILE *file)
+{
+    if (file == NULL) {
+        int result = 0;
+
+        result |= flush_file(stdin);
+        result |= flush_file(stdout);
+        result |= flush_file(stderr);
+        return result;
+    }
+
+    return flush_file(file);
+}
+
+static FILE *make_file(int fd, const char *mode)
+{
+    FILE *file = malloc(sizeof(FILE));
+
+    if (file == NULL) {
+        errno = ENOMEM;
+        return NULL;
+    }
+
+    file->fd = fd;
+    file->flags = 0;
+    file->ungot = -1;
+    file->buffered = 1;
+    file->length = 0;
+
+    if (mode == NULL) {
+        mode = "r";
+    }
+
+    if (strchr(mode, 'r') != NULL) {
+        file->flags |= FILE_READ;
+    }
+
+    if (strchr(mode, 'w') != NULL || strchr(mode, 'a') != NULL) {
+        file->flags |= FILE_WRITE;
+    }
+
+    if (strchr(mode, '+') != NULL) {
+        file->flags |= FILE_READ | FILE_WRITE;
+    }
+
+    return file;
+}
+
+static int open_mode(const char *mode)
+{
+    int append = strchr(mode, 'a') != NULL;
+    int plus = strchr(mode, '+') != NULL;
+
+    if (append) {
+        return plus ? O_RDWR | O_CREAT | O_APPEND
+                    : O_WRONLY | O_CREAT | O_APPEND;
+    }
+
+    if (strchr(mode, 'w') != NULL) {
+        return plus ? O_RDWR | O_CREAT | O_TRUNC
+                    : O_WRONLY | O_CREAT | O_TRUNC;
+    }
+
+    return plus ? O_RDWR : O_RDONLY;
+}
+
+FILE *fopen(const char *path, const char *mode)
+{
+    int fd;
+    FILE *file;
+
+    if (path == NULL || mode == NULL || mode[0] == '\0') {
+        errno = EINVAL;
+        return NULL;
+    }
+
+    fd = open(path, open_mode(mode), 0666);
+
+    if (fd < 0) {
+        return NULL;
+    }
+
+    file = make_file(fd, mode);
+
+    if (file == NULL) {
+        close(fd);
+    }
+
+    return file;
+}
+
+FILE *fdopen(int fd, const char *mode)
+{
+    if (fd < 0) {
+        errno = EBADF;
+        return NULL;
+    }
+
+    return make_file(fd, mode);
+}
+
+static void reset_file(FILE *file, int fd, const char *mode)
+{
+    file->fd = fd;
+    file->flags = 0;
+    file->ungot = -1;
+    file->length = 0;
+
+    if (strchr(mode, 'r') != NULL) {
+        file->flags |= FILE_READ;
+    }
+
+    if (strchr(mode, 'w') != NULL || strchr(mode, 'a') != NULL) {
+        file->flags |= FILE_WRITE;
+    }
+
+    if (strchr(mode, '+') != NULL) {
+        file->flags |= FILE_READ | FILE_WRITE;
+    }
+}
+
+FILE *freopen(const char *path, const char *mode, FILE *file)
+{
+    int fd;
+
+    if (file == NULL || mode == NULL) {
+        errno = EINVAL;
+        return NULL;
+    }
+
+    flush_file(file);
+
+    if (path == NULL) {
+        reset_file(file, file->fd, mode);
+        return file;
+    }
+
+    fd = open(path, open_mode(mode), 0666);
+
+    if (fd < 0) {
+        return NULL;
+    }
+
+    if (file != stdin && file != stdout && file != stderr) {
+        close(file->fd);
+    }
+
+    reset_file(file, fd, mode);
+    return file;
+}
+
+int fclose(FILE *file)
+{
+    int result = 0;
+
+    if (file == NULL) {
+        errno = EBADF;
+        return EOF;
+    }
+
+    result = flush_file(file);
+
+    if (file != stdin && file != stdout && file != stderr) {
+        if (close(file->fd) < 0) {
+            result = -1;
+        }
+
+        free(file);
+    }
+
+    return result;
+}
+
+static int read_byte(FILE *file)
+{
+    unsigned char byte;
+    long count;
+
+    if (file == NULL || !(file->flags & FILE_READ)) {
+        errno = EBADF;
+        return EOF;
+    }
+
+    if (file->ungot >= 0) {
+        int value = file->ungot;
+
+        file->ungot = -1;
+        return value;
+    }
+
+    count = read(file->fd, &byte, 1);
+
+    if (count == 1) {
+        return byte;
+    }
+
+    if (count == 0) {
+        file->flags |= FILE_EOF;
+    } else {
+        file->flags |= FILE_ERR;
+    }
+
+    return EOF;
+}
+
+int fgetc(FILE *file)
+{
+    return read_byte(file);
+}
+
+int getc(FILE *file)
+{
+    return read_byte(file);
+}
+
+int getchar(void)
+{
+    return read_byte(stdin);
+}
+
+int ungetc(int character, FILE *file)
+{
+    if (file == NULL || character == EOF) {
+        return EOF;
+    }
+
+    file->ungot = (unsigned char)character;
+    file->flags &= ~FILE_EOF;
+    return (unsigned char)character;
+}
+
+char *fgets(char *buffer, int size, FILE *file)
+{
+    int index = 0;
+
+    if (buffer == NULL || size <= 0 || file == NULL) {
+        errno = EINVAL;
+        return NULL;
+    }
+
+    while (index + 1 < size) {
+        int character = read_byte(file);
+
+        if (character == EOF) {
+            if (index == 0) {
+                return NULL;
+            }
+
+            break;
+        }
+
+        buffer[index++] = (char)character;
+
+        if (character == '\n') {
+            break;
+        }
+    }
+
+    buffer[index] = '\0';
+    return buffer;
+}
+
+size_t fread(void *buffer, size_t size, size_t count, FILE *file)
+{
+    size_t total;
+    size_t done = 0;
+    unsigned char *bytes = buffer;
+    int first = 1;
+
+    if (size == 0 || count == 0) {
+        return 0;
+    }
+
+    if (file == NULL || !(file->flags & FILE_READ)) {
+        errno = EBADF;
+        return 0;
+    }
+
+    total = size * count;
+
+    if (file->ungot >= 0) {
+        bytes[done++] = (unsigned char)file->ungot;
+        file->ungot = -1;
+    }
+
+    while (done < total) {
+        long result = read(file->fd, bytes + done, total - done);
+
+        if (result < 0) {
+            file->flags |= FILE_ERR;
+            break;
+        }
+
+        if (result == 0) {
+            file->flags |= FILE_EOF;
+            break;
+        }
+
+        done += (size_t)result;
+        first = 0;
+    }
+
+    (void)first;
+    return done / size;
+}
+
+size_t fwrite(const void *buffer, size_t size, size_t count, FILE *file)
+{
+    size_t total = size * count;
+    const unsigned char *bytes = buffer;
+    size_t done = 0;
+
+    if (size == 0 || count == 0) {
+        return 0;
+    }
+
+    if (file == NULL || !(file->flags & FILE_WRITE)) {
+        errno = EBADF;
+        return 0;
+    }
+
+    while (done < total) {
+        if (file->length >= sizeof(file->buffer) && flush_file(file) < 0) {
+            break;
+        }
+
+        if (file->length == 0 && total - done >= sizeof(file->buffer)) {
+            size_t chunk = total - done;
+
+            if (write_all(file->fd, bytes + done, chunk) < 0) {
+                file->flags |= FILE_ERR;
+                break;
+            }
+
+            done += chunk;
+            continue;
+        }
+
+        file->buffer[file->length++] = bytes[done++];
+    }
+
+    if (file->flags & FILE_ERR) {
+        return done / size;
+    }
+
+    return count;
+}
+
+int fseek(FILE *file, long offset, int whence)
+{
+    if (file == NULL) {
+        errno = EBADF;
+        return -1;
+    }
+
+    flush_file(file);
+    file->flags &= ~(FILE_EOF | FILE_ERR);
+    file->ungot = -1;
+
+    if (lseek(file->fd, offset, whence) < 0) {
+        file->flags |= FILE_ERR;
+        return -1;
+    }
+
+    return 0;
+}
+
+long ftell(FILE *file)
+{
+    if (file == NULL) {
+        errno = EBADF;
+        return -1;
+    }
+
+    flush_file(file);
+    return (long)lseek(file->fd, 0, SEEK_CUR);
+}
+
+void rewind(FILE *file)
+{
+    fseek(file, 0, SEEK_SET);
+    if (file != NULL) {
+        file->flags &= ~(FILE_EOF | FILE_ERR);
+    }
+}
+
+int feof(FILE *file)
+{
+    return file != NULL && (file->flags & FILE_EOF) != 0;
+}
+
+int ferror(FILE *file)
+{
+    return file != NULL && (file->flags & FILE_ERR) != 0;
+}
+
+void clearerr(FILE *file)
+{
+    if (file != NULL) {
+        file->flags &= ~(FILE_EOF | FILE_ERR);
+    }
+}
+
+int fileno(FILE *file)
+{
+    return file == NULL ? -1 : file->fd;
+}
+
+/* ------------------------------------------------------------------ */
+/* Форматирование                                                      */
+
+struct format_output {
+    void (*put)(void *context, char character);
+    void *context;
+    unsigned int count;
+    unsigned int limit;
+    int overflow;
+};
+
+static void format_put(struct format_output *output, char character)
+{
+    if (output->count < output->limit) {
+        output->put(output->context, character);
+    } else {
+        output->overflow = 1;
+    }
+
+    output->count++;
+}
+
+static void format_pad(struct format_output *output, int count, char character)
+{
+    while (count-- > 0) {
+        format_put(output, character);
+    }
+}
+
+static void format_number(struct format_output *output, unsigned long long value,
+                          int negative, unsigned int base, int upper,
+                          int width, int left, int zero, int plus, int space,
+                          int alternate, int precision)
+{
+    const char *digits = upper ? "0123456789ABCDEF" : "0123456789abcdef";
+    char buffer[64];
+    int length = 0;
+    int zeros = 0;
+    int prefix = 0;
+    int sign = 0;
+    int pad;
+
+    if (value == 0 && precision == 0) {
+        length = 0;
+    } else if (value == 0) {
+        buffer[length++] = '0';
+    } else {
+        while (value > 0 && length < (int)sizeof(buffer)) {
+            buffer[length++] = digits[value % base];
+            value /= base;
+        }
+    }
+
+    if (precision > length) {
+        zeros = precision - length;
+    }
+
+    if (alternate && base == 16 && (length + zeros) > 0) {
+        prefix = 2;
+    } else if (alternate && base == 8 && length > 0 && buffer[length - 1] != '0') {
+        prefix = 1;
+    }
+
+    if (negative) {
+        sign = '-';
+    } else if (plus) {
+        sign = '+';
+    } else if (space) {
+        sign = ' ';
+    }
+
+    pad = width - length - zeros - prefix - (sign != 0);
+
+    if (!left && !(zero && precision < 0)) {
+        format_pad(output, pad, ' ');
+    }
+
+    if (sign != 0) {
+        format_put(output, (char)sign);
+    }
+
+    if (prefix == 2) {
+        format_put(output, '0');
+        format_put(output, upper ? 'X' : 'x');
+    } else if (prefix == 1) {
+        format_put(output, '0');
+    }
+
+    if (!left && zero && precision < 0) {
+        format_pad(output, pad, '0');
+    }
+
+    format_pad(output, zeros, '0');
+
+    while (length > 0) {
+        format_put(output, buffer[--length]);
+    }
+
+    if (left) {
+        format_pad(output, pad, ' ');
+    }
+}
+
+static void format_float(struct format_output *output, double value, int width,
+                         int left, int zero, int plus, int space,
+                         int precision)
+{
+    char buffer[64];
+    int length = 0;
+    int negative = 0;
+    unsigned long long integer;
+    unsigned long long fraction;
+    unsigned long long scale = 1;
+    int index;
+
+    if (precision < 0) {
+        precision = 6;
+    }
+
+    if (precision > 18) {
+        precision = 18;
+    }
+
+    if (value < 0) {
+        negative = 1;
+        value = -value;
+    }
+
+    integer = (unsigned long long)value;
+    value -= (double)integer;
+
+    for (index = 0; index < precision; index++) {
+        scale *= 10;
+    }
+
+    fraction = (unsigned long long)(value * (double)scale + 0.5);
+
+    if (fraction >= scale) {
+        fraction = 0;
+        integer++;
+    }
+
+    if (precision > 0) {
+        for (index = 0; index < precision; index++) {
+            buffer[length++] = (char)('0' + fraction % 10);
+            fraction /= 10;
+        }
+
+        buffer[length++] = '.';
+    }
+
+    do {
+        buffer[length++] = (char)('0' + integer % 10);
+        integer /= 10;
+    } while (integer > 0 && length < (int)sizeof(buffer));
+
+    if (negative) {
+        buffer[length++] = '-';
+    } else if (plus) {
+        buffer[length++] = '+';
+    } else if (space) {
+        buffer[length++] = ' ';
+    }
+
+    if (!left && !zero) {
+        format_pad(output, width - length, ' ');
+    }
+
+    if (!left && zero) {
+        int pad = width - length;
+
+        if (pad > 0 && buffer[length - 1] == '-') {
+            format_put(output, '-');
+            length--;
+            pad--;
+        }
+
+        format_pad(output, pad, '0');
+    }
+
+    while (length > 0) {
+        format_put(output, buffer[--length]);
+    }
+
+    if (left) {
+        format_pad(output, width - (int)output->count, ' ');
+    }
+}
+
+static void format_value(struct format_output *output, const char *format,
+                         va_list arguments)
+{
+    const char *cursor = format;
+
+    while (*cursor != '\0') {
+        int left = 0;
+        int zero = 0;
+        int plus = 0;
+        int space = 0;
+        int alternate = 0;
+        int width = 0;
+        int precision = -1;
+        int length = 0;
+        char specifier;
+
+        if (*cursor != '%') {
+            format_put(output, *cursor++);
+            continue;
+        }
+
+        cursor++;
+
+        for (;;) {
+            if (*cursor == '-') {
+                left = 1;
+            } else if (*cursor == '0') {
+                zero = 1;
+            } else if (*cursor == '+') {
+                plus = 1;
+            } else if (*cursor == ' ') {
+                space = 1;
+            } else if (*cursor == '#') {
+                alternate = 1;
+            } else {
+                break;
+            }
+
+            cursor++;
+        }
+
+        if (*cursor == '*') {
+            width = va_arg(arguments, int);
+            if (width < 0) {
+                left = 1;
+                width = -width;
+            }
+            cursor++;
+        } else {
+            while (*cursor >= '0' && *cursor <= '9') {
+                width = width * 10 + (*cursor++ - '0');
+            }
+        }
+
+        if (*cursor == '.') {
+            cursor++;
+            precision = 0;
+
+            if (*cursor == '*') {
+                precision = va_arg(arguments, int);
+                cursor++;
+
+                if (precision < 0) {
+                    precision = -1;
+                }
+            } else {
+                while (*cursor >= '0' && *cursor <= '9') {
+                    precision = precision * 10 + (*cursor++ - '0');
+                }
+            }
+        }
+
+        if (*cursor == 'h') {
+            cursor++;
+            length = 1;
+            if (*cursor == 'h') {
+                cursor++;
+            }
+        } else if (*cursor == 'l') {
+            cursor++;
+            length = 2;
+            if (*cursor == 'l') {
+                cursor++;
+                length = 3;
+            }
+        } else if (*cursor == 'z' || *cursor == 't' || *cursor == 'j') {
+            cursor++;
+            length = 4;
+        }
+
+        specifier = *cursor;
+
+        if (specifier == '\0') {
+            break;
+        }
+
+        cursor++;
+
+        switch (specifier) {
+        case '%':
+            format_put(output, '%');
+            break;
+
+        case 'c': {
+            int character = va_arg(arguments, int);
+
+            if (!left) {
+                format_pad(output, width - 1, ' ');
+            }
+
+            format_put(output, (char)character);
+
+            if (left) {
+                format_pad(output, width - 1, ' ');
+            }
+            break;
+        }
+
+        case 's': {
+            const char *string = va_arg(arguments, const char *);
+            int size;
+
+            if (string == NULL) {
+                string = "(null)";
+            }
+
+            size = (int)strlen(string);
+
+            if (precision >= 0 && size > precision) {
+                size = precision;
+            }
+
+            if (!left) {
+                format_pad(output, width - size, ' ');
+            }
+
+            while (size-- > 0) {
+                format_put(output, *string++);
+            }
+
+            if (left) {
+                format_pad(output, width - (int)strlen(string), ' ');
+            }
+            break;
+        }
+
+        case 'd':
+        case 'i': {
+            long long value;
+
+            if (length == 3) {
+                value = va_arg(arguments, long long);
+            } else if (length == 2 || length == 4) {
+                value = va_arg(arguments, long);
+            } else {
+                value = va_arg(arguments, int);
+            }
+
+            if (value < 0) {
+                format_number(output, (unsigned long long)(-(value + 1)) + 1, 1,
+                              10, 0, width, left, zero, plus, space, alternate,
+                              precision);
+            } else {
+                format_number(output, (unsigned long long)value, 0, 10, 0,
+                              width, left, zero, plus, space, alternate,
+                              precision);
+            }
+            break;
+        }
+
+        case 'u':
+        case 'o':
+        case 'x':
+        case 'X': {
+            unsigned long long value;
+            unsigned int base = specifier == 'o' ? 8
+                              : (specifier == 'u' ? 10 : 16);
+
+            if (length == 3) {
+                value = va_arg(arguments, unsigned long long);
+            } else if (length == 2 || length == 4) {
+                value = va_arg(arguments, unsigned long);
+            } else {
+                value = va_arg(arguments, unsigned int);
+            }
+
+            format_number(output, value, 0, base, specifier == 'X', width,
+                          left, zero, 0, 0, alternate, precision);
+            break;
+        }
+
+        case 'p': {
+            void *pointer = va_arg(arguments, void *);
+
+            format_number(output, (unsigned long)pointer, 0, 16, 0, width,
+                          left, zero, 0, 0, 1, precision);
+            break;
+        }
+
+        case 'f':
+        case 'F':
+        case 'g':
+        case 'G':
+        case 'e':
+        case 'E': {
+            double value = va_arg(arguments, double);
+            format_float(output, value, width, left, zero, plus, space,
+                         precision);
+            break;
+        }
+
+        default:
+            format_put(output, '%');
+            format_put(output, specifier);
+            break;
+        }
+    }
+}
+
+struct buffer_output {
+    char *buffer;
+    size_t size;
+};
+
+static void buffer_put(void *context, char character)
+{
+    struct buffer_output *output = context;
+    size_t position = output->size;
+
+    output->buffer[position] = character;
+    output->size++;
+}
+
+struct file_output {
+    FILE *file;
+};
+
+static void format_file_put(void *context, char character)
+{
+    struct file_output *output = context;
+
+    file_put(output->file, (unsigned char)character);
+}
+
+int vsnprintf(char *buffer, size_t size, const char *format, va_list args)
+{
+    struct buffer_output context;
+    struct format_output output;
+
+    context.buffer = buffer;
+    context.size = 0;
+
+    output.put = buffer_put;
+    output.context = &context;
+    output.count = 0;
+    output.limit = size > 0 ? (unsigned int)(size - 1) : 0;
+    output.overflow = 0;
+
+    format_value(&output, format, args);
+
+    if (size > 0) {
+        size_t stored = context.size < size ? context.size : size - 1;
+        buffer[stored] = '\0';
+    }
+
+    return (int)output.count;
+}
+
+int vsprintf(char *buffer, const char *format, va_list args)
+{
+    return vsnprintf(buffer, (size_t)-1, format, args);
+}
+
+int snprintf(char *buffer, size_t size, const char *format, ...)
+{
+    va_list args;
+    int result;
+
+    va_start(args, format);
+    result = vsnprintf(buffer, size, format, args);
+    va_end(args);
+    return result;
+}
+
+int sprintf(char *buffer, const char *format, ...)
+{
+    va_list args;
+    int result;
+
+    va_start(args, format);
+    result = vsprintf(buffer, format, args);
+    va_end(args);
+    return result;
+}
+
+int vfprintf(FILE *file, const char *format, va_list args)
+{
+    struct file_output context;
+    struct format_output output;
+
+    if (file == NULL) {
+        errno = EBADF;
+        return -1;
+    }
+
+    context.file = file;
+    output.put = format_file_put;
+    output.context = &context;
+    output.count = 0;
+    output.limit = (unsigned int)-1;
+    output.overflow = 0;
+
+    format_value(&output, format, args);
+
+    /* Стандартные потоки не буферизуем между вызовами: exit() не умеет
+       сбрасывать буферы, а порядок вывода важен. */
+    if (file == stdout || file == stderr) {
+        flush_file(file);
+    }
+
+    return (int)output.count;
+}
+
+int fprintf(FILE *file, const char *format, ...)
+{
+    va_list args;
+    int result;
+
+    va_start(args, format);
+    result = vfprintf(file, format, args);
+    va_end(args);
+    return result;
+}
+
+int vprintf(const char *format, va_list args)
+{
+    return vfprintf(stdout, format, args);
+}
+
+int printf(const char *format, ...)
+{
+    va_list args;
+    int result;
+
+    va_start(args, format);
+    result = vfprintf(stdout, format, args);
+    va_end(args);
+    return result;
+}
+
+int vdprintf(int fd, const char *format, va_list args)
+{
+    FILE *file;
+    int result;
+
+    if (fd < 0) {
+        errno = EBADF;
+        return -1;
+    }
+
+    file = fdopen(fd, "w");
+
+    if (file == NULL) {
+        return -1;
+    }
+
+    result = vfprintf(file, format, args);
+    flush_file(file);
+    free(file);
+    return result;
+}
+
+int dprintf(int fd, const char *format, ...)
+{
+    va_list args;
+    int result;
+
+    va_start(args, format);
+    result = vdprintf(fd, format, args);
+    va_end(args);
+    return result;
+}
+
+/* ------------------------------------------------------------------ */
+/* 64-битное деление без libgcc                                        */
+
+unsigned long long __udivmoddi4(unsigned long long numerator,
+                                unsigned long long denominator,
+                                unsigned long long *remainder)
+{
+    unsigned long long quotient = 0;
+    unsigned long long rest = 0;
+    int bit;
+
+    if (denominator == 0) {
+        if (remainder != NULL) {
+            *remainder = 0;
+        }
+
+        return 0;
+    }
+
+    for (bit = 63; bit >= 0; bit--) {
+        rest = (rest << 1) | ((numerator >> bit) & 1);
+
+        if (rest >= denominator) {
+            rest -= denominator;
+            quotient |= 1ULL << bit;
+        }
+    }
+
+    if (remainder != NULL) {
+        *remainder = rest;
+    }
+
+    return quotient;
+}
+
+/* ------------------------------------------------------------------ */
+/* Числа                                                               */
+
+static int digit_value(int character)
+{
+    if (character >= '0' && character <= '9') {
+        return character - '0';
+    }
+
+    if (character >= 'a' && character <= 'z') {
+        return character - 'a' + 10;
+    }
+
+    if (character >= 'A' && character <= 'Z') {
+        return character - 'A' + 10;
+    }
+
+    return -1;
+}
+
+static unsigned long long parse_integer(const char *string, char **end,
+                                        int base, int *negative)
+{
+    const char *cursor = string;
+    unsigned long long value = 0;
+    int any = 0;
+    int sign = 0;
+
+    while (*cursor == ' ' || *cursor == '\t' || *cursor == '\n' ||
+           *cursor == '\r' || *cursor == '\f' || *cursor == '\v') {
+        cursor++;
+    }
+
+    if (*cursor == '+' || *cursor == '-') {
+        sign = *cursor == '-';
+        cursor++;
+    }
+
+    if ((base == 0 || base == 16) && cursor[0] == '0' &&
+        (cursor[1] == 'x' || cursor[1] == 'X')) {
+        cursor += 2;
+        base = 16;
+    } else if (base == 0 && cursor[0] == '0') {
+        base = 8;
+    } else if (base == 0) {
+        base = 10;
+    }
+
+    for (;;) {
+        int digit = digit_value((unsigned char)*cursor);
+
+        if (digit < 0 || digit >= base) {
+            break;
+        }
+
+        value = value * (unsigned)base + (unsigned)digit;
+        any = 1;
+        cursor++;
+    }
+
+    if (end != NULL) {
+        *end = (char *)(any ? cursor : string);
+    }
+
+    *negative = sign;
+    return value;
+}
+
+long strtol(const char *string, char **end, int base)
+{
+    int negative;
+    unsigned long long value = parse_integer(string, end, base, &negative);
+
+    return negative ? -(long)value : (long)value;
+}
+
+unsigned long strtoul(const char *string, char **end, int base)
+{
+    int negative;
+    unsigned long long value = parse_integer(string, end, base, &negative);
+
+    return negative ? (unsigned long)-value : (unsigned long)value;
+}
+
+long long strtoll(const char *string, char **end, int base)
+{
+    int negative;
+    unsigned long long value = parse_integer(string, end, base, &negative);
+
+    return negative ? -(long long)value : (long long)value;
+}
+
+unsigned long long strtoull(const char *string, char **end, int base)
+{
+    int negative;
+    unsigned long long value = parse_integer(string, end, base, &negative);
+
+    return negative ? -value : value;
+}
+
+long atol(const char *string)
+{
+    return strtol(string, NULL, 10);
+}
+
+long double ldexpl(long double value, int exponent)
+{
+    while (exponent > 0) {
+        value *= 2.0L;
+        exponent--;
+    }
+
+    while (exponent < 0) {
+        value /= 2.0L;
+        exponent++;
+    }
+
+    return value;
+}
+
+double ldexp(double value, int exponent)
+{
+    return (double)ldexpl((long double)value, exponent);
+}
+
+float ldexpf(float value, int exponent)
+{
+    return (float)ldexpl((long double)value, exponent);
+}
+
+double strtod(const char *string, char **end)
+{
+    const char *cursor = string;
+    double sign = 1.0;
+    double value = 0.0;
+    double scale = 0.1;
+    int any = 0;
+
+    while (*cursor == ' ' || *cursor == '\t' || *cursor == '\n') {
+        cursor++;
+    }
+
+    if (*cursor == '+' || *cursor == '-') {
+        if (*cursor == '-') {
+            sign = -1.0;
+        }
+        cursor++;
+    }
+
+    while (*cursor >= '0' && *cursor <= '9') {
+        value = value * 10.0 + (*cursor++ - '0');
+        any = 1;
+    }
+
+    if (*cursor == '.') {
+        cursor++;
+
+        while (*cursor >= '0' && *cursor <= '9') {
+            value += (*cursor++ - '0') * scale;
+            scale *= 0.1;
+            any = 1;
+        }
+    }
+
+    if (any && (*cursor == 'e' || *cursor == 'E')) {
+        const char *mark = cursor;
+        int exponent = 0;
+        int negative = 0;
+
+        cursor++;
+
+        if (*cursor == '+' || *cursor == '-') {
+            negative = *cursor == '-';
+            cursor++;
+        }
+
+        while (*cursor >= '0' && *cursor <= '9') {
+            exponent = exponent * 10 + (*cursor++ - '0');
+        }
+
+        if (cursor == mark + 1) {
+            cursor = mark;
+        } else {
+            while (exponent-- > 0) {
+                value = negative ? value / 10.0 : value * 10.0;
+            }
+        }
+    }
+
+    if (end != NULL) {
+        *end = (char *)(any ? cursor : string);
+    }
+
+    return sign * value;
+}
+
+float strtof(const char *string, char **end)
+{
+    return (float)strtod(string, end);
+}
+
+long double strtold(const char *string, char **end)
+{
+    return (long double)strtod(string, end);
+}
+
+/* ------------------------------------------------------------------ */
+/* ctype, qsort, мелочи                                                */
+
+#define CTYPE_LOWER 0x01
+#define CTYPE_UPPER 0x02
+#define CTYPE_DIGIT 0x04
+#define CTYPE_SPACE 0x08
+#define CTYPE_PUNCT 0x10
+#define CTYPE_CNTRL 0x20
+#define CTYPE_HEX   0x40
+#define CTYPE_PRINT 0x80
+
+static unsigned char ctype_flags(int character)
+{
+    unsigned int value = (unsigned int)character & 0xFF;
+    unsigned char flags = 0;
+
+    if (value >= 'a' && value <= 'z') {
+        flags |= CTYPE_LOWER | CTYPE_PRINT;
+    }
+    if (value >= 'A' && value <= 'Z') {
+        flags |= CTYPE_UPPER | CTYPE_PRINT;
+    }
+    if (value >= '0' && value <= '9') {
+        flags |= CTYPE_DIGIT | CTYPE_HEX | CTYPE_PRINT;
+    }
+    if (value >= 'a' && value <= 'f') {
+        flags |= CTYPE_HEX;
+    }
+    if (value >= 'A' && value <= 'F') {
+        flags |= CTYPE_HEX;
+    }
+    if (value == ' ' || (value >= '\t' && value <= '\r')) {
+        flags |= CTYPE_SPACE;
+    }
+    if (value < 0x20 || value == 0x7F) {
+        flags |= CTYPE_CNTRL;
+    }
+    if (value >= 0x21 && value <= 0x7E && !(flags & (CTYPE_LOWER | CTYPE_UPPER | CTYPE_DIGIT))) {
+        flags |= CTYPE_PUNCT | CTYPE_PRINT;
+    }
+    if (value == ' ') {
+        flags |= CTYPE_PRINT;
+    }
+
+    return flags;
+}
+
+int isalnum(int c) { return (ctype_flags(c) & (CTYPE_LOWER | CTYPE_UPPER | CTYPE_DIGIT)) != 0; }
+int isalpha(int c) { return (ctype_flags(c) & (CTYPE_LOWER | CTYPE_UPPER)) != 0; }
+int isblank(int c) { return c == ' ' || c == '\t'; }
+int iscntrl(int c) { return (ctype_flags(c) & CTYPE_CNTRL) != 0; }
+int isdigit(int c) { return (ctype_flags(c) & CTYPE_DIGIT) != 0; }
+int isgraph(int c) { return c > ' ' && c < 0x7F; }
+int islower(int c) { return (ctype_flags(c) & CTYPE_LOWER) != 0; }
+int isprint(int c) { return (ctype_flags(c) & CTYPE_PRINT) != 0; }
+int ispunct(int c) { return (ctype_flags(c) & CTYPE_PUNCT) != 0; }
+int isspace(int c) { return (ctype_flags(c) & CTYPE_SPACE) != 0; }
+int isupper(int c) { return (ctype_flags(c) & CTYPE_UPPER) != 0; }
+int isxdigit(int c) { return (ctype_flags(c) & CTYPE_HEX) != 0; }
+
+int tolower(int c)
+{
+    return (c >= 'A' && c <= 'Z') ? c + ('a' - 'A') : c;
+}
+
+int toupper(int c)
+{
+    return (c >= 'a' && c <= 'z') ? c - ('a' - 'A') : c;
+}
+
+static void swap_bytes(unsigned char *left, unsigned char *right, size_t width)
+{
+    size_t index;
+
+    for (index = 0; index < width; index++) {
+        unsigned char temporary = left[index];
+        left[index] = right[index];
+        right[index] = temporary;
+    }
+}
+
+void qsort(void *base, size_t count, size_t width,
+           int (*compare)(const void *, const void *))
+{
+    unsigned char *bytes = base;
+    size_t index;
+
+    if (base == NULL || compare == NULL || width == 0 || count < 2) {
+        return;
+    }
+
+    /* Простая сортировка вставками: массивы TCC невелики. */
+    for (index = 1; index < count; index++) {
+        size_t position = index;
+
+        while (position > 0 &&
+               compare(bytes + (position - 1) * width,
+                       bytes + position * width) > 0) {
+            swap_bytes(bytes + (position - 1) * width,
+                       bytes + position * width, width);
+            position--;
+        }
+    }
+}
+
+void *bsearch(const void *key, const void *base, size_t count, size_t width,
+              int (*compare)(const void *, const void *))
+{
+    const unsigned char *bytes = base;
+    size_t low = 0;
+    size_t high = count;
+
+    while (low < high) {
+        size_t middle = low + (high - low) / 2;
+        int result = compare(key, bytes + middle * width);
+
+        if (result == 0) {
+            return (void *)(bytes + middle * width);
+        }
+
+        if (result < 0) {
+            high = middle;
+        } else {
+            low = middle + 1;
+        }
+    }
+
+    return NULL;
+}
+
+char *getenv(const char *name)
+{
+    size_t length;
+    char **entry;
+
+    if (name == NULL || environ == NULL) {
+        return NULL;
+    }
+
+    length = strlen(name);
+
+    for (entry = environ; *entry != NULL; entry++) {
+        if (strncmp(*entry, name, length) == 0 && (*entry)[length] == '=') {
+            return *entry + length + 1;
+        }
+    }
+
+    return NULL;
+}
+
+int setenv(const char *name, const char *value, int overwrite)
+{
+    (void)name;
+    (void)value;
+    (void)overwrite;
+    return 0;
+}
+
+int unsetenv(const char *name)
+{
+    (void)name;
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Строки, которых нет в Rust-части                                    */
+
+size_t strnlen(const char *string, size_t maximum)
+{
+    size_t length = 0;
+
+    while (length < maximum && string[length] != '\0') {
+        length++;
+    }
+
+    return length;
+}
+
+char *strstr(const char *haystack, const char *needle)
+{
+    size_t length;
+
+    if (haystack == NULL || needle == NULL) {
+        return NULL;
+    }
+
+    length = strlen(needle);
+
+    if (length == 0) {
+        return (char *)haystack;
+    }
+
+    while (*haystack != '\0') {
+        if (strncmp(haystack, needle, length) == 0) {
+            return (char *)haystack;
+        }
+
+        haystack++;
+    }
+
+    return NULL;
+}
+
+char *strpbrk(const char *string, const char *accept)
+{
+    while (string != NULL && *string != '\0') {
+        if (accept != NULL && strchr(accept, *string) != NULL) {
+            return (char *)string;
+        }
+
+        string++;
+    }
+
+    return NULL;
+}
+
+char *strdup(const char *string)
+{
+    size_t length;
+    char *copy;
+
+    if (string == NULL) {
+        return NULL;
+    }
+
+    length = strlen(string) + 1;
+    copy = malloc(length);
+
+    if (copy != NULL) {
+        memcpy(copy, string, length);
+    }
+
+    return copy;
+}
+
+char *strndup(const char *string, size_t maximum)
+{
+    size_t length = strnlen(string, maximum);
+    char *copy = malloc(length + 1);
+
+    if (copy != NULL) {
+        memcpy(copy, string, length);
+        copy[length] = '\0';
+    }
+
+    return copy;
+}
+
+char *strerror(int error)
+{
+    switch (error) {
+    case 0: return "Success";
+    case EPERM: return "Operation not permitted";
+    case ENOENT: return "No such file or directory";
+    case EIO: return "Input/output error";
+    case ENOEXEC: return "Exec format error";
+    case EBADF: return "Bad file descriptor";
+    case EAGAIN: return "Resource temporarily unavailable";
+    case ENOMEM: return "Cannot allocate memory";
+    case EACCES: return "Permission denied";
+    case EEXIST: return "File exists";
+    case ENODEV: return "No such device";
+    case ENOTDIR: return "Not a directory";
+    case EISDIR: return "Is a directory";
+    case EINVAL: return "Invalid argument";
+    case EMFILE: return "Too many open files";
+    case ENOSPC: return "No space left on device";
+    case EPIPE: return "Broken pipe";
+    case ERANGE: return "Numerical result out of range";
+    default: return "Unknown error";
+    }
+}
+
+void perror(const char *prefix)
+{
+    int error = errno;
+
+    if (prefix != NULL && *prefix != '\0') {
+        fprintf(stderr, "%s: %s\n", prefix, strerror(error));
+    } else {
+        fprintf(stderr, "%s\n", strerror(error));
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Время, каталоги, память                                             */
+
+static struct tm time_value;
+
+time_t time(time_t *result)
+{
+    time_t value = 0;
+
+    if (result != NULL) {
+        *result = value;
+    }
+
+    return value;
+}
+
+clock_t clock(void)
+{
+    return 0;
+}
+
+double difftime(time_t later, time_t earlier)
+{
+    return (double)(later - earlier);
+}
+
+struct tm *gmtime(const time_t *value)
+{
+    long seconds = value == NULL ? 0 : (long)*value;
+    long days = seconds / 86400;
+    long remainder = seconds % 86400;
+    int year = 1970;
+    static const int month_days[12] = {
+        31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31
+    };
+
+    time_value.tm_hour = (int)(remainder / 3600);
+    time_value.tm_min = (int)((remainder % 3600) / 60);
+    time_value.tm_sec = (int)(remainder % 60);
+    time_value.tm_wday = (int)((days + 4) % 7);
+    time_value.tm_isdst = 0;
+
+    while (1) {
+        int leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+
+        if (days < (leap ? 366 : 365)) {
+            break;
+        }
+
+        days -= leap ? 366 : 365;
+        year++;
+    }
+
+    time_value.tm_year = year - 1900;
+    time_value.tm_yday = (int)days;
+
+    {
+        int month;
+
+        for (month = 0; month < 12; month++) {
+            int length = month_days[month] +
+                (month == 1 && ((year % 4 == 0 && year % 100 != 0) ||
+                                year % 400 == 0));
+
+            if (days < length) {
+                break;
+            }
+
+            days -= length;
+        }
+
+        time_value.tm_mon = month;
+        time_value.tm_mday = (int)days + 1;
+    }
+
+    return &time_value;
+}
+
+struct tm *localtime(const time_t *value)
+{
+    return gmtime(value);
+}
+
+time_t mktime(struct tm *value)
+{
+    (void)value;
+    return 0;
+}
+
+size_t strftime(char *buffer, size_t size, const char *format,
+                const struct tm *value)
+{
+    (void)format;
+    (void)value;
+
+    if (size > 0) {
+        buffer[0] = '\0';
+    }
+
+    return 0;
+}
+
+int gettimeofday(struct timeval *value, void *timezone)
+{
+    (void)timezone;
+
+    if (value != NULL) {
+        value->tv_sec = 0;
+        value->tv_usec = 0;
+    }
+
+    return 0;
+}
+
+int settimeofday(const struct timeval *value, const void *timezone)
+{
+    (void)value;
+    (void)timezone;
+    return 0;
+}
+
+char *getcwd(char *buffer, size_t size)
+{
+    if (buffer == NULL) {
+        buffer = malloc(size > 0 ? size : 2);
+    }
+
+    if (buffer == NULL) {
+        errno = ENOMEM;
+        return NULL;
+    }
+
+    if (size < 2) {
+        errno = ERANGE;
+        return NULL;
+    }
+
+    buffer[0] = '/';
+    buffer[1] = '\0';
+    return buffer;
+}
+
+char *realpath(const char *path, char *resolved)
+{
+    size_t length;
+    char *copy;
+
+    if (path == NULL) {
+        errno = EINVAL;
+        return NULL;
+    }
+
+    length = strlen(path) + 1;
+
+    if (resolved != NULL) {
+        memcpy(resolved, path, length);
+        return resolved;
+    }
+
+    copy = malloc(length);
+
+    if (copy != NULL) {
+        memcpy(copy, path, length);
+    }
+
+    return copy;
+}
+
+int chdir(const char *path)
+{
+    (void)path;
+    return 0;
+}
+
+int unlink(const char *path)
+{
+    (void)path;
+    return 0;
+}
+
+int rmdir(const char *path)
+{
+    (void)path;
+    return 0;
+}
+
+int remove(const char *path)
+{
+    (void)path;
+    return 0;
+}
+
+int rename(const char *old_path, const char *new_path)
+{
+    (void)old_path;
+    (void)new_path;
+    return -1;
+}
+
+int access(const char *path, int mode)
+{
+    (void)mode;
+
+    if (path == NULL) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    {
+        int fd = open(path, O_RDONLY, 0);
+
+        if (fd < 0) {
+            return -1;
+        }
+
+        close(fd);
+    }
+
+    return 0;
+}
+
+int isatty(int fd)
+{
+    return fd >= 0 && fd <= 2;
+}
+
+int getpid(void)
+{
+    return 1;
+}
+
+int execvp(const char *path, char *const argv[])
+{
+    (void)path;
+    (void)argv;
+    errno = ENOENT;
+    return -1;
+}
+
+unsigned int sleep(unsigned int seconds)
+{
+    (void)seconds;
+    return 0;
+}
+
+int usleep(unsigned int microseconds)
+{
+    (void)microseconds;
+    return 0;
+}
+
+int stat(const char *path, struct stat *buffer)
+{
+    int fd;
+    long size;
+
+    if (path == NULL || buffer == NULL) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    fd = open(path, O_RDONLY, 0);
+
+    if (fd < 0) {
+        return -1;
+    }
+
+    size = (long)lseek(fd, 0, SEEK_END);
+    lseek(fd, 0, SEEK_SET);
+    close(fd);
+
+    memset(buffer, 0, sizeof(*buffer));
+    buffer->st_mode = S_IFREG | 0644;
+    buffer->st_nlink = 1;
+    buffer->st_size = size < 0 ? 0 : size;
+    buffer->st_blksize = 512;
+    return 0;
+}
+
+int fstat(int fd, struct stat *buffer)
+{
+    long size;
+
+    if (buffer == NULL) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    size = (long)lseek(fd, 0, SEEK_CUR);
+
+    memset(buffer, 0, sizeof(*buffer));
+    buffer->st_mode = (fd >= 0 && fd <= 2) ? (S_IFREG | 0666) : (S_IFREG | 0644);
+    buffer->st_nlink = 1;
+    buffer->st_size = size < 0 ? 0 : size;
+    return 0;
+}
+
+int chmod(const char *path, mode_t mode)
+{
+    (void)path;
+    (void)mode;
+    return 0;
+}
+
+int mkdir(const char *path, mode_t mode)
+{
+    (void)path;
+    (void)mode;
+    return -1;
+}
+
+void *mmap(void *address, size_t length, int protection, int flags, int fd,
+           long offset)
+{
+    (void)address;
+    (void)protection;
+    (void)flags;
+    (void)fd;
+    (void)offset;
+
+    return malloc(length);
+}
+
+int munmap(void *address, size_t length)
+{
+    (void)length;
+    free(address);
+    return 0;
+}
+
+int mprotect(void *address, size_t length, int protection)
+{
+    long result;
+
+    /* Linux i386: mprotect = 125. На Perfix вызов тоже есть и просто
+       возвращает 0 (страницы и так доступны). */
+    __asm__ volatile("int $0x80"
+                     : "=a"(result)
+                     : "a"(125), "b"(address), "c"(length), "d"(protection)
+                     : "memory");
+
+    if (result < 0 && result > -4096) {
+        errno = (int)-result;
+        return -1;
+    }
+
+    return (int)result;
+}
+
+sighandler_t signal(int number, sighandler_t handler)
+{
+    (void)number;
+    return handler;
+}
+
+int raise(int number)
+{
+    (void)number;
+    return 0;
+}
+
+void *dlopen(const char *filename, int flags)
+{
+    (void)filename;
+    (void)flags;
+    return NULL;
+}
+
+const char *dlerror(void)
+{
+    return "dynamic loading is not supported";
+}
+
+void *dlsym(void *handle, const char *symbol)
+{
+    (void)handle;
+    (void)symbol;
+    return NULL;
+}
+
+int dlclose(void *handle)
+{
+    (void)handle;
+    return 0;
+}
+
+void __plibc_assert_fail(const char *expression, const char *file, int line)
+{
+    fprintf(stderr, "%s:%d: assertion failed: %s\n",
+            file == NULL ? "?" : file, line,
+            expression == NULL ? "?" : expression);
+    abort();
+}

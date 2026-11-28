@@ -108,6 +108,19 @@ impl pdesk::Platform for KernelPlatform {
         pterm::run_command(command, output, prompt)
     }
 
+    fn is_interactive_command(&mut self, command: &[u8]) -> bool {
+        shell::is_program_command(command)
+    }
+
+    fn run_interactive(
+        &mut self,
+        command: &[u8],
+        terminal: &mut pdesk::terminal::Terminal,
+        area: pdesk::window::Rect,
+    ) -> pdesk::CommandResult {
+        pterm::run_interactive(command, terminal, area)
+    }
+
     fn super_password_required(&mut self) -> bool {
         crate::auth::login_required()
     }
@@ -395,6 +408,20 @@ impl pdesk::Platform for KernelPlatform {
             asm!("pause", options(nomem, nostack, preserves_flags));
         }
     }
+}
+
+/// Перерисовывает экран интерактивной программы в окно pterm.
+///
+/// pdesk вызывает [`pdesk::Platform::run_interactive`] во время работы
+/// программы, поэтому обновить окно можно только через ту же платформу,
+/// которой рисует рабочий стол.
+pub(crate) fn paint_terminal_session(
+    terminal: &pdesk::terminal::Terminal,
+    area: pdesk::window::Rect,
+) {
+    let mut platform = KernelPlatform;
+    terminal.session_paint(&mut platform, area);
+    pdesk::Platform::present(&mut platform);
 }
 
 /// Переводит ошибку установщика ядра в код, который локализует pdesk.

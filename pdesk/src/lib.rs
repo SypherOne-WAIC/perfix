@@ -456,6 +456,32 @@ pub trait Platform {
         prompt: &mut [u8],
     ) -> CommandResult;
 
+    /// Это интерактивная программа, которой нужен терминал в окне pterm?
+    ///
+    /// По умолчанию все команды выполняются через [`Platform::run_command`].
+    /// Ядро Perfix возвращает `true` для ELF-программ.
+    fn is_interactive_command(&mut self, command: &[u8]) -> bool {
+        let _ = command;
+        false
+    }
+
+    /// Выполняет интерактивную программу прямо в окне терминала.
+    ///
+    /// Программа получает клавиатуру и выводит текст в `terminal`, которая
+    /// рисует экран в клиентской области `area`. Возвращённый результат
+    /// используется так же, как результат [`Platform::run_command`].
+    fn run_interactive(
+        &mut self,
+        command: &[u8],
+        terminal: &mut terminal::Terminal,
+        area: window::Rect,
+    ) -> CommandResult {
+        let _ = (terminal, area);
+        let mut output = [0u8; 1];
+        let mut prompt = [0u8; 1];
+        self.run_command(command, &mut output, &mut prompt)
+    }
+
     /// Нужно ли спрашивать пароль суперпользователя для `elev`.
     ///
     /// На установочном носителе без учётных записей сеанс уже имеет права
@@ -1749,6 +1775,16 @@ impl Desktop {
 
         let mut output = [0u8; terminal::OUTPUT_CAPACITY];
         let mut prompt = [0u8; terminal::PROMPT_CAPACITY];
+
+        // ELF-программа получает клавиатуру и экран прямо в окне pterm,
+        // не переключая рабочий стол на полноэкранную консоль.
+        if platform.is_interactive_command(command) {
+            let area = self.windows[App::Terminal.index()].window.content();
+            let empty: [u8; 0] = [];
+            let result = platform.run_interactive(command, &mut self.terminal, area);
+            return self.command_outcome(result, &empty, &empty);
+        }
+
         let result = platform.run_command(command, &mut output, &mut prompt);
 
         self.command_outcome(result, &output, &prompt)
