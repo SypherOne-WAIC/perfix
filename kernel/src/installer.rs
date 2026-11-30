@@ -86,6 +86,10 @@ pub struct InstallTarget {
     pub number: usize,
     pub sectors: u32,
     pub ext4: bool,
+    /// Индекс блочного устройства.
+    pub device: usize,
+    /// Диск целиком без таблицы разделов: сначала нужно создать MBR.
+    pub needs_mbr: bool,
 }
 
 impl InstallTarget {
@@ -93,6 +97,8 @@ impl InstallTarget {
         number: 0,
         sectors: 0,
         ext4: false,
+        device: 0,
+        needs_mbr: false,
     };
 }
 
@@ -114,6 +120,9 @@ pub enum InstallError {
     SystemFilesWriteFailed,
     InvalidCredentials,
     FormatFailed,
+    MbrExists,
+    DiskTooSmall,
+    CreateMbrFailed,
 }
 
 impl InstallError {
@@ -142,6 +151,11 @@ impl InstallError {
                 b"invalid user name or empty password"
             }
             InstallError::FormatFailed => b"could not format partition as ext4",
+            InstallError::MbrExists => b"disk already has a partition table",
+            InstallError::DiskTooSmall => b"disk is too small for a partition",
+            InstallError::CreateMbrFailed => {
+                b"could not create the MBR partition table"
+            }
         }
     }
 }
@@ -354,8 +368,13 @@ pub fn targets(out: &mut [InstallTarget]) -> usize {
     let mut partitions = [DiskPartition::EMPTY; MAX_TARGETS];
     let count = read_ext4_partitions(&mut partitions);
     let mut found = 0usize;
+    let mut used = [false; crate::block::MAX_DEVICES];
 
     for partition in partitions[..count].iter() {
+        if partition.device < used.len() {
+            used[partition.device] = true;
+        }
+
         if found >= out.len() {
             break;
         }
@@ -368,6 +387,33 @@ pub fn targets(out: &mut [InstallTarget]) -> usize {
             number: partition.number,
             sectors: partition.sectors,
             ext4: partition.kind == FsKind::Ext4,
+            device: partition.device,
+            needs_mbr: false,
+        };
+        found += 1;
+    }
+
+    // Диски без таблицы разделов: их можно подготовить прямо в установщике.
+    // Если на диске уже есть MBR (даже пустая), кнопка создания не нужна.
+    for device in 0..crate::block::count() {
+        if found >= out.len() {
+            break;
+        }
+
+        if used[device] || crate::disk::has_partition_table(device) {
+            continue;
+        }
+
+        let Some(info) = crate::block::device(device) else {
+            continue;
+        };
+
+        out[found] = InstallTarget {
+            number: 0,
+            sectors: info.sectors,
+            ext4: false,
+            device,
+            needs_mbr: true,
         };
         found += 1;
     }
@@ -378,6 +424,60 @@ pub fn targets(out: &mut [InstallTarget]) -> usize {
 /// Типы MBR, которые обозначают контейнер расширенных разделов.
 fn is_extended_type(partition_type: u8) -> bool {
     partition_type == 0x05 || partition_type == 0x0F || partition_type == 0x85
+}
+
+/// Первый сектор создаваемого раздела: 1 МиБ, как у современных
+/// инструментов разметки. Оставляет место для `core.img` после MBR.
+const NEW_PARTITION_START: u32 = 2048;
+/// Минимальный размер создаваемого раздела в секторах (1 МиБ).
+const NEW_PARTITION_MIN_SECTORS: u32 = 2048;
+
+/// Создаёт на диске таблицу MBR с одним разделом ext4 на весь диск.
+///
+/// Раздел начинается с [`NEW_PARTITION_START`], поэтому `core.img`
+/// помещается в промежуток после MBR. Первые 446 байт загрузочного
+/// сектора сохраняются: установщик всё равно заменит их на `boot.img`.
+pub fn create_mbr(device: usize) -> Result<(), InstallError> {
+    let info = crate::block::device(device).ok_or(InstallError::PartitionNotFound)?;
+
+    if crate::disk::has_partition_table(device) {
+        return Err(InstallError::MbrExists);
+    }
+
+    let sectors = info
+        .sectors
+        .checked_sub(NEW_PARTITION_START)
+        .filter(|sectors| *sectors >= NEW_PARTITION_MIN_SECTORS)
+        .ok_or(InstallError::DiskTooSmall)?;
+
+    let mut mbr = [0u8; 512];
+    crate::block::read_sector(device, 0, &mut mbr)
+        .map_err(|_| InstallError::CreateMbrFailed)?;
+
+    for byte in &mut mbr[446..512] {
+        *byte = 0;
+    }
+
+    let entry = 446;
+    // CHS-поля заполнены максимальными значениями: современные
+    // загрузчики используют LBA из полей 8..16.
+    mbr[entry + 1] = 0xFE;
+    mbr[entry + 2] = 0xFF;
+    mbr[entry + 3] = 0xFF;
+    mbr[entry + 4] = 0x83;
+    mbr[entry + 5] = 0xFE;
+    mbr[entry + 6] = 0xFF;
+    mbr[entry + 7] = 0xFF;
+    mbr[entry + 8..entry + 12].copy_from_slice(&NEW_PARTITION_START.to_le_bytes());
+    mbr[entry + 12..entry + 16].copy_from_slice(&sectors.to_le_bytes());
+    mbr[510] = 0x55;
+    mbr[511] = 0xAA;
+
+    crate::block::write_sector(device, 0, &mbr)
+        .map_err(|_| InstallError::CreateMbrFailed)?;
+    let _ = crate::block::flush(device);
+
+    Ok(())
 }
 
 /// Ищет раздел по номеру. При `require_ext4` проверяет файловую систему.
@@ -700,7 +800,7 @@ pub fn install_with_format(
         .map_err(|_| InstallError::SystemFilesWriteFailed)?;
 
     // Базовый пакет perfix: установленная система сразу знает, что ядро
-    // /perfix.elf принадлежит пакету perfix 0.3.2 от Densikasrv.
+    // /perfix.elf принадлежит пакету perfix 0.3.3 от Densikasrv.
     filesystem
         .ensure_directory_path(PERFIX_PACKAGE_DIR)
         .map_err(|_| InstallError::SystemFilesWriteFailed)?;

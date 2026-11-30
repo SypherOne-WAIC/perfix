@@ -13,6 +13,7 @@ Perfix — экспериментальное 32-битное ядро опер�
 - Rust nightly и компонент `rust-src`
 - NASM
 - GNU binutils
+- GCC с поддержкой 32-битной сборки (`gcc -m32`) — для MP3-декодера PMusic
 - GRUB и `grub-mkrescue`
 - xorriso
 - QEMU с поддержкой i386

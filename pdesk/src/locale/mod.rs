@@ -11,10 +11,11 @@
 
 /// Коды CP866 для букв, которых нет в стандартной таблице.
 ///
-/// CP866 не содержит белорусских `І` и `і`; для них заняты два значка,
-/// которые в интерфейсе не используются (градус и точка).
-pub const CP866_BELARUSIAN_I: u8 = 0xf8;
-pub const CP866_BELARUSIAN_LOWER_I: u8 = 0xf9;
+/// В стандартной CP866 белорусских `І` и `і` нет, а позиции `0xF8` и
+/// `0xF9` заняты градусом и точкой. Чтобы не ломать стандартные значки,
+/// буквы размещены в свободных позициях `0xFA` и `0xFB`.
+pub const CP866_BELARUSIAN_I: u8 = 0xfa;
+pub const CP866_BELARUSIAN_LOWER_I: u8 = 0xfb;
 const CP866_UNKNOWN: u8 = b'?';
 
 /// Поддерживаемые языки интерфейса.
@@ -156,6 +157,10 @@ pub fn backend_message(message: &'static [u8]) -> &'static [u8] {
         b"invalid path" => tr(Text::ErrInvalidPath),
         b"invalid file name" => tr(Text::ErrInvalidFileName),
         b"permission denied" => tr(Text::ErrPermissionDenied),
+        b"page not found (HTTP 404)" => tr(Text::BrowserErrNotFound),
+        b"access denied (HTTP 403)" => tr(Text::BrowserErrAccess),
+        b"server error (HTTP 5xx)" => tr(Text::BrowserErrServer),
+        b"HTTP request failed" => tr(Text::BrowserErrRequest),
         _ => message,
     }
 }
@@ -194,6 +199,14 @@ const fn glyph_for(code: u32) -> u8 {
         0x45e => 0xf7, // ў
         0x406 => CP866_BELARUSIAN_I,       // І
         0x456 => CP866_BELARUSIAN_LOWER_I, // і
+        // Типографика, которой нет в CP866: заменяем ближайшим ASCII.
+        0x00a0 => b' ',          // неразрывный пробел
+        0x2010..=0x2015 => b'-', // дефис, минус, тире
+        0x2212 => b'-',          // математический минус
+        0x2018 | 0x2019 => b'\'', // ‘ ’
+        0x201c | 0x201d => b'"',  // “ ”
+        0x00ab | 0x00bb => b'"',  // « »
+        0x2026 => b'.',           // …
         _ => CP866_UNKNOWN,
     }
 }
@@ -312,6 +325,21 @@ messages! {
     AppTetris { en: "Tetris", ru: "Тетрис", be: "Тэтрыс" },
     AppSnake { en: "Snake", ru: "Змейка", be: "Змейка" },
     AppEditor { en: "Editor", ru: "Редактор", be: "Рэдактар" },
+    AppMusic { en: "PMusic", ru: "PMusic", be: "PMusic" },
+    MusicTitle { en: "PMusic - MP3 on the PC Speaker", ru: "PMusic — MP3 на PC Speaker", be: "PMusic — MP3 на PC Speaker" },
+    MusicSubtitle { en: "Monophonic: the melody line is played, not the full mix.", ru: "Монофония: звучит мелодическая линия, а не весь микс.", be: "Манафония: гучыць меладычная лінія, а не ўвесь мікс." },
+    MusicHint { en: "Up/Down select, Enter play, Space pause, S stop, R refresh", ru: "Вверх/Вниз выбор, Enter играть, Пробел пауза, S стоп, R обновить", be: "Уверх/Уніз выбар, Enter іграць, Прабел пауза, S стоп, R абнавіць" },
+    MusicNoHome { en: "Home directory is not available", ru: "Домашний каталог недоступен", be: "Хатні каталог недаступны" },
+    MusicNoFiles { en: "No MP3 files in the home directory", ru: "В домашнем каталоге нет MP3-файлов", be: "У хатнім каталогу няма MP3-файлаў" },
+    MusicFilesPrefix { en: "MP3 files: ", ru: "MP3-файлов: ", be: "MP3-файлаў: " },
+    MusicNoMemory { en: "Not enough memory for playback", ru: "Не хватает памяти для воспроизведения", be: "Не хапае памяці для прайгравання" },
+    MusicEmptyFile { en: "The file is empty", ru: "Файл пустой", be: "Файл пусты" },
+    MusicPlayingPrefix { en: "Playing: ", ru: "Играет: ", be: "Іграе: " },
+    MusicPaused { en: "Paused", ru: "Пауза", be: "Пауза" },
+    MusicResumed { en: "Resumed", ru: "Продолжаем", be: "Працягваем" },
+    MusicStopped { en: "Stopped", ru: "Остановлено", be: "Спынена" },
+    MusicFinished { en: "Finished", ru: "Завершено", be: "Завершана" },
+    MusicFrequencyPrefix { en: "Tone: ", ru: "Тон: ", be: "Тон: " },
     AppPreferences { en: "Preferences", ru: "Настройки", be: "Налады" },
     AppInstaller { en: "Install", ru: "Установка", be: "Усталяванне" },
     Shutdown { en: "Shutdown", ru: "Выключить", be: "Выключыць" },
@@ -325,11 +353,13 @@ messages! {
 
     // Установщик.
     InstallTitle { en: "Install Perfix on an ext4 partition", ru: "Установка Perfix на раздел ext4", be: "Усталяванне Perfix на раздзел ext4" },
-    InstallSubtitle { en: "Only ext4 installs without formatting. The disk must use an MBR table.", ru: "Только ext4 ставится без форматирования. Диск должен иметь таблицу MBR.", be: "Толькі ext4 ставіцца без фарматавання. Дыск павінен мець табліцу MBR." },
+    InstallSubtitle { en: "ext4 installs without formatting. Disks without a table can get MBR here.", ru: "ext4 — без форматирования. Диску без таблицы можно создать MBR здесь.", be: "ext4 — без фарматавання. Дыску без табліцы можна стварыць MBR тут." },
     Language { en: "Language", ru: "Язык", be: "Мова" },
     NoPartitions { en: "No partitions found.", ru: "Разделы не найдены.", be: "Раздзелы не знойдзены." },
     SelectPartition { en: "Select a partition. Only ext4 installs without formatting.", ru: "Выберите раздел. Только ext4 ставится без форматирования.", be: "Выберыце раздзел. Толькі ext4 ставіцца без фарматавання." },
     PartitionPrefix { en: "Partition ", ru: "Раздел ", be: "Раздзел " },
+    DiskPrefix { en: "Disk ", ru: "Диск ", be: "Дыск " },
+    NoMbrTag { en: "   no MBR ", ru: "   нет MBR", be: "   няма MBR" },
     Ext4Tag { en: "   ext4   ", ru: "   ext4   ", be: "   ext4   " },
     OtherTag { en: "   other  ", ru: "  другой  ", be: "   іншы   " },
     MibSuffix { en: " MiB", ru: " МиБ", be: " МіБ" },
@@ -340,6 +370,9 @@ messages! {
     InstallHint { en: "Tab: fields  Enter: install  L: language  Passwords are case-sensitive.", ru: "Tab — поля. Enter — установка. L — язык. Пароли учитывают регистр.", be: "Tab — палі. Enter — усталяванне. L — мова. Паролі ўлічваюць рэгістр." },
     FormatCheckbox { en: "Format as ext4 (erases partition data)  [Space]", ru: "Форматировать как ext4 (стирает данные раздела)  [Space]", be: "Фарматаваць як ext4 (сцірае даныя раздзела)  [Space]" },
     InstallButton { en: "Install", ru: "Установить", be: "Усталяваць" },
+    CreateMbrButton { en: "Create MBR", ru: "Создать MBR", be: "Стварыць MBR" },
+    MbrCreated { en: "MBR created: the disk now has one ext4 partition. Format is enabled.", ru: "Таблица MBR создана: на диске появился один раздел ext4. Форматирование включено.", be: "Табліца MBR створана: на дыску з'явіўся адзін раздзел ext4. Фарматаванне ўключана." },
+    ErrCreateMbrFirst { en: "Create the MBR table first to install on this disk.", ru: "Сначала создайте таблицу MBR, чтобы установить систему на этот диск.", be: "Спачатку стварыце табліцу MBR, каб усталяваць сістэму на гэты дыск." },
     FormatEnabled { en: "Format enabled: the selected partition will be erased.", ru: "Форматирование включено: данные выбранного раздела будут стёрты.", be: "Фарматаванне ўключана: даныя выбранага раздзела будуць сцёртыя." },
     FormatDisabled { en: "Format disabled: only existing ext4 can be installed.", ru: "Форматирование выключено: можно ставить только на существующий ext4.", be: "Фарматаванне выключана: можна ставіць толькі на існуючы ext4." },
     InstallOkFormat { en: "Partition formatted as ext4, Perfix and GRUB installed.", ru: "Раздел отформатирован как ext4, Perfix и GRUB установлены.", be: "Раздзел адфарматаваны як ext4, Perfix і GRUB усталяваныя." },
@@ -367,6 +400,9 @@ messages! {
     ErrSystemFilesWriteFailed { en: "could not write /etc/pfpak/repo.list or CA certificates", ru: "не удалось записать /etc/pfpak/repo.list или сертификаты CA", be: "не ўдалося запісаць /etc/pfpak/repo.list або сертыфікаты CA" },
     ErrInvalidCredentials { en: "invalid user name or empty password", ru: "неверное имя пользователя или пустой пароль", be: "нявернае імя карыстальніка або пусты пароль" },
     ErrFormatFailed { en: "could not format partition as ext4", ru: "не удалось отформатировать раздел как ext4", be: "не ўдалося адфарматаваць раздзел як ext4" },
+    ErrMbrExists { en: "disk already has a partition table", ru: "на диске уже есть таблица разделов", be: "на дыску ўжо ёсць табліца раздзелаў" },
+    ErrDiskTooSmall { en: "disk is too small for a partition", ru: "диск слишком мал для раздела", be: "дыск занадта малы для раздзела" },
+    ErrCreateMbrFailed { en: "could not create the MBR partition table", ru: "не удалось создать таблицу разделов MBR", be: "не ўдалося стварыць табліцу раздзелаў MBR" },
 
     // Файловый менеджер.
     FmUp { en: "Up", ru: "Вверх", be: "Уверх" },
@@ -453,6 +489,8 @@ messages! {
     PrefClear { en: "Clear", ru: "Убрать", be: "Прыбраць" },
     PrefSavedAutomatically { en: "Changes are saved automatically.", ru: "Изменения сохраняются автоматически.", be: "Змены захоўваюцца аўтаматычна." },
     PrefNoSystemInfo { en: "System information unavailable", ru: "Системная информация недоступна", be: "Сістэмная інфармацыя недаступная" },
+    PrefSponsors { en: "Sponsors", ru: "Спонсоры", be: "Спонсары" },
+    PrefSponsorPartner { en: "Otkatka.by - Sliding gates across Minsk region", ru: "Otkatka.by - Откатные ворота по Минской области", be: "Otkatka.by - Адкатныя вароты па Мінскай вобласці" },
     PrefTimeZone { en: "Time zone", ru: "Часовой пояс", be: "Часавы пояс" },
     PrefThirtyMinutes { en: "30 minutes", ru: "30 минут", be: "30 хвілін" },
     PrefTimeZoneHint { en: "Use - / + or the arrow keys to change the time zone.", ru: "Меняйте пояс кнопками - / + или стрелками.", be: "Змяняйце пояс кнопкамі - / + або стрэлкамі." },
@@ -465,6 +503,21 @@ messages! {
     BrowserEnterUrl { en: "Enter a URL", ru: "Введите адрес", be: "Увядзіце адрас" },
     BrowserLoading { en: "Loading...", ru: "Загрузка...", be: "Загрузка..." },
     BrowserHint { en: "Perfbrowse: type a URL and press Enter", ru: "Perfbrowse: введите адрес и нажмите Enter", be: "Perfbrowse: увядзіце адрас і націсніце Enter" },
+    BrowserLinkHint { en: "Tab - links and fields, Enter - open or submit, Esc - cancel", ru: "Tab - ссылки и поля, Enter - открыть или отправить, Esc - отмена", be: "Tab - спасылкі і палі, Enter - адкрыць або адправіць, Esc - адмена" },
+    BrowserField { en: "Field: ", ru: "Поле: ", be: "Поле: " },
+    BrowserButton { en: "button", ru: "кнопка", be: "кнопка" },
+    BrowserSubmit { en: "Submit", ru: "Отправить", be: "Адправіць" },
+    BrowserReset { en: "Reset", ru: "Сброс", be: "Скід" },
+    BrowserDownloading { en: "Downloading file...", ru: "Загрузка файла...", be: "Загрузка файла..." },
+    BrowserDownloaded { en: "Saved: ", ru: "Сохранено: ", be: "Захавана: " },
+    BrowserLink { en: "Link: ", ru: "Ссылка: ", be: "Спасылка: " },
+    BrowserImageLoading { en: "Loading image...", ru: "Загрузка изображения...", be: "Загрузка выявы..." },
+    BrowserImageFailed { en: "[image unavailable]", ru: "[изображение недоступно]", be: "[выява недаступная]" },
+    BrowserUnsupportedUrl { en: "unsupported address", ru: "неподдерживаемый адрес", be: "непадтрымліваемы адрас" },
+    BrowserErrNotFound { en: "page not found (HTTP 404)", ru: "страница не найдена (HTTP 404)", be: "старонка не знойдзена (HTTP 404)" },
+    BrowserErrAccess { en: "access denied (HTTP 403)", ru: "доступ запрещён (HTTP 403)", be: "доступ забаронены (HTTP 403)" },
+    BrowserErrServer { en: "server error (HTTP 5xx)", ru: "ошибка сервера (HTTP 5xx)", be: "памылка сервера (HTTP 5xx)" },
+    BrowserErrRequest { en: "HTTP request failed", ru: "HTTP-запрос не выполнен", be: "HTTP-запыт не выкананы" },
 
     // Терминал.
     TermWelcome { en: "Perfix pterm", ru: "Perfix pterm", be: "Perfix pterm" },

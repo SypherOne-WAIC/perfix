@@ -1,0 +1,70 @@
+//! Сборка компактного MP3-декодера minimp3 (public domain) для pdesk.
+//!
+//! Rust-цель `i686-perfix` не имеет libc, поэтому C-файл собирается в
+//! freestanding-режиме. Нужен только 32-битный gcc (`-m32`); готовый
+//! объектный файл линкуется в ядро вместе с pdesk.
+
+use std::env;
+use std::path::PathBuf;
+use std::process::Command;
+
+fn main() {
+    println!("cargo:rerun-if-changed=c/mp3.c");
+    println!("cargo:rerun-if-changed=c/minimp3.h");
+    println!("cargo:rerun-if-changed=c/include/stdint.h");
+    println!("cargo:rerun-if-changed=c/include/stddef.h");
+    println!("cargo:rerun-if-changed=c/include/stdlib.h");
+    println!("cargo:rerun-if-changed=c/include/string.h");
+    println!("cargo:rerun-if-env-changed=CC");
+
+    let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR is set by cargo"));
+    let object = out.join("minimp3.o");
+    let archive = out.join("libminimp3.a");
+    let compiler = env::var("CC").unwrap_or_else(|_| "gcc".to_string());
+
+    let status = Command::new(&compiler)
+        .args([
+            "-m32",
+            "-march=i686",
+            "-O2",
+            "-ffreestanding",
+            "-fno-builtin",
+            "-fno-stack-protector",
+            "-fno-pic",
+            "-fno-pie",
+            "-fno-tree-loop-distribute-patterns",
+            "-fno-asynchronous-unwind-tables",
+            "-fno-unwind-tables",
+            "-mno-sse",
+            "-mno-mmx",
+            "-I",
+            "c/include",
+            "-I",
+            "c",
+            "-c",
+            "c/mp3.c",
+            "-o",
+            object.to_str().expect("utf-8 OUT_DIR"),
+        ])
+        .status()
+        .unwrap_or_else(|error| panic!("failed to run {compiler}: {error}"));
+
+    if !status.success() {
+        panic!("{compiler} failed to compile c/mp3.c");
+    }
+
+    let _ = std::fs::remove_file(&archive);
+    let status = Command::new("ar")
+        .arg("crs")
+        .arg(&archive)
+        .arg(&object)
+        .status()
+        .unwrap_or_else(|error| panic!("failed to run ar: {error}"));
+
+    if !status.success() {
+        panic!("ar failed to create libminimp3.a");
+    }
+
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=static=minimp3");
+}

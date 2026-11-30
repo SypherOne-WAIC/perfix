@@ -26,6 +26,8 @@ pub mod dock;
 pub mod editor;
 pub mod fmgr;
 pub mod installer;
+pub mod mp3;
+pub mod music;
 pub mod paint;
 pub mod preferences;
 pub mod pview;
@@ -46,6 +48,7 @@ pub enum App {
     Tetris,
     Snake,
     Editor,
+    Music,
     Preferences,
     Installer,
 }
@@ -55,7 +58,7 @@ impl App {
     ///
     /// Установщик всегда последний: на установленной системе он скрывается
     /// простым уменьшением количества видимых приложений на единицу.
-    pub const ALL: [App; 10] = [
+    pub const ALL: [App; 11] = [
         App::Terminal,
         App::Browser,
         App::Files,
@@ -64,6 +67,7 @@ impl App {
         App::Tetris,
         App::Snake,
         App::Editor,
+        App::Music,
         App::Preferences,
         App::Installer,
     ];
@@ -79,8 +83,9 @@ impl App {
             App::Tetris => 5,
             App::Snake => 6,
             App::Editor => 7,
-            App::Preferences => 8,
-            App::Installer => 9,
+            App::Music => 8,
+            App::Preferences => 9,
+            App::Installer => 10,
         }
     }
 
@@ -97,6 +102,7 @@ impl App {
             App::Tetris => tr(Text::AppTetris),
             App::Snake => tr(Text::AppSnake),
             App::Editor => tr(Text::AppEditor),
+            App::Music => tr(Text::AppMusic),
             App::Preferences => tr(Text::AppPreferences),
             App::Installer => tr(Text::AppInstaller),
         }
@@ -141,6 +147,10 @@ impl App {
                 editor::CONTENT_WIDTH + chrome_width,
                 editor::CONTENT_HEIGHT + chrome_height,
             ),
+            App::Music => (
+                music::CONTENT_WIDTH + chrome_width,
+                music::CONTENT_HEIGHT + chrome_height,
+            ),
             App::Preferences => (
                 preferences::CONTENT_WIDTH + chrome_width,
                 preferences::CONTENT_HEIGHT + chrome_height,
@@ -172,6 +182,9 @@ impl App {
             App::Tetris => (tetris::CONTENT_WIDTH, tetris::CONTENT_HEIGHT),
             App::Snake => (snake::CONTENT_WIDTH, snake::CONTENT_HEIGHT),
             App::Editor => (480, 300),
+            // PMusic рисует текст и список по фиксированным координатам,
+            // поэтому меньше своего содержимого окно не становится.
+            App::Music => (music::CONTENT_WIDTH, music::CONTENT_HEIGHT),
             App::Preferences => (520, 330),
             App::Installer => (installer::CONTENT_WIDTH, installer::CONTENT_HEIGHT),
         };
@@ -253,6 +266,10 @@ pub struct InstallTarget {
     pub sectors: u32,
     /// Раздел уже содержит ext4.
     pub ext4: bool,
+    /// Индекс блочного устройства.
+    pub device: u32,
+    /// Диск целиком без таблицы разделов: доступна кнопка создания MBR.
+    pub needs_mbr: bool,
 }
 
 /// Ошибка установки Perfix.
@@ -276,6 +293,9 @@ pub enum InstallError {
     SystemFilesWriteFailed,
     InvalidCredentials,
     FormatFailed,
+    MbrExists,
+    DiskTooSmall,
+    CreateMbrFailed,
 }
 
 impl InstallError {
@@ -299,6 +319,9 @@ impl InstallError {
             InstallError::SystemFilesWriteFailed => tr(Text::ErrSystemFilesWriteFailed),
             InstallError::InvalidCredentials => tr(Text::ErrInvalidCredentials),
             InstallError::FormatFailed => tr(Text::ErrFormatFailed),
+            InstallError::MbrExists => tr(Text::ErrMbrExists),
+            InstallError::DiskTooSmall => tr(Text::ErrDiskTooSmall),
+            InstallError::CreateMbrFailed => tr(Text::ErrCreateMbrFailed),
         }
     }
 }
@@ -562,6 +585,15 @@ pub trait Platform {
     /// Возвращает количество записей.
     fn install_targets(&mut self, out: &mut [InstallTarget]) -> usize;
 
+    /// Создаёт на диске таблицу MBR с одним разделом на весь диск.
+    ///
+    /// Вызывается только для цели с `needs_mbr`. После успеха список
+    /// целей нужно запросить заново: на диске появится раздел.
+    fn create_mbr(&mut self, device: u32) -> Result<(), InstallError> {
+        let _ = device;
+        Err(InstallError::CreateMbrFailed)
+    }
+
     /// Устанавливает Perfix на раздел с указанным номером.
     ///
     /// При `format` раздел сначала форматируется в ext4 (данные теряются).
@@ -577,6 +609,13 @@ pub trait Platform {
         timezone_minutes: i32,
         locale: &[u8],
     ) -> Result<(), InstallError>;
+
+    /// Включает PC Speaker на указанной частоте.
+    ///
+    /// `hz == 0` выключает звук. Платформа без динамика игнорирует вызов.
+    fn speaker_tone(&mut self, hz: u32) {
+        let _ = hz;
+    }
 
     /// Записывает домашний каталог текущего пользователя.
     ///
@@ -653,6 +692,39 @@ pub trait Platform {
     /// Ошибка — статическая строка для строки состояния браузера.
     fn browse(&mut self, url: &[u8], out: &mut [u8]) -> Result<usize, &'static [u8]> {
         let _ = (url, out);
+        Err(locale::tr(locale::Text::ErrBrowserUnavailable))
+    }
+
+    /// Загружает произвольный ресурс (HTML или картинку) и возвращает
+    /// только тело ответа.
+    ///
+    /// В отличие от [`Platform::browse`], содержимое не преобразуется в
+    /// текст: графический браузер сам разбирает HTML и декодирует
+    /// изображения. `allow_truncate` разрешает обрезать слишком большой
+    /// ответ (для страниц); для картинок обрезанный поток бесполезен и
+    /// должен считаться ошибкой.
+    fn fetch_resource(
+        &mut self,
+        url: &[u8],
+        out: &mut [u8],
+        allow_truncate: bool,
+    ) -> Result<usize, &'static [u8]> {
+        let _ = (url, out, allow_truncate);
+        Err(locale::tr(locale::Text::ErrBrowserUnavailable))
+    }
+
+    /// Отправляет форму методом POST и возвращает тело ответа.
+    ///
+    /// `body` — уже закодированные `application/x-www-form-urlencoded`
+    /// данные. Ошибка — статическая строка для строки состояния.
+    fn submit_resource(
+        &mut self,
+        url: &[u8],
+        body: &[u8],
+        out: &mut [u8],
+        allow_truncate: bool,
+    ) -> Result<usize, &'static [u8]> {
+        let _ = (url, body, out, allow_truncate);
         Err(locale::tr(locale::Text::ErrBrowserUnavailable))
     }
 
@@ -803,7 +875,7 @@ struct Desktop {
     screen_width: i32,
     screen_height: i32,
     /// Окна приложений в порядке [`App::ALL`].
-    windows: [AppWindow; 10],
+    windows: [AppWindow; 11],
     /// Сколько приложений видно в доке и меню (установщик скрывается).
     app_count: usize,
     /// Активное приложение: получает клавиатуру и рисуется поверх остальных.
@@ -816,6 +888,7 @@ struct Desktop {
     pview: pview::Pview,
     paint: paint::Paint,
     editor: editor::Editor,
+    music: music::Music,
     preferences: preferences::Preferences,
     installer: installer::Installer,
     cursor: cursor::Cursor,
@@ -1029,6 +1102,7 @@ impl Desktop {
                 AppWindow::new(App::Tetris, screen_width, screen_height, false),
                 AppWindow::new(App::Snake, screen_width, screen_height, false),
                 AppWindow::new(App::Editor, screen_width, screen_height, false),
+                AppWindow::new(App::Music, screen_width, screen_height, false),
                 AppWindow::new(App::Preferences, screen_width, screen_height, false),
                 AppWindow::new(App::Installer, screen_width, screen_height, false),
             ],
@@ -1042,6 +1116,7 @@ impl Desktop {
             pview: pview::Pview::new(),
             paint: paint::Paint::new(),
             editor,
+            music: music::Music::new(),
             preferences: preferences::Preferences::new(),
             installer: installer::Installer::new(),
             cursor: cursor::Cursor::new(screen_width / 2, screen_height / 2),
@@ -1079,7 +1154,7 @@ impl Desktop {
     }
 
     /// Порядок отрисовки: активное окно последним (оно сверху).
-    fn draw_order(&self) -> [App; 10] {
+    fn draw_order(&self) -> [App; 11] {
         let mut order = App::ALL;
 
         let mut index = 0;
@@ -1349,6 +1424,7 @@ impl Desktop {
             App::Tetris => self.tetris.paint(platform, area.x, area.y),
             App::Snake => self.snake.paint(platform, area.x, area.y),
             App::Editor => self.editor.paint(platform, area),
+            App::Music => self.music.paint(platform, area),
             App::Preferences => self.preferences.paint(platform, area),
             App::Installer => self.installer.paint(platform, area),
         }
@@ -1634,6 +1710,13 @@ impl Desktop {
                     KeyOutcome::Fullscreen
                 }
             },
+            App::Music => {
+                if self.music.handle_key(platform, key) {
+                    KeyOutcome::Redraw
+                } else {
+                    KeyOutcome::Ignore
+                }
+            }
             App::Preferences => match self.preferences.handle_key(platform, key) {
                 preferences::Outcome::Ignored => KeyOutcome::Ignore,
                 preferences::Outcome::Redraw => KeyOutcome::Redraw,
@@ -1737,6 +1820,15 @@ impl Desktop {
         {
             self.browser.open(argument);
             self.open_app(App::Browser);
+            return KeyOutcome::Windows;
+        }
+
+        // pmusic открывает проигрыватель MP3 на PC Speaker.
+        if let Some(argument) = command_argument(command, b"pmusic")
+            .or_else(|| command_argument(command, b"music"))
+        {
+            self.music.open(platform, argument);
+            self.open_app(App::Music);
             return KeyOutcome::Windows;
         }
 
@@ -1973,6 +2065,14 @@ impl Desktop {
         {
             self.dirty_app = Some(App::Browser);
             repaint = Repaint::Window;
+        }
+
+        if self
+            .music
+            .tick(platform, self.windows[App::Music.index()].open)
+        {
+            self.dirty_app = Some(App::Music);
+            repaint = repaint.max(Repaint::Window);
         }
 
         let tetris_active =
@@ -2432,6 +2532,17 @@ impl Desktop {
                             KeyOutcome::Fullscreen => repaint.max(Repaint::Full),
                             KeyOutcome::Quit => repaint,
                         };
+                    }
+                }
+
+                if app == App::Browser {
+                    let content = self.windows[index].window.content();
+
+                    if content.contains(mouse.x, mouse.y)
+                        && self.browser.handle_click(content, mouse.x, mouse.y)
+                    {
+                        self.dirty_app = Some(App::Browser);
+                        return repaint.max(Repaint::Window);
                     }
                 }
 

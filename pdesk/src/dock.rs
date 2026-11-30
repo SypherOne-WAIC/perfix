@@ -59,6 +59,8 @@ pub enum Icon {
     Snake,
     /// Текстовый редактор.
     Editor,
+    /// Проигрыватель MP3 на PC Speaker.
+    Music,
     /// Настройки внешнего вида.
     Preferences,
     /// Установщик Perfix на ext4.
@@ -156,7 +158,8 @@ impl Dock {
             6 => Icon::Tetris,
             7 => Icon::Snake,
             8 => Icon::Editor,
-            9 => Icon::Preferences,
+            9 => Icon::Music,
+            10 => Icon::Preferences,
             _ => Icon::Installer,
         }
     }
@@ -294,6 +297,7 @@ fn paint_icon(
         Icon::Tetris => paint_tetris(platform, rect),
         Icon::Snake => paint_snake(platform, rect),
         Icon::Editor => paint_editor(platform, rect),
+        Icon::Music => paint_music(platform, rect),
         Icon::Preferences => paint_preferences(platform, rect),
         Icon::Installer => paint_installer(platform, rect),
         Icon::External(index) => paint_external(platform, rect, external_icons.get(index)),
@@ -457,6 +461,18 @@ fn paint_editor(platform: &mut dyn Platform, rect: Rect) {
     platform.fill_rect(x + 16, y + 28, 12, 2, 0x00404040);
     platform.fill_rect(x + 16, y + 33, 9, 2, 0x00404040);
 }
+/// Иконка PMusic: динамик и звуковые полосы.
+fn paint_music(platform: &mut dyn Platform, rect: Rect) {
+    let x = rect.x;
+    let y = rect.y;
+
+    platform.fill_rect(x + 12, y + 19, 7, 10, 0x00a8bccc);
+    platform.fill_rect(x + 19, y + 14, 5, 20, 0x00a8bccc);
+    platform.fill_rect(x + 30, y + 20, 3, 4, 0x0038d8f0);
+    platform.fill_rect(x + 34, y + 16, 3, 12, 0x0060e080);
+    platform.fill_rect(x + 38, y + 22, 3, 5, 0x0038d8f0);
+}
+
 /// Иконка настроек: шестерёнка из восьми зубцов и светлый центр.
 fn paint_preferences(platform: &mut dyn Platform, rect: Rect) {
     let x = rect.x;

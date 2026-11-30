@@ -34,6 +34,14 @@ const ABOUT_INFO_TOP: i32 = 190;
 const ABOUT_INFO_STEP: i32 = 22;
 const ABOUT_LABEL_X: i32 = 16;
 const ABOUT_VALUE_X: i32 = 96;
+/// Кнопка спонсоров в правом нижнем углу вкладки About.
+const SPONSOR_BUTTON_MARGIN: i32 = 12;
+const SPONSOR_BUTTON_WIDTH: i32 = 96;
+
+const SPONSOR_POPUP_WIDTH: i32 = 480;
+const SPONSOR_POPUP_HEIGHT: i32 = 150;
+const SPONSOR_POPUP_HEADER: i32 = 26;
+const SPONSOR_CLOSE_SIZE: i32 = 18;
 
 const TIMEZONE_LABEL_TOP: i32 = 52;
 const TIMEZONE_VALUE_TOP: i32 = 78;
@@ -108,6 +116,8 @@ pub struct Preferences {
     timezone_saved: bool,
     wallpaper: [u8; WALLPAPER_CAPACITY],
     wallpaper_len: usize,
+    /// Открыто ли маленькое окно со спонсорами.
+    sponsors_open: bool,
 }
 
 impl Preferences {
@@ -119,6 +129,7 @@ impl Preferences {
             timezone_saved: true,
             wallpaper: [0; WALLPAPER_CAPACITY],
             wallpaper_len: 0,
+            sponsors_open: false,
         }
     }
 
@@ -161,6 +172,10 @@ impl Preferences {
                 self.timezone_saved,
             ),
         }
+
+        if self.sponsors_open {
+            paint_sponsors_popup(platform, area);
+        }
     }
 
     pub fn handle_key(
@@ -168,6 +183,16 @@ impl Preferences {
         platform: &mut dyn Platform,
         key: crate::Key,
     ) -> Outcome {
+        if self.sponsors_open {
+            return match key {
+                crate::Key::Escape | crate::Key::Enter => {
+                    self.sponsors_open = false;
+                    Outcome::Redraw
+                }
+                _ => Outcome::Ignored,
+            };
+        }
+
         match key {
             crate::Key::Tab => {
                 self.tab = (self.tab + 1) % 3;
@@ -212,6 +237,17 @@ impl Preferences {
         x: i32,
         y: i32,
     ) -> Outcome {
+        if self.sponsors_open {
+            let popup = sponsor_popup_rect(area);
+            let close = sponsor_close_rect(area);
+
+            if close.contains(x, y) || !popup.contains(x, y) {
+                self.sponsors_open = false;
+            }
+
+            return Outcome::Redraw;
+        }
+
         let local_x = x - area.x;
         let local_y = y - area.y;
 
@@ -246,6 +282,11 @@ impl Preferences {
             }
 
             return Outcome::Ignored;
+        }
+
+        if self.tab == 1 && sponsor_button_rect(area).contains(x, y) {
+            self.sponsors_open = true;
+            return Outcome::Redraw;
         }
 
         if self.tab != 0 {
@@ -552,6 +593,104 @@ fn paint_about(platform: &mut dyn Platform, area: window::Rect) {
             WINDOW_COLOR,
         );
     }
+
+    paint_wide_button(
+        platform,
+        sponsor_button_rect(area).x,
+        sponsor_button_rect(area).y,
+        SPONSOR_BUTTON_WIDTH,
+        tr(Text::PrefSponsors),
+    );
+}
+
+fn sponsor_button_rect(area: window::Rect) -> window::Rect {
+    window::Rect {
+        x: area.x + area.width - SPONSOR_BUTTON_WIDTH - SPONSOR_BUTTON_MARGIN,
+        y: area.y + area.height - BUTTON_SIZE - SPONSOR_BUTTON_MARGIN,
+        width: SPONSOR_BUTTON_WIDTH,
+        height: BUTTON_SIZE,
+    }
+}
+
+fn sponsor_popup_rect(area: window::Rect) -> window::Rect {
+    window::Rect {
+        x: area.x + (area.width - SPONSOR_POPUP_WIDTH).max(0) / 2,
+        y: area.y + (area.height - SPONSOR_POPUP_HEIGHT).max(0) / 2,
+        width: SPONSOR_POPUP_WIDTH.min(area.width),
+        height: SPONSOR_POPUP_HEIGHT.min(area.height),
+    }
+}
+
+fn sponsor_close_rect(area: window::Rect) -> window::Rect {
+    let popup = sponsor_popup_rect(area);
+
+    window::Rect {
+        x: popup.x + popup.width - SPONSOR_CLOSE_SIZE - 4,
+        y: popup.y + (SPONSOR_POPUP_HEADER - SPONSOR_CLOSE_SIZE) / 2,
+        width: SPONSOR_CLOSE_SIZE,
+        height: SPONSOR_CLOSE_SIZE,
+    }
+}
+
+/// Маленькое окно со спонсорами поверх вкладки About.
+fn paint_sponsors_popup(platform: &mut dyn Platform, area: window::Rect) {
+    let popup = sponsor_popup_rect(area);
+
+    // Тень, чтобы окно читалось поверх вкладки.
+    platform.fill_rect(popup.x + 4, popup.y + 4, popup.width, popup.height, 0x00202020);
+    platform.fill_rect(popup.x, popup.y, popup.width, popup.height, TAB_BACKGROUND);
+    platform.draw_rect(popup.x, popup.y, popup.width, popup.height, BUTTON_BORDER);
+
+    platform.fill_rect(
+        popup.x + 1,
+        popup.y + 1,
+        popup.width - 2,
+        SPONSOR_POPUP_HEADER,
+        TITLE_COLOR,
+    );
+    platform.draw_text(
+        popup.x + 8,
+        popup.y + 7,
+        tr(Text::PrefSponsors),
+        TEXT_COLOR,
+        TITLE_COLOR,
+    );
+
+    let close = sponsor_close_rect(area);
+    platform.fill_rect(
+        close.x,
+        close.y,
+        close.width,
+        close.height,
+        BUTTON_HOVER,
+    );
+    platform.draw_text(
+        close.x + 5,
+        close.y + 2,
+        b"x",
+        TEXT_COLOR,
+        BUTTON_HOVER,
+    );
+
+    let first: &[u8] = b"DeepSeek V4.1 Flash";
+    let second = tr(Text::PrefSponsorPartner);
+    let max_chars = ((popup.width - 16).max(0) / 8) as usize;
+    let second = &second[..second.len().min(max_chars)];
+
+    platform.draw_text(
+        popup.x + (popup.width - first.len() as i32 * 8) / 2,
+        popup.y + 56,
+        first,
+        TEXT_COLOR,
+        TAB_BACKGROUND,
+    );
+    platform.draw_text(
+        popup.x + (popup.width - second.len() as i32 * 8) / 2,
+        popup.y + 88,
+        second,
+        SECTION_COLOR,
+        TAB_BACKGROUND,
+    );
 }
 
 fn trim_start(mut value: &[u8]) -> &[u8] {

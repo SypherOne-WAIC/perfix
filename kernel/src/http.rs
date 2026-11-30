@@ -164,11 +164,16 @@ fn parse_url(text: &[u8]) -> Option<Url> {
     Some(url)
 }
 
-fn build_request(url: &Url) -> ([u8; 640], usize) {
-    let mut request = [0u8; 640];
+fn build_request(url: &Url, body: Option<&[u8]>) -> ([u8; 2048], usize) {
+    let mut request = [0u8; 2048];
     let mut length = 0usize;
 
-    push(&mut request, &mut length, b"GET ");
+    if body.is_some() {
+        push(&mut request, &mut length, b"POST ");
+    } else {
+        push(&mut request, &mut length, b"GET ");
+    }
+
     push(&mut request, &mut length, &url.path[..url.path_len]);
     push(&mut request, &mut length, b" HTTP/1.0\r\nHost: ");
     push(&mut request, &mut length, &url.host[..url.host_len]);
@@ -181,8 +186,25 @@ fn build_request(url: &Url) -> ([u8; 640], usize) {
     push(
         &mut request,
         &mut length,
-        b"\r\nUser-Agent: Perfix/0.3.2\r\nConnection: close\r\n\r\n",
+        b"\r\nUser-Agent: Perfix/0.3.3\r\nConnection: close\r\n",
     );
+
+    if let Some(body) = body {
+        push(
+            &mut request,
+            &mut length,
+            b"Content-Type: application/x-www-form-urlencoded\r\nContent-Length: ",
+        );
+        push_dec(&mut request, &mut length, body.len() as u32);
+        push(&mut request, &mut length, b"\r\n\r\n");
+
+        let room = request.len().saturating_sub(length);
+        let copy = body.len().min(room);
+        request[length..length + copy].copy_from_slice(&body[..copy]);
+        length += copy;
+    } else {
+        push(&mut request, &mut length, b"\r\n");
+    }
 
     (request, length)
 }
@@ -331,6 +353,27 @@ pub fn fetch(
     allow_truncate: bool,
     timeout_seconds: u32,
 ) -> Result<Response, &'static [u8]> {
+    fetch_request(argument, None, out, allow_truncate, timeout_seconds)
+}
+
+/// Загружает HTTP-ресурс методом POST с телом формы.
+pub fn fetch_post(
+    argument: &[u8],
+    body: &[u8],
+    out: &mut [u8],
+    allow_truncate: bool,
+    timeout_seconds: u32,
+) -> Result<Response, &'static [u8]> {
+    fetch_request(argument, Some(body), out, allow_truncate, timeout_seconds)
+}
+
+fn fetch_request(
+    argument: &[u8],
+    body: Option<&[u8]>,
+    out: &mut [u8],
+    allow_truncate: bool,
+    timeout_seconds: u32,
+) -> Result<Response, &'static [u8]> {
     if !net::ready() {
         return Err(b"no network device");
     }
@@ -365,7 +408,7 @@ pub fn fetch(
         }
     }
 
-    let (request, request_length) = build_request(&url);
+    let (request, request_length) = build_request(&url, body);
 
     if url.secure {
         if !crate::tls::send(&request[..request_length]) {

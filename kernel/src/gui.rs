@@ -159,6 +159,27 @@ impl pdesk::Platform for KernelPlatform {
         crate::browser::load(url, out)
     }
 
+    fn fetch_resource(
+        &mut self,
+        url: &[u8],
+        out: &mut [u8],
+        allow_truncate: bool,
+    ) -> Result<usize, &'static [u8]> {
+        let response = crate::http::fetch(url, out, allow_truncate, 15)?;
+        finish_http_response(response, out)
+    }
+
+    fn submit_resource(
+        &mut self,
+        url: &[u8],
+        body: &[u8],
+        out: &mut [u8],
+        allow_truncate: bool,
+    ) -> Result<usize, &'static [u8]> {
+        let response = crate::http::fetch_post(url, body, out, allow_truncate, 15)?;
+        finish_http_response(response, out)
+    }
+
     fn list_directory(
         &mut self,
         path: &[u8],
@@ -243,7 +264,7 @@ impl pdesk::Platform for KernelPlatform {
     }
 
     fn ticks(&mut self) -> u64 {
-        rdtsc()
+        crate::timer::ticks()
     }
 
     fn ticks_per_second(&mut self) -> u64 {
@@ -261,10 +282,16 @@ impl pdesk::Platform for KernelPlatform {
                 number: targets[index].number as u32,
                 sectors: targets[index].sectors,
                 ext4: targets[index].ext4,
+                device: targets[index].device as u32,
+                needs_mbr: targets[index].needs_mbr,
             };
         }
 
         copy
+    }
+
+    fn create_mbr(&mut self, device: u32) -> Result<(), pdesk::InstallError> {
+        crate::installer::create_mbr(device as usize).map_err(install_error)
     }
 
     fn install_perfix(
@@ -315,8 +342,15 @@ impl pdesk::Platform for KernelPlatform {
         crate::fetch::summary(out)
     }
 
+    fn speaker_tone(&mut self, hz: u32) {
+        crate::speaker::set_frequency(hz);
+    }
+
     fn home_dir(&mut self, out: &mut [u8]) -> usize {
         let home = crate::auth::home();
+        // На установочном носителе сеанс может быть ещё не создан:
+        // суперпользователь в этом случае работает из корня.
+        let home = if home.is_empty() { b"/" as &[u8] } else { home };
         let copy = home.len().min(out.len());
         out[..copy].copy_from_slice(&home[..copy]);
         copy
@@ -445,6 +479,9 @@ fn install_error(error: crate::installer::InstallError) -> pdesk::InstallError {
         InstallError::SystemFilesWriteFailed => Desk::SystemFilesWriteFailed,
         InstallError::InvalidCredentials => Desk::InvalidCredentials,
         InstallError::FormatFailed => Desk::FormatFailed,
+        InstallError::MbrExists => Desk::MbrExists,
+        InstallError::DiskTooSmall => Desk::DiskTooSmall,
+        InstallError::CreateMbrFailed => Desk::CreateMbrFailed,
     }
 }
 
@@ -462,54 +499,28 @@ fn push_two_digits(buffer: &mut [u8; 16], length: &mut usize, value: u32) {
     push_byte(buffer, length, b'0' + (value % 10) as u8);
 }
 
-/// Тактов TSC в секунду; стартовое значение уточняется по ходу работы.
-static mut TICKS_PER_SECOND: u64 = 1_000_000_000;
-/// Секунда RTC, на которой снят предыдущий отсчёт TSC.
-static mut LAST_SECOND: u32 = u32::MAX;
-static mut LAST_TSC: u64 = 0;
-
-/// Читает счётчик тактов процессора.
-fn rdtsc() -> u64 {
-    let low: u32;
-    let high: u32;
-
-    unsafe {
-        asm!(
-            "rdtsc",
-            out("eax") low,
-            out("edx") high,
-            options(nomem, nostack, preserves_flags)
-        );
+/// Проверяет HTTP-статус и переносит тело ответа в начало буфера.
+fn finish_http_response(
+    response: crate::http::Response,
+    out: &mut [u8],
+) -> Result<usize, &'static [u8]> {
+    match response.status {
+        200..=299 => {}
+        401 | 403 => return Err(b"access denied (HTTP 403)"),
+        404 => return Err(b"page not found (HTTP 404)"),
+        500..=599 => return Err(b"server error (HTTP 5xx)"),
+        _ => return Err(b"HTTP request failed"),
     }
 
-    ((high as u64) << 32) | low as u64
+    let start = response.body_start;
+    let end = response.body_end;
+    out.copy_within(start..end, 0);
+    Ok(end - start)
 }
 
-/// Оценивает частоту TSC по секундам RTC.
-///
-/// Оболочка вызывает это каждый цикл во время игр, поэтому измерение
-/// уточняется непрерывно: как только секунда RTC сменилась, разница
-/// тактов принимается за новую оценку. Такой подход не зависит от
-/// длительности калибровочных циклов и самокорректируется.
+/// Тактов TSC в секунду.
 fn ticks_per_second() -> u64 {
-    let second = crate::rtc::second();
-    let now = rdtsc();
-
-    unsafe {
-        if LAST_SECOND != u32::MAX && second != LAST_SECOND {
-            let delta = now.saturating_sub(LAST_TSC);
-
-            // Отбрасываем слишком короткие и подозрительно длинные интервалы.
-            if delta > 1_000_000 && delta < TICKS_PER_SECOND.saturating_mul(4) {
-                TICKS_PER_SECOND = delta;
-            }
-
-            LAST_TSC = now;
-        }
-
-        LAST_SECOND = second;
-        TICKS_PER_SECOND
-    }
+    crate::timer::frequency()
 }
 
 /// Запускает pdesk.

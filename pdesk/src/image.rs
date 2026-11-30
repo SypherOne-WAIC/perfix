@@ -130,7 +130,8 @@ pub fn dimensions(
     drop(file);
 
     if signature == *b"\x89PNG\r\n\x1a\n" {
-        let (_, header) = PngInput::new(platform, name)?;
+        let mut input = FileInput::new(platform, name)?;
+        let (header, _, _) = read_png_header(&mut input)?;
         validate_size(header.width, header.height, header.row_bytes()?)?;
         return Ok((header.width, header.height));
     }
@@ -157,12 +158,58 @@ pub fn decode(
     drop(file);
 
     if signature == *b"\x89PNG\r\n\x1a\n" {
-        decode_png(platform, name, surface, scale)
+        let mut input = FileInput::new(platform, name)?;
+        decode_png(&mut input, surface, scale)
     } else if signature[..2] == *b"BM" {
-        decode_bmp(platform, name, surface, scale)
+        let mut input = FileInput::new(platform, name)?;
+        decode_bmp(&mut input, surface, scale)
     } else {
         Err(tr(Text::ImgFormat))
     }
+}
+
+/// Декодирует изображение из буфера в памяти.
+///
+/// Формат определяется по сигнатуре: PNG или BMP. Повреждённые данные
+/// возвращают ошибку, а не панику: все чтения проверяют границы.
+pub fn decode_memory(
+    platform: &mut dyn Platform,
+    data: &[u8],
+    surface: &mut Surface,
+    scale: Scale,
+) -> Result<(), &'static [u8]> {
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        let mut input = MemoryInput::with_platform(data, platform);
+        decode_png(&mut input, surface, scale)
+    } else if data.starts_with(b"BM") {
+        let mut input = MemoryInput::new(data);
+        decode_bmp(&mut input, surface, scale)
+    } else {
+        Err(tr(Text::ImgFormat))
+    }
+}
+
+/// Определяет размеры изображения в памяти без полного декодирования.
+pub fn dimensions_memory(data: &[u8]) -> Result<(u32, u32), &'static [u8]> {
+    let mut input = MemoryInput::new(data);
+    let mut signature = [0u8; 8];
+    input.read_exact(&mut signature)?;
+
+    if signature == *b"\x89PNG\r\n\x1a\n" {
+        let mut input = MemoryInput::new(data);
+        let (header, _, _) = read_png_header(&mut input)?;
+        validate_size(header.width, header.height, header.row_bytes()?)?;
+        return Ok((header.width, header.height));
+    }
+
+    if signature[..2] == *b"BM" {
+        let mut input = MemoryInput::new(data);
+        let header = read_bmp_header_from(&mut input)?;
+        validate_size(header.width, header.height, header.row_bytes)?;
+        return Ok((header.width, header.height));
+    }
+
+    Err(tr(Text::ImgFormat))
 }
 
 fn validate_size(width: u32, height: u32, row_bytes: usize) -> Result<(), &'static [u8]> {
@@ -337,6 +384,70 @@ pub fn blit_fit(
     }
 }
 
+/// Рисует поверхность 1:1, обрезая её прямоугольником `clip`.
+///
+/// Браузер декодирует картинку сразу в нужный размер, поэтому при
+/// отрисовке достаточно скопировать видимую часть. Обрезка не даёт
+/// изображению выйти за пределы окна при прокрутке страницы.
+#[allow(clippy::too_many_arguments)]
+pub fn blit_clipped(
+    platform: &mut dyn Platform,
+    surface: &Surface,
+    x: i32,
+    y: i32,
+    clip_x: i32,
+    clip_y: i32,
+    clip_width: i32,
+    clip_height: i32,
+) {
+    if clip_width <= 0 || clip_height <= 0 || surface.width == 0 || surface.height == 0 {
+        return;
+    }
+
+    let start_x = x.max(clip_x);
+    let start_y = y.max(clip_y);
+    let end_x = (x + surface.width as i32).min(clip_x + clip_width);
+    let end_y = (y + surface.height as i32).min(clip_y + clip_height);
+
+    if end_x <= start_x || end_y <= start_y {
+        return;
+    }
+
+    let stride = surface.width as usize;
+    let count = (end_x - start_x) as usize;
+    let pixels = surface.pixels();
+    let mut buffer = [0u32; BLIT_CHUNK];
+
+    for row in start_y..end_y {
+        let source_row = (row - y) as usize * stride;
+        let source_start = source_row + (start_x - x) as usize;
+        let mut column = 0usize;
+
+        while column < count {
+            let take = (count - column).min(BLIT_CHUNK);
+
+            for index in 0..take {
+                buffer[index] = rgb565_to_u32(
+                    pixels
+                        .get(source_start + column + index)
+                        .copied()
+                        .unwrap_or(0),
+                );
+            }
+
+            platform.write_rect(
+                start_x + column as i32,
+                row,
+                take as i32,
+                1,
+                &buffer[..take],
+            );
+
+            column += take;
+        }
+    }
+}
+
 /// Источник байт для декодера.
 trait Input {
     fn read_byte(&mut self) -> Result<u8, &'static [u8]>;
@@ -350,6 +461,14 @@ trait Input {
     }
 
     fn skip(&mut self, length: u64) -> Result<(), &'static [u8]>;
+
+    /// Абсолютная позиция следующего байта.
+    fn position(&self) -> u64;
+
+    /// Платформа нужна только для буфера чересстрочного PNG.
+    fn platform(&mut self) -> Option<&mut dyn Platform> {
+        None
+    }
 }
 
 /// Читает файл кусками с произвольным смещением.
@@ -443,6 +562,78 @@ impl Input for FileInput<'_> {
         self.offset += rest;
         Ok(())
     }
+
+    fn position(&self) -> u64 {
+        FileInput::position(self)
+    }
+
+    fn platform(&mut self) -> Option<&mut dyn Platform> {
+        Some(&mut *self.platform)
+    }
+}
+
+/// Читает изображение из уже загруженного буфера в памяти.
+///
+/// Используется браузером: картинки приходят по сети и не являются
+/// файлами, поэтому общий декодер работает поверх [`Input`].
+struct MemoryInput<'a> {
+    data: &'a [u8],
+    position: usize,
+    platform: Option<&'a mut dyn Platform>,
+}
+
+impl<'a> MemoryInput<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self {
+            data,
+            position: 0,
+            platform: None,
+        }
+    }
+
+    fn with_platform(data: &'a [u8], platform: &'a mut dyn Platform) -> Self {
+        Self {
+            data,
+            position: 0,
+            platform: Some(platform),
+        }
+    }
+}
+
+impl Input for MemoryInput<'_> {
+    fn read_byte(&mut self) -> Result<u8, &'static [u8]> {
+        let byte = self
+            .data
+            .get(self.position)
+            .copied()
+            .ok_or(tr(Text::ImgUnexpectedFileEnd))?;
+        self.position += 1;
+        Ok(byte)
+    }
+
+    fn skip(&mut self, length: u64) -> Result<(), &'static [u8]> {
+        let next = (self.position as u64)
+            .checked_add(length)
+            .ok_or(tr(Text::ImgUnexpectedFileEnd))?;
+
+        if next > self.data.len() as u64 {
+            return Err(tr(Text::ImgUnexpectedFileEnd));
+        }
+
+        self.position = next as usize;
+        Ok(())
+    }
+
+    fn position(&self) -> u64 {
+        self.position as u64
+    }
+
+    fn platform(&mut self) -> Option<&mut dyn Platform> {
+        match self.platform.take() {
+            Some(platform) => Some(platform),
+            None => None,
+        }
+    }
 }
 
 fn read_u32_be(input: &mut dyn Input) -> Result<u32, &'static [u8]> {
@@ -508,7 +699,7 @@ impl PngHeader {
 
 /// Отдаёт распакованные байты IDAT.
 struct PngInput<'a> {
-    file: FileInput<'a>,
+    file: &'a mut dyn Input,
     remaining: u32,
     started: bool,
     /// Буфер исходного размера для чересстрочного PNG.
@@ -516,17 +707,18 @@ struct PngInput<'a> {
 }
 
 impl<'a> PngInput<'a> {
-    fn new(
-        platform: &'a mut dyn Platform,
-        name: &'a [u8],
-    ) -> Result<(Self, PngHeader), &'static [u8]> {
-        let (header, idat_offset, idat_length) = read_png_header(platform, name)?;
+    fn new(input: &'a mut dyn Input) -> Result<(Self, PngHeader), &'static [u8]> {
+        // `read_png_header` останавливается на первом байте данных IDAT,
+        // поэтому повторно пропускать смещение не нужно.
+        let (header, _idat_offset, idat_length) = read_png_header(input)?;
 
         // Для Adam7 нужен полный буфер исходного размера: проходы идут
         // не в порядке строк, поэтому собрать изображение построчно
-        // без такого буфера нельзя. Выделяем его, пока файл ещё не
-        // занял `platform`.
+        // без такого буфера нельзя.
         let source = if header.interlaced {
+            let platform = input
+                .platform()
+                .ok_or(&tr(Text::ImgInterlacedMemory)[..])?;
             Some(
                 Surface::allocate(platform, header.width, header.height)
                     .ok_or(&tr(Text::ImgInterlacedMemory)[..])?,
@@ -535,12 +727,9 @@ impl<'a> PngInput<'a> {
             None
         };
 
-        let mut file = FileInput::new(platform, name)?;
-        file.skip(idat_offset)?;
-
         Ok((
             Self {
-                file,
+                file: input,
                 remaining: idat_length,
                 // Заголовок IDAT уже прочитан: при переходе к
                 // следующему чанку нужно пропустить его CRC.
@@ -554,12 +743,10 @@ impl<'a> PngInput<'a> {
 
 /// Читает IHDR/tRNS/PLTE и возвращает смещение и длину первого IDAT.
 fn read_png_header(
-    platform: &mut dyn Platform,
-    name: &[u8],
+    input: &mut dyn Input,
 ) -> Result<(PngHeader, u64, u32), &'static [u8]> {
-        let mut file = FileInput::new(platform, name)?;
         let mut signature = [0u8; 8];
-        file.read_exact(&mut signature)?;
+        input.read_exact(&mut signature)?;
 
         if signature != *b"\x89PNG\r\n\x1a\n" {
             return Err(tr(Text::ImgNotPng));
@@ -581,9 +768,9 @@ fn read_png_header(
         let mut have_header = false;
 
         loop {
-            let length = read_u32_be(&mut file)?;
+            let length = read_u32_be(input)?;
             let mut kind = [0u8; 4];
-            file.read_exact(&mut kind)?;
+            input.read_exact(&mut kind)?;
 
             if length > 64 * 1024 * 1024 {
                 return Err(tr(Text::ImgPngChunk));
@@ -595,7 +782,7 @@ fn read_png_header(
                 }
 
                 let mut data = [0u8; 13];
-                file.read_exact(&mut data)?;
+                input.read_exact(&mut data)?;
                 header.width = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
                 header.height = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
                 header.depth = data[8];
@@ -621,47 +808,47 @@ fn read_png_header(
                 }
 
                 have_header = true;
-                file.skip(4)?;
+                input.skip(4)?;
             } else if &kind == b"PLTE" {
                 let count = length.min(768) as usize;
-                file.read_exact(&mut header.palette[..count])?;
+                input.read_exact(&mut header.palette[..count])?;
                 header.palette_len = count / 3;
-                file.skip(length as u64 - count as u64 + 4)?;
+                input.skip(length as u64 - count as u64 + 4)?;
             } else if &kind == b"tRNS" {
                 if header.color == 3 {
                     let count = length.min(256) as usize;
-                    file.read_exact(&mut header.transparency[..count])?;
+                    input.read_exact(&mut header.transparency[..count])?;
                     header.transparency_len = count;
-                    file.skip(length as u64 - count as u64 + 4)?;
+                    input.skip(length as u64 - count as u64 + 4)?;
                 } else if header.color == 0 && length >= 2 {
                     let mut key = [0u8; 2];
-                    file.read_exact(&mut key)?;
+                    input.read_exact(&mut key)?;
                     header.transparent_key[0] = u16::from_be_bytes(key);
                     header.has_transparent_key = true;
-                    file.skip(length as u64 - 2 + 4)?;
+                    input.skip(length as u64 - 2 + 4)?;
                 } else if header.color == 2 && length >= 6 {
                     let mut key = [0u8; 6];
-                    file.read_exact(&mut key)?;
+                    input.read_exact(&mut key)?;
                     header.transparent_key = [
                         u16::from_be_bytes([key[0], key[1]]),
                         u16::from_be_bytes([key[2], key[3]]),
                         u16::from_be_bytes([key[4], key[5]]),
                     ];
                     header.has_transparent_key = true;
-                    file.skip(length as u64 - 6 + 4)?;
+                    input.skip(length as u64 - 6 + 4)?;
                 } else {
-                    file.skip(length as u64 + 4)?;
+                    input.skip(length as u64 + 4)?;
                 }
             } else if &kind == b"IDAT" {
                 if !have_header {
                     return Err(tr(Text::ImgPngNoHeader));
                 }
 
-                return Ok((header, file.position(), length));
+                return Ok((header, input.position(), length));
             } else if &kind == b"IEND" {
                 return Err(tr(Text::ImgPngNoData));
             } else {
-                file.skip(length as u64 + 4)?;
+                input.skip(length as u64 + 4)?;
             }
         }
 }
@@ -675,7 +862,7 @@ impl Input for PngInput<'_> {
             }
 
             loop {
-                let length = read_u32_be(&mut self.file)?;
+                let length = read_u32_be(self.file)?;
                 let mut kind = [0u8; 4];
                 self.file.read_exact(&mut kind)?;
 
@@ -714,15 +901,22 @@ impl Input for PngInput<'_> {
 
         Ok(())
     }
+
+    fn position(&self) -> u64 {
+        self.file.position()
+    }
+
+    fn platform(&mut self) -> Option<&mut dyn Platform> {
+        self.file.platform()
+    }
 }
 
 fn decode_png(
-    platform: &mut dyn Platform,
-    name: &[u8],
+    input: &mut dyn Input,
     surface: &mut Surface,
     scale: Scale,
 ) -> Result<(), &'static [u8]> {
-    let (mut png, header) = PngInput::new(platform, name)?;
+    let (mut png, header) = PngInput::new(input)?;
     let row_bytes = header.row_bytes()?;
     validate_size(header.width, header.height, row_bytes)?;
 
@@ -1684,13 +1878,11 @@ fn read_bmp_header_from(input: &mut dyn Input) -> Result<BmpHeader, &'static [u8
 }
 
 fn decode_bmp(
-    platform: &mut dyn Platform,
-    name: &[u8],
+    input: &mut dyn Input,
     surface: &mut Surface,
     scale: Scale,
 ) -> Result<(), &'static [u8]> {
-    let mut input = FileInput::new(platform, name)?;
-    let header = read_bmp_header_from(&mut input)?;
+    let header = read_bmp_header_from(input)?;
     validate_size(header.width, header.height, header.row_bytes)?;
 
     let (current, _) = row_buffers();

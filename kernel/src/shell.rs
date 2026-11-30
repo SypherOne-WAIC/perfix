@@ -1042,6 +1042,42 @@ pub fn execute(input: &[u8], row: &mut usize) {
         return;
     }
 
+    if let Some(argument) = command_arg(input, b"speaker") {
+        // speaker <hz> [ms] — проверка PC Speaker; без аргументов выключает.
+        make_room(row, 3);
+        let output_row = *row + 1;
+        let mut parts = argument.split(|byte| *byte == b' ' || *byte == b'\t');
+        let hz = parts
+            .find(|part| !part.is_empty())
+            .and_then(parse_i32)
+            .unwrap_or(0);
+        let ms = parts
+            .find(|part| !part.is_empty())
+            .and_then(parse_i32)
+            .unwrap_or(500)
+            .clamp(0, 5000) as u32;
+
+        if hz <= 0 {
+            crate::speaker::stop();
+            vga::print_at(output_row, 0, b"speaker: off");
+        } else {
+            let hz = hz as u32;
+            crate::speaker::set_frequency(hz);
+            let deadline = crate::timer::deadline_millis(ms);
+
+            while !crate::timer::expired(deadline) {
+                core::hint::spin_loop();
+            }
+
+            crate::speaker::stop();
+            vga::print_at(output_row, 0, b"speaker: tone finished");
+        }
+
+        *row = output_row + 2;
+        prompt(*row);
+        return;
+    }
+
     if input == b"mouse" {
         // Освобождаем место под две строки демонстрации.
         make_room(row, 3);

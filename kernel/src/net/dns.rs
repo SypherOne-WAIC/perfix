@@ -141,7 +141,7 @@ pub fn resolve(host: &[u8]) -> Option<[u8; 4]> {
         RESULT = None;
     }
 
-    if !super::udp::send(super::DNS, LOCAL_PORT, DNS_PORT, &query[..length]) {
+    if !super::udp::send(super::dns_server(), LOCAL_PORT, DNS_PORT, &query[..length]) {
         return None;
     }
 

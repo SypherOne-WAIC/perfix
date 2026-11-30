@@ -81,6 +81,8 @@ impl Installer {
                 number: 0,
                 sectors: 0,
                 ext4: false,
+                device: 0,
+                needs_mbr: false,
             }; MAX_TARGETS],
             count: 0,
             selected: 0,
@@ -226,6 +228,8 @@ impl Installer {
             number: 0,
             sectors: 0,
             ext4: false,
+            device: 0,
+            needs_mbr: false,
         }; MAX_TARGETS];
         let count = platform.install_targets(&mut list).min(MAX_TARGETS);
 
@@ -243,6 +247,42 @@ impl Installer {
 
     fn adjust_timezone(&mut self, steps: i32) {
         self.timezone = crate::timezone::adjust(self.timezone, steps);
+    }
+
+    /// Нужно ли показать кнопку создания MBR для выбранной цели.
+    fn selected_needs_mbr(&self) -> bool {
+        self.count > 0
+            && self.selected < self.count
+            && self.targets[self.selected].needs_mbr
+    }
+
+    /// Создаёт MBR на выбранном диске и обновляет список целей.
+    fn create_mbr(&mut self, platform: &mut dyn Platform) {
+        if !self.selected_needs_mbr() {
+            return;
+        }
+
+        let device = self.targets[self.selected].device;
+
+        match platform.create_mbr(device) {
+            Ok(()) => {
+                self.refresh(platform);
+                self.format = true;
+
+                // Выбираем появившийся на этом диске раздел.
+                for index in 0..self.count {
+                    if self.targets[index].device == device
+                        && !self.targets[index].needs_mbr
+                    {
+                        self.selected = index;
+                        break;
+                    }
+                }
+
+                self.set_status(tr(Text::MbrCreated), false);
+            }
+            Err(error) => self.set_error(tr(Text::InstallFailedPrefix), error.message()),
+        }
     }
 
     fn timezone_rect(&self, area: Rect) -> Rect {
@@ -283,6 +323,11 @@ impl Installer {
         }
 
         let target = self.targets[self.selected];
+
+        if target.needs_mbr {
+            self.set_status(tr(Text::ErrCreateMbrFirst), true);
+            return;
+        }
 
         if !target.ext4 && !self.format {
             self.set_status(tr(Text::ErrPartitionNotExt4), true);
@@ -419,6 +464,10 @@ impl Installer {
                 }
                 true
             }
+            Key::Char(b'm') | Key::Char(b'M') if self.selected_needs_mbr() => {
+                self.create_mbr(platform);
+                true
+            }
             Key::Char(b'l') | Key::Char(b'L') => {
                 crate::locale::next_language();
                 self.status_len = 0;
@@ -436,6 +485,18 @@ impl Installer {
         Rect {
             x: area.x + 16,
             y: area.y + area.height - BUTTON_BOTTOM,
+            width: BUTTON_WIDTH,
+            height: BUTTON_HEIGHT,
+        }
+    }
+
+    /// Кнопка создания MBR — только для диска без таблицы разделов.
+    fn mbr_button_rect(&self, area: Rect) -> Rect {
+        let install = self.button_rect(area);
+
+        Rect {
+            x: install.x + BUTTON_WIDTH + 12,
+            y: install.y,
             width: BUTTON_WIDTH,
             height: BUTTON_HEIGHT,
         }
@@ -505,6 +566,11 @@ impl Installer {
             }
         }
 
+        if self.selected_needs_mbr() && self.mbr_button_rect(area).contains(x, y) {
+            self.create_mbr(platform);
+            return true;
+        }
+
         if self.button_rect(area).contains(x, y) {
             self.install(platform);
             return true;
@@ -542,10 +608,15 @@ impl Installer {
             HEADER_COLOR,
             WINDOW_COLOR,
         );
+        // Подзаголовок не должен выходить за рамку: обрезаем по ширине
+        // клиентской области на случай длинного перевода.
+        let subtitle = tr(Text::InstallSubtitle);
+        let subtitle_max =
+            ((area.width - 32) / crate::terminal::CHAR_WIDTH).max(0) as usize;
         platform.draw_text(
             area.x + 16,
             area.y + 38,
-            tr(Text::InstallSubtitle),
+            &subtitle[..subtitle.len().min(subtitle_max)],
             HINT_COLOR,
             WINDOW_COLOR,
         );
@@ -615,13 +686,21 @@ impl Installer {
             let mut line = [b' '; 64];
             let mut length = 0usize;
 
-            length = push_text(&mut line, length, tr(Text::PartitionPrefix));
-            length = push_decimal(&mut line, length, target.number as u32);
-            length = push_text(
-                &mut line,
-                length,
-                if target.ext4 { tr(Text::Ext4Tag) } else { tr(Text::OtherTag) },
-            );
+            if target.needs_mbr {
+                length = push_text(&mut line, length, tr(Text::DiskPrefix));
+                let letter = [b'a' + (target.device as u8 % 26)];
+                length = push_text(&mut line, length, &letter);
+                length = push_text(&mut line, length, tr(Text::NoMbrTag));
+            } else {
+                length = push_text(&mut line, length, tr(Text::PartitionPrefix));
+                length = push_decimal(&mut line, length, target.number as u32);
+                length = push_text(
+                    &mut line,
+                    length,
+                    if target.ext4 { tr(Text::Ext4Tag) } else { tr(Text::OtherTag) },
+                );
+            }
+
             length = push_decimal(
                 &mut line,
                 length,
@@ -833,6 +912,34 @@ impl Installer {
             TEXT_COLOR,
             BUTTON_COLOR,
         );
+
+        // Кнопка видна только для диска без таблицы разделов. Если MBR
+        // уже есть, её нет вовсе — даже неактивной.
+        if self.selected_needs_mbr() {
+            let mbr_button = self.mbr_button_rect(area);
+
+            platform.fill_rect(
+                mbr_button.x,
+                mbr_button.y,
+                mbr_button.width,
+                mbr_button.height,
+                BUTTON_COLOR,
+            );
+            platform.draw_rect(
+                mbr_button.x,
+                mbr_button.y,
+                mbr_button.width,
+                mbr_button.height,
+                BUTTON_BORDER,
+            );
+            platform.draw_text(
+                mbr_button.x + 36,
+                mbr_button.y + (BUTTON_HEIGHT - 16) / 2,
+                tr(Text::CreateMbrButton),
+                TEXT_COLOR,
+                BUTTON_COLOR,
+            );
+        }
 
         let status_y = area.y + area.height - 24;
         let status_color = if self.status_error {

@@ -105,7 +105,7 @@ fn send_segment(flags: u8, payload: &[u8]) -> bool {
     put_u16(&mut segment, 18, 0);
     segment[20..length].copy_from_slice(payload);
 
-    let sum = checksum(super::IP, unsafe { REMOTE_IP }, &segment[..length]);
+    let sum = checksum(super::ip(), unsafe { REMOTE_IP }, &segment[..length]);
     put_u16(&mut segment, 16, sum);
 
     send_ipv4(unsafe { REMOTE_IP }, IP_PROTO_TCP, &segment[..length])

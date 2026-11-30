@@ -40,6 +40,7 @@ mod exec;
 mod sysfile;
 mod pci;
 mod port;
+mod speaker;
 mod drivers;
 mod net;
 mod crypto;

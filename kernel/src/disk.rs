@@ -297,6 +297,37 @@ fn push_partition(
     *count += 1;
 }
 
+/// Есть ли на диске таблица разделов.
+///
+/// Целый том exFAT — это файловая система без таблицы, даже если в его
+/// загрузочном секторе стоит сигнатура `0x55AA`. Таблицей считаем MBR с
+/// хотя бы одной непустой записью, включая защитную запись GPT (`0xEE`).
+pub fn has_partition_table(device: usize) -> bool {
+    let mut sector = [0u8; SECTOR_SIZE];
+
+    if block::read_sector(device, 0, &mut sector).is_err() {
+        return false;
+    }
+
+    if is_exfat_boot(&sector) {
+        return false;
+    }
+
+    if sector[510] != 0x55 || sector[511] != 0xAA {
+        return false;
+    }
+
+    for index in 0..4 {
+        let offset = PARTITION_TABLE_OFFSET + index * 16;
+
+        if sector[offset + 4] != 0 && read_u32(&sector, offset + 12) != 0 {
+            return true;
+        }
+    }
+
+    false
+}
+
 /// Заполняет `out` разделами всех найденных дисков.
 ///
 /// Номера разделов сквозные (`number`), но для пользователя каждый раздел

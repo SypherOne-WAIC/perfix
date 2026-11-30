@@ -1,9 +1,11 @@
-//! Сетевой стек: Ethernet, ARP, IPv4, ICMP, UDP и TCP.
+//! Сетевой стек: Ethernet, ARP, IPv4, ICMP, UDP, DHCP и TCP.
 //!
-//! Конфигурация статическая и рассчитана на user-mode сеть QEMU:
+//! Адрес, маска, шлюз и DNS получаются по DHCP. Если DHCP-сервер не
+//! ответил, остаётся статическая конфигурация user-mode сети QEMU:
 //! адрес `10.0.2.15/24`, шлюз `10.0.2.2`, DNS `10.0.2.3`. Поверх
 //! транспорта работают `ping`, DNS и браузер Perfbrowse.
 
+pub(crate) mod dhcp;
 pub(crate) mod dns;
 pub(crate) mod tcp;
 pub(crate) mod udp;
@@ -13,11 +15,37 @@ use crate::drivers::net::rtl8139;
 use crate::timer;
 use crate::vga;
 
-/// Наш адрес и параметры сети по умолчанию (user-mode network QEMU).
-pub const IP: [u8; 4] = [10, 0, 2, 15];
-const NETMASK: [u8; 4] = [255, 255, 255, 0];
-const GATEWAY: [u8; 4] = [10, 0, 2, 2];
-const DNS: [u8; 4] = [10, 0, 2, 3];
+/// Статическая конфигурация по умолчанию (user-mode network QEMU).
+/// Используется, только если DHCP не ответил.
+const DEFAULT_IP: [u8; 4] = [10, 0, 2, 15];
+const DEFAULT_NETMASK: [u8; 4] = [255, 255, 255, 0];
+const DEFAULT_GATEWAY: [u8; 4] = [10, 0, 2, 2];
+const DEFAULT_DNS: [u8; 4] = [10, 0, 2, 3];
+
+static mut ADDRESS: [u8; 4] = DEFAULT_IP;
+static mut NETMASK: [u8; 4] = DEFAULT_NETMASK;
+static mut GATEWAY: [u8; 4] = DEFAULT_GATEWAY;
+static mut DNS_SERVER: [u8; 4] = DEFAULT_DNS;
+
+/// Текущий IPv4-адрес.
+pub fn ip() -> [u8; 4] {
+    unsafe { ADDRESS }
+}
+
+/// Текущая маска подсети.
+pub fn netmask() -> [u8; 4] {
+    unsafe { NETMASK }
+}
+
+/// Текущий шлюз по умолчанию.
+pub fn gateway() -> [u8; 4] {
+    unsafe { GATEWAY }
+}
+
+/// Текущий DNS-сервер.
+pub fn dns_server() -> [u8; 4] {
+    unsafe { DNS_SERVER }
+}
 
 const BROADCAST_MAC: [u8; 6] = [0xFF; 6];
 
@@ -69,12 +97,26 @@ static mut NEXT_ID: u16 = 0x5000;
 static mut PING_ID: u16 = 0;
 static mut LAST_REPLY: PingReply = PingReply::EMPTY;
 
-/// Инициализирует сетевую карту.
+/// Инициализирует сетевую карту и получает конфигурацию по DHCP.
 pub fn init() -> bool {
     let ok = rtl8139::init();
 
     unsafe {
         READY = ok;
+    }
+
+    if ok {
+        if let Some(config) = dhcp::configure() {
+            unsafe {
+                ADDRESS = config.address;
+                NETMASK = config.netmask;
+                GATEWAY = config.gateway;
+
+                if config.dns != [0; 4] {
+                    DNS_SERVER = config.dns;
+                }
+            }
+        }
     }
 
     ok
@@ -167,7 +209,7 @@ fn send_arp_request(target: [u8; 4]) {
     put_u16(&mut frame, 20, 1);
 
     frame[22..28].copy_from_slice(&mac);
-    frame[28..32].copy_from_slice(&IP);
+    frame[28..32].copy_from_slice(&ip());
     // MAC получателя пока неизвестен — нули.
     frame[38..42].copy_from_slice(&target);
 
@@ -189,7 +231,7 @@ fn send_arp_reply(target_mac: [u8; 6], target_ip: [u8; 4]) {
     put_u16(&mut frame, 20, 2);
 
     frame[22..28].copy_from_slice(&mac);
-    frame[28..32].copy_from_slice(&IP);
+    frame[28..32].copy_from_slice(&ip());
     frame[32..38].copy_from_slice(&target_mac);
     frame[38..42].copy_from_slice(&target_ip);
 
@@ -212,7 +254,7 @@ fn handle_arp(frame: &[u8]) {
 
     if operation == 2 {
         arp_store(sender_ip, sender_mac);
-    } else if operation == 1 && target_ip == IP {
+    } else if operation == 1 && target_ip == ip() {
         send_arp_reply(sender_mac, sender_ip);
     }
 }
@@ -259,7 +301,11 @@ fn handle_ipv4(frame: &[u8]) {
     let mut destination = [0u8; 4];
     destination.copy_from_slice(&frame[30..34]);
 
-    if destination != IP {
+    // Во время DHCP у нас ещё нет адреса, а ответы приходят на
+    // широковещательный адрес (или на предлагаемый) — принимаем их.
+    let broadcast = destination == [255, 255, 255, 255];
+
+    if destination != ip() && !broadcast && !dhcp::active() {
         return;
     }
 
@@ -344,10 +390,12 @@ fn arp_resolve(ip: [u8; 4]) -> Option<[u8; 6]> {
 
 /// Проверяет, лежит ли адрес в нашей подсети.
 fn in_subnet(address: [u8; 4]) -> bool {
+    let mask = netmask();
+    let local = ip();
     let mut index = 0usize;
 
     while index < 4 {
-        if address[index] & NETMASK[index] != IP[index] & NETMASK[index] {
+        if address[index] & mask[index] != local[index] & mask[index] {
             return false;
         }
 
@@ -370,7 +418,7 @@ fn send_ipv4(destination: [u8; 4], protocol: u8, payload: &[u8]) -> bool {
     let next_hop = if in_subnet(destination) {
         destination
     } else {
-        GATEWAY
+        gateway()
     };
 
     let Some(destination_mac) = arp_resolve(next_hop) else {
@@ -401,7 +449,7 @@ fn send_ipv4(destination: [u8; 4], protocol: u8, payload: &[u8]) -> bool {
     frame[22] = 64;
     frame[23] = protocol;
     put_u16(&mut frame, 24, 0);
-    frame[26..30].copy_from_slice(&IP);
+    frame[26..30].copy_from_slice(&ip());
     frame[30..34].copy_from_slice(&destination);
 
     let sum = checksum(&frame[14..34]);
@@ -410,6 +458,47 @@ fn send_ipv4(destination: [u8; 4], protocol: u8, payload: &[u8]) -> bool {
     frame[34..34 + payload.len()].copy_from_slice(payload);
 
     rtl8139::send(&frame[..34 + payload.len()])
+}
+
+/// Отправляет BOOTP/DHCP-датаграмму широковещательно с адреса
+/// `0.0.0.0`. ARP не используется: кадр уходит на `FF:FF:...`.
+pub(crate) fn send_bootp(body: &[u8]) -> bool {
+    if body.len() > 1472 {
+        return false;
+    }
+
+    let source_mac = rtl8139::mac();
+    let mut frame = [0u8; MAX_FRAME];
+
+    frame[0..6].copy_from_slice(&BROADCAST_MAC);
+    frame[6..12].copy_from_slice(&source_mac);
+    put_u16(&mut frame, 12, ETHERTYPE_IPV4);
+
+    let udp_length = 8 + body.len();
+    let total = 20 + udp_length;
+
+    frame[14] = 0x45;
+    frame[15] = 0;
+    put_u16(&mut frame, 16, total as u16);
+    put_u16(&mut frame, 18, 0);
+    put_u16(&mut frame, 20, 0);
+    frame[22] = 64;
+    frame[23] = 17; // UDP
+    put_u16(&mut frame, 24, 0);
+    // Источник 0.0.0.0, получатель 255.255.255.255.
+    frame[26..30].copy_from_slice(&[0; 4]);
+    frame[30..34].copy_from_slice(&[255; 4]);
+
+    let sum = checksum(&frame[14..34]);
+    put_u16(&mut frame, 24, sum);
+
+    put_u16(&mut frame, 34, dhcp::CLIENT_PORT);
+    put_u16(&mut frame, 36, dhcp::SERVER_PORT);
+    put_u16(&mut frame, 38, udp_length as u16);
+    put_u16(&mut frame, 40, 0);
+    frame[42..42 + body.len()].copy_from_slice(body);
+
+    rtl8139::send(&frame[..34 + udp_length])
 }
 
 pub(crate) fn parse_ipv4(text: &[u8]) -> Option<[u8; 4]> {
@@ -539,22 +628,36 @@ pub fn print_info(start_row: usize) -> usize {
     line = [b' '; 80];
     len = 0;
     push_bytes(&mut line, &mut len, b"IP: ");
-    push_ip(&mut line, &mut len, IP);
-    push_bytes(&mut line, &mut len, b"/24");
+    push_ip(&mut line, &mut len, ip());
+    push_bytes(&mut line, &mut len, b"/");
+    push_dec(
+        &mut line,
+        &mut len,
+        dhcp::mask_bits(netmask()) as usize,
+    );
+    push_bytes(
+        &mut line,
+        &mut len,
+        if dhcp::configured() {
+            b" (DHCP)"
+        } else {
+            b" (static)"
+        },
+    );
     vga::print_at(row, 0, &line[..len]);
     row += 1;
 
     line = [b' '; 80];
     len = 0;
     push_bytes(&mut line, &mut len, b"Gateway: ");
-    push_ip(&mut line, &mut len, GATEWAY);
+    push_ip(&mut line, &mut len, gateway());
     vga::print_at(row, 0, &line[..len]);
     row += 1;
 
     line = [b' '; 80];
     len = 0;
     push_bytes(&mut line, &mut len, b"DNS: ");
-    push_ip(&mut line, &mut len, DNS);
+    push_ip(&mut line, &mut len, dns_server());
     vga::print_at(row, 0, &line[..len]);
     row += 1;
 

@@ -110,6 +110,13 @@ fn ensure_calibrated() {
     }
 }
 
+/// Текущая калиброванная частота TSC.
+pub fn frequency() -> u64 {
+    ensure_calibrated();
+
+    unsafe { TICKS_PER_SECOND }.max(1)
+}
+
 /// Выполняет калибровку заранее, чтобы первый вызов не тормозил.
 pub fn init() {
     ensure_calibrated();
