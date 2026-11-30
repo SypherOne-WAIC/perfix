@@ -144,6 +144,22 @@ impl<'a> Extractor<'a> {
         }
 
         let path = self.entry_path()?;
+
+        // `tar czf pkg.tar.gz .` кладёт первой запись `./`. Это просто
+        // корень архива: пропускаем его, иначе normalize вернёт пустой путь.
+        if paths::is_root(&path) {
+            self.reset_metadata();
+            self.remaining = size;
+            self.padding = padding(size);
+            self.state = if size == 0 {
+                State::Header
+            } else {
+                State::Data
+            };
+            self.header_len = 0;
+            return Ok(());
+        }
+
         let normalized = paths::normalize(&path)?;
         self.reset_metadata();
 

@@ -104,9 +104,41 @@ pub fn normalize(input: &[u8]) -> Result<Path, Error> {
     Ok(path)
 }
 
-const ALLOWED: [&[u8]; 8] = [
+/// Проверяет, что запись tar — это корень архива (`/`, `./`).
+///
+/// GNU tar добавляет такой каталог при упаковке через `tar ... .`.
+/// Создавать `/` не нужно, поэтому запись пропускается, а не считается
+/// пустым путём.
+pub fn is_root(input: &[u8]) -> bool {
+    let mut start = 0usize;
+
+    while start < input.len() && input[start] != 0 {
+        let mut end = start;
+
+        while end < input.len() && input[end] != 0 && input[end] != b'/' {
+            end += 1;
+        }
+
+        let component = &input[start..end];
+
+        if !component.is_empty() && component != b"." {
+            return false;
+        }
+
+        if end >= input.len() || input[end] == 0 {
+            break;
+        }
+
+        start = end + 1;
+    }
+
+    true
+}
+
+const ALLOWED: [&[u8]; 9] = [
     b"/usr",
     b"/opt",
+    b"/apps",
     b"/bin",
     b"/sbin",
     b"/lib",
