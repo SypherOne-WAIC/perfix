@@ -45,7 +45,7 @@ pub enum Edge {
 }
 
 /// Прямоугольная область экрана.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub struct Rect {
     pub x: i32,
     pub y: i32,
