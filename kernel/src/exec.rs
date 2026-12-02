@@ -163,7 +163,7 @@ pub fn uname_output(pointer: u32) -> i32 {
         b"Linux",
         b"perfix",
         b"6.1.0",
-        b"Perfix 0.3.3",
+        b"Perfix 0.3.4",
         b"i686",
         b"(none)",
     ];

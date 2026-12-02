@@ -947,8 +947,8 @@ struct Desktop {
 const WALLPAPER_CAPACITY: usize = 512;
 
 /// Максимальный размер окна, которое можно перетаскивать.
-const DRAG_BACKGROUND_WIDTH: usize = 768;
-const DRAG_BACKGROUND_HEIGHT: usize = 768;
+pub(crate) const DRAG_BACKGROUND_WIDTH: usize = 1024;
+pub(crate) const DRAG_BACKGROUND_HEIGHT: usize = 768;
 const DRAG_BACKGROUND_AREA: usize = DRAG_BACKGROUND_WIDTH * DRAG_BACKGROUND_HEIGHT;
 
 /// Фон под перетаскиваемым окном.
@@ -957,7 +957,7 @@ const DRAG_BACKGROUND_AREA: usize = DRAG_BACKGROUND_WIDTH * DRAG_BACKGROUND_HEIG
 /// стеке, а несколько мегабайт фона туда класть нельзя.
 static mut DRAG_BACKGROUND: [u32; DRAG_BACKGROUND_AREA] = [0; DRAG_BACKGROUND_AREA];
 
-fn drag_background() -> &'static mut [u32] {
+pub(crate) fn drag_background() -> &'static mut [u32] {
     let background = core::ptr::addr_of_mut!(DRAG_BACKGROUND);
 
     unsafe { &mut (&mut *background)[..] }
@@ -1001,7 +1001,7 @@ fn difference_rects(a: window::Rect, b: window::Rect) -> [Option<window::Rect>; 
 }
 
 /// Возвращает часть сохранённого фона на экран.
-fn write_drag_strip(
+pub(crate) fn write_drag_strip(
     platform: &mut dyn Platform,
     buffer: &[u32],
     origin: window::Rect,
@@ -1018,7 +1018,7 @@ fn write_drag_strip(
 }
 
 /// Снимает с экрана часть фона в буфер, выровненный по `origin`.
-fn read_drag_strip(
+pub(crate) fn read_drag_strip(
     platform: &mut dyn Platform,
     buffer: &mut [u32],
     origin: window::Rect,
@@ -1255,8 +1255,20 @@ impl Desktop {
             self.screen_width,
             self.screen_height,
         );
+        self.paint_sdk_below(platform);
         self.paint_windows(platform);
         self.paint_chrome(platform);
+    }
+
+    /// Рисует окно стороннего приложения под окнами рабочего стола.
+    ///
+    /// Пока приложение в фокусе, его окно рисует сама SDK-сессия. Когда
+    /// фокус уходит на рабочий стол, окно остаётся видимым, но уходит
+    /// на задний план.
+    fn paint_sdk_below(&self, platform: &mut dyn Platform) {
+        if sdk::active() && !sdk::focused() {
+            sdk::paint_unfocused(platform);
+        }
     }
 
     /// Перерисовка всех открытых окон в порядке наложения.
@@ -1337,6 +1349,7 @@ impl Desktop {
                 // Первый шаг: под окном ещё нет снимка фона. Восстанавливаем
                 // его один раз, перерисовав всё, что находится ниже окна.
                 self.paint_background(platform, old.x, old.y, old.width, old.height);
+                self.paint_sdk_below(platform);
                 self.paint_windows_except(platform, app);
                 self.paint_chrome(platform);
 
@@ -1378,6 +1391,7 @@ impl Desktop {
         // Старое место окна очищаем и заново рисуем всё, что под ним:
         // рабочий стол здесь однотонный, поэтому достаточно заливки.
         self.paint_background(platform, old.x, old.y, old.width, old.height);
+        self.paint_sdk_below(platform);
         self.paint_windows_except(platform, app);
         self.paint_chrome(platform);
 
@@ -1558,9 +1572,15 @@ impl Desktop {
 
     /// Запускает стороннее приложение в его окне.
     ///
-    /// Программа выполняется синхронно: пока она работает, рабочий стол
-    /// ждёт её завершения (архитектура Perfix не имеет планировщика).
+    /// Программа выполняется синхронно, но её `poll` возвращает управление
+    /// рабочему столу, пока окно приложения не в фокусе, поэтому остальные
+    /// окна и док остаются интерактивными.
     fn launch_external(&mut self, platform: &mut dyn Platform, index: usize) -> Repaint {
+        // Одновременно работает только одна SDK-сессия.
+        if sdk::active() {
+            return Repaint::None;
+        }
+
         if index >= self.external.count() || self.external_running[index] {
             return Repaint::None;
         }
@@ -2175,7 +2195,17 @@ impl Desktop {
                     } else if index < self.dock.apps {
                         // Стороннее приложение из манифеста.
                         let external = index - self.dock.builtin;
-                        return self.launch_external(platform, external).max(Repaint::Windows);
+
+                        // Сессия могла быть запущена из терминала, а не из
+                        // дока: в этом случае external_running ещё false,
+                        // но окно приложения уже существует.
+                        if sdk::active() || self.external_running[external] {
+                            sdk::request_focus();
+                        } else {
+                            return self
+                                .launch_external(platform, external)
+                                .max(Repaint::Windows);
+                        }
                     } else if index == self.dock.apps {
                         if !platform.shutdown() {
                             self.terminal.push_line(locale::tr(locale::Text::TermShutdownFailed));
@@ -2220,11 +2250,29 @@ impl Desktop {
                     // Встроенное приложение: показать окно.
                     self.open_app(App::ALL[index - 1]);
                 } else {
-                    // Стороннее приложение: запустить его ELF-файл.
+                    // Стороннее приложение: запустить его ELF-файл или
+                    // вернуть фокус уже работающему.
                     let external = index - 1 - self.dock.builtin;
-                    return self.launch_external(platform, external).max(Repaint::Windows);
+
+                    if sdk::active() || self.external_running[external] {
+                        sdk::request_focus();
+                    } else {
+                        return self
+                            .launch_external(platform, external)
+                            .max(Repaint::Windows);
+                    }
                 }
 
+                return repaint.max(Repaint::Windows);
+            }
+
+            // 2.5. Видимое окно работающего SDK-приложения.
+            if sdk::active()
+                && !sdk::focused()
+                && sdk::window_contains(mouse.x, mouse.y)
+                && self.window_at(mouse.x, mouse.y).is_none()
+            {
+                sdk::request_focus();
                 return repaint.max(Repaint::Windows);
             }
 
@@ -2659,6 +2707,101 @@ impl Desktop {
 
         repaint
     }
+
+    /// Один шаг цикла рабочего стола.
+    ///
+    /// Используется и основным циклом, и SDK-сессией: пока стороннее
+    /// приложение не в фокусе, оно крутит этот шаг вместо ожидания,
+    /// поэтому окна и док остаются живыми.
+    fn pump(&mut self, platform: &mut dyn Platform) -> bool {
+        let mut repaint = Repaint::None;
+
+        while let Some(key) = platform.read_key() {
+            match self.handle_key(platform, key) {
+                KeyOutcome::Ignore => {}
+                KeyOutcome::Redraw => {
+                    self.dirty_app = Some(self.focus);
+                    repaint = repaint.max(Repaint::Window);
+                }
+                KeyOutcome::Windows => repaint = repaint.max(Repaint::Windows),
+                KeyOutcome::Fullscreen => repaint = Repaint::Full,
+                KeyOutcome::Quit => {
+                    self.quit_requested = true;
+                    break;
+                }
+            }
+        }
+
+        if self.quit_requested {
+            return true;
+        }
+
+        let mouse = platform.mouse();
+        repaint = repaint.max(self.handle_mouse(platform, mouse));
+        repaint = repaint.max(self.tick(platform));
+        repaint = repaint.max(self.refresh_clock(platform));
+
+        // Пока окно SDK видимо, но не в фокусе, оно лежит под окнами
+        // рабочего стола. Любая перерисовка окон должна заново нарисовать
+        // и его, иначе на экране останутся дыры.
+        if sdk::activation_pending() {
+            repaint = Repaint::Full;
+        } else if sdk::active()
+            && !sdk::focused()
+            && repaint >= Repaint::Window
+        {
+            repaint = Repaint::Full;
+        }
+
+        self.apply(platform, repaint);
+
+        // Рабочий стол уже нарисован без окна SDK: снимаем фон под ним
+        // и передаём фокус приложению.
+        if sdk::activation_pending() {
+            self.cursor.erase(platform);
+            sdk::activate(platform);
+        }
+
+        if repaint == Repaint::None {
+            platform.idle();
+        }
+
+        false
+    }
+}
+
+/// Активный рабочий стол, которому SDK-сессия отдаёт управление.
+static mut ACTIVE_DESKTOP: *mut Desktop = core::ptr::null_mut();
+
+/// Выполняет один шаг рабочего стола из SDK-сессии.
+pub(crate) fn pump_desktop(platform: &mut dyn Platform) {
+    unsafe {
+        let desktop = ACTIVE_DESKTOP;
+
+        if !desktop.is_null() {
+            let _ = (&mut *desktop).pump(platform);
+        }
+    }
+}
+
+/// Синхронизирует состояние кнопок мыши перед передачей ввода столу.
+pub(crate) fn sync_desktop_mouse(mouse: Mouse) {
+    unsafe {
+        let desktop = ACTIVE_DESKTOP;
+
+        if !desktop.is_null() {
+            (*desktop).last_mouse = mouse;
+        }
+    }
+}
+
+/// Просил ли рабочий стол завершить работу.
+pub(crate) fn desktop_quit_requested() -> bool {
+    unsafe {
+        let desktop = ACTIVE_DESKTOP;
+
+        !desktop.is_null() && (*desktop).quit_requested
+    }
 }
 
 /// Переводит прямоугольник дока в общий прямоугольник экрана.
@@ -2812,41 +2955,19 @@ pub fn run(platform: &mut dyn Platform) -> ExitReason {
     desktop.cursor.draw(platform);
     platform.present();
 
+    unsafe {
+        ACTIVE_DESKTOP = &mut desktop as *mut Desktop;
+    }
+
     loop {
-        let mut repaint = Repaint::None;
-
-        while let Some(key) = platform.read_key() {
-            match desktop.handle_key(platform, key) {
-                KeyOutcome::Ignore => {}
-                KeyOutcome::Redraw => {
-                    // Ввод и шаги игр меняют только активное окно.
-                    desktop.dirty_app = Some(desktop.focus);
-                    repaint = repaint.max(Repaint::Window);
-                }
-                KeyOutcome::Windows => repaint = repaint.max(Repaint::Windows),
-                KeyOutcome::Fullscreen => repaint = Repaint::Full,
-                KeyOutcome::Quit => {
-                    desktop.cursor.erase(platform);
-                    return ExitReason::Quit;
-                }
-            }
-        }
-
-        let mouse = platform.mouse();
-        repaint = repaint.max(desktop.handle_mouse(platform, mouse));
-        repaint = repaint.max(desktop.tick(platform));
-        repaint = repaint.max(desktop.refresh_clock(platform));
-
-        desktop.apply(platform, repaint);
-
-        // Пункт "Exit to shell" в меню лончера.
-        if desktop.quit_requested {
+        if desktop.pump(platform) {
             desktop.cursor.erase(platform);
-            return ExitReason::Quit;
-        }
 
-        if repaint == Repaint::None {
-            platform.idle();
+            unsafe {
+                ACTIVE_DESKTOP = core::ptr::null_mut();
+            }
+
+            return ExitReason::Quit;
         }
     }
 }
