@@ -7,7 +7,7 @@
 //!
 //! Проверяется тест-векторами (tools/crypto-check) и реальными сайтами.
 
-use super::bignum::{add, cmp, from_be_bytes, sub, Montgomery};
+use super::bignum::{add, cmp, from_be_bytes, sub, to_be_bytes, Montgomery};
 use super::sha256::sha256;
 use core::cmp::Ordering;
 
@@ -42,6 +42,14 @@ const GY: Scalar = [
     0x2BCE_3357_6B31_5ECE,
     0x8EE7_EB4A_7C0F_9E16,
     0x4FE3_42E2_FE1A_7F9B,
+];
+
+/// Свободный коэффициент кривой b.
+const B: Scalar = [
+    0x3BCE_3C3E_27D2_604B,
+    0x651D_06B0_CC53_B0F6,
+    0xB3EB_BD55_7698_86BC,
+    0x5AC6_35D8_AA3A_93E7,
 ];
 
 /// Точка в якобиевых координатах; координаты — в форме Монтгомери.
@@ -272,6 +280,19 @@ impl Curve {
         }
     }
 
+    /// Проверяет, лежит ли точка (в форме Монтгомери) на кривой.
+    fn on_curve(&self, x: &Scalar, y: &Scalar) -> bool {
+        let three_x = self.times3(x);
+        let x_squared = self.mul_field(x, x);
+        let x_cubed = self.mul_field(&x_squared, x);
+        let right = self.add_field(
+            &self.sub_field(&x_cubed, &three_x),
+            &self.to_field(&B),
+        );
+
+        self.mul_field(y, y) == right
+    }
+
     /// Умножение точки на скаляр (двойное с прибавлением).
     fn multiply(&self, scalar: &Scalar, point: &Point) -> Point {
         let mut result = Point::INFINITY;
@@ -466,4 +487,78 @@ pub fn verify(public_key: &[u8], signature: &[u8], digest: &[u8; 32]) -> bool {
 /// Проверяет подпись ECDSA P-256/SHA-256 по сообщению.
 pub fn verify_sha256(public_key: &[u8], signature: &[u8], message: &[u8]) -> bool {
     verify(public_key, signature, &sha256(message))
+}
+
+/// Умножает базовую точку на скаляр и возвращает открытый ключ
+/// в несжатом виде: `0x04 || X || Y`.
+pub fn public_key(private: &[u8; 32]) -> Option<[u8; 65]> {
+    let curve = Curve::new()?;
+    let scalar = curve.reduce_mod_order(&Curve::scalar_from_bytes(private));
+
+    if is_zero(&scalar) {
+        return None;
+    }
+
+    let one = [1u64, 0, 0, 0];
+    let base = Point {
+        x: curve.to_field(&GX),
+        y: curve.to_field(&GY),
+        z: curve.to_field(&one),
+        infinity: false,
+    };
+
+    let point = curve.normalize(&curve.multiply(&scalar, &base))?;
+    let x = curve.from_field(&point.x);
+    let y = curve.from_field(&point.y);
+
+    let mut out = [0u8; 65];
+    out[0] = 0x04;
+    to_be_bytes(&x, &mut out[1..33]);
+    to_be_bytes(&y, &mut out[33..65]);
+    Some(out)
+}
+
+/// Вычисляет общий секрет ECDH P-256.
+///
+/// `peer` — несжатая точка сервера (`0x04 || X || Y`), результат — X-координата.
+/// Точка проверяется на принадлежность кривой, чтобы исключить атаки на
+/// недопустимых точках.
+pub fn ecdh(private: &[u8; 32], peer: &[u8]) -> Option<[u8; 32]> {
+    if peer.len() != 65 || peer[0] != 0x04 {
+        return None;
+    }
+
+    let curve = Curve::new()?;
+    let scalar = curve.reduce_mod_order(&Curve::scalar_from_bytes(private));
+
+    if is_zero(&scalar) {
+        return None;
+    }
+
+    let mut x_bytes = [0u8; 32];
+    let mut y_bytes = [0u8; 32];
+    x_bytes.copy_from_slice(&peer[1..33]);
+    y_bytes.copy_from_slice(&peer[33..65]);
+
+    let x = curve.to_field(&Curve::scalar_from_bytes(&x_bytes));
+    let y = curve.to_field(&Curve::scalar_from_bytes(&y_bytes));
+
+    if !curve.on_curve(&x, &y) {
+        return None;
+    }
+
+    let one = [1u64, 0, 0, 0];
+    let public = Point {
+        x,
+        y,
+        z: curve.to_field(&one),
+        infinity: false,
+    };
+
+    let shared = curve.normalize(&curve.multiply(&scalar, &public))?;
+    let value = curve.from_field(&shared.x);
+
+    let mut out = [0u8; 32];
+    to_be_bytes(&value, &mut out);
+    Some(out)
 }

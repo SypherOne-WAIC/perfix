@@ -290,6 +290,124 @@ pub const fn encode<const N: usize>(text: &str) -> [u8; N] {
     output
 }
 
+/// Переводит UTF-8-текст в CP866 для шрифта оболочки.
+///
+/// Используется для сетевых сообщений (например, IRC), которые приходят
+/// в UTF-8. Неизвестные символы заменяются вопросительным знаком.
+pub fn utf8_to_cp866(text: &[u8], out: &mut [u8]) -> usize {
+    let mut index = 0usize;
+    let mut length = 0usize;
+
+    while index < text.len() && length < out.len() {
+        let width = utf8_width(text[index]).min(text.len() - index);
+        let (code, _) = decode_bytes(text, index);
+        out[length] = glyph_for(code);
+        length += 1;
+        index += width;
+    }
+
+    length
+}
+
+/// Переводит текст из CP866 в UTF-8 для отправки в сеть.
+pub fn cp866_to_utf8(text: &[u8], out: &mut [u8]) -> usize {
+    let mut length = 0usize;
+
+    for &byte in text {
+        let code = unicode_for_glyph(byte);
+        length = push_utf8(out, length, code);
+
+        if length >= out.len() {
+            break;
+        }
+    }
+
+    length
+}
+
+/// Декодирует UTF-8 из байтового среза.
+fn decode_bytes(text: &[u8], index: usize) -> (u32, usize) {
+    let first = text[index];
+
+    if first < 0x80 {
+        return (first as u32, 1);
+    }
+
+    if first < 0xe0 && index + 1 < text.len() {
+        return (
+            (((first & 0x1f) as u32) << 6) | ((text[index + 1] & 0x3f) as u32),
+            2,
+        );
+    }
+
+    if first < 0xf0 && index + 2 < text.len() {
+        return (
+            (((first & 0x0f) as u32) << 12)
+                | (((text[index + 1] & 0x3f) as u32) << 6)
+                | ((text[index + 2] & 0x3f) as u32),
+            3,
+        );
+    }
+
+    if index + 3 < text.len() {
+        return (
+            (((first & 0x07) as u32) << 18)
+                | (((text[index + 1] & 0x3f) as u32) << 12)
+                | (((text[index + 2] & 0x3f) as u32) << 6)
+                | ((text[index + 3] & 0x3f) as u32),
+            4,
+        );
+    }
+
+    (CP866_UNKNOWN as u32, 1)
+}
+
+/// Unicode-символ для байта CP866 (обратное [`glyph_for`]).
+fn unicode_for_glyph(byte: u8) -> u32 {
+    match byte {
+        0x00..=0x7f => byte as u32,
+        0x80..=0x9f => 0x410 + (byte - 0x80) as u32,
+        0xa0..=0xaf => 0x430 + (byte - 0xa0) as u32,
+        0xe0..=0xef => 0x440 + (byte - 0xe0) as u32,
+        0xf0 => 0x401, // Ё
+        0xf1 => 0x451, // ё
+        0xf2 => 0x404, // Є
+        0xf3 => 0x454, // є
+        0xf4 => 0x407, // Ї
+        0xf5 => 0x457, // ї
+        0xf6 => 0x40e, // Ў
+        0xf7 => 0x45e, // ў
+        CP866_BELARUSIAN_I => 0x406,
+        CP866_BELARUSIAN_LOWER_I => 0x456,
+        _ => CP866_UNKNOWN as u32,
+    }
+}
+
+/// Дописывает Unicode-символ в UTF-8 и возвращает новую длину.
+fn push_utf8(buffer: &mut [u8], length: usize, code: u32) -> usize {
+    let mut length = length;
+
+    let write = |buffer: &mut [u8], length: &mut usize, byte: u8| {
+        if *length < buffer.len() {
+            buffer[*length] = byte;
+            *length += 1;
+        }
+    };
+
+    if code < 0x80 {
+        write(buffer, &mut length, code as u8);
+    } else if code < 0x800 {
+        write(buffer, &mut length, 0xc0 | (code >> 6) as u8);
+        write(buffer, &mut length, 0x80 | (code & 0x3f) as u8);
+    } else {
+        write(buffer, &mut length, 0xe0 | (code >> 12) as u8);
+        write(buffer, &mut length, 0x80 | ((code >> 6) & 0x3f) as u8);
+        write(buffer, &mut length, 0x80 | (code & 0x3f) as u8);
+    }
+
+    length
+}
+
 /// Строковый литерал в CP866.
 macro_rules! loc {
     ($text:literal) => {{
@@ -326,6 +444,30 @@ messages! {
     AppSnake { en: "Snake", ru: "Змейка", be: "Змейка" },
     AppEditor { en: "Editor", ru: "Редактор", be: "Рэдактар" },
     AppMusic { en: "PMusic", ru: "PMusic", be: "PMusic" },
+    AppIrc { en: "pIRC", ru: "pIRC", be: "pIRC" },
+    IrcTitle { en: "pIRC - Internet Relay Chat", ru: "pIRC — интернет-чат IRC", be: "pIRC — інтэрнэт-чат IRC" },
+    IrcNick { en: "Nickname", ru: "Ник", be: "Нік" },
+    IrcChannel { en: "Channel", ru: "Канал", be: "Канал" },
+    IrcHost { en: "Host", ru: "Хост", be: "Хост" },
+    IrcPort { en: "Port", ru: "Порт", be: "Порт" },
+    IrcTls { en: "Use TLS (ircs)", ru: "Использовать TLS (ircs)", be: "Выкарыстоўваць TLS (ircs)" },
+    IrcAllowExpired { en: "Allow expired certificate", ru: "Разрешить просроченный сертификат", be: "Дазволіць пратэрмінаваны сертыфікат" },
+    IrcExpiredWarning { en: "! Certificate dates are not checked", ru: "! Срок сертификата не проверяется", be: "! Тэрмін сертыфіката не правяраецца" },
+    IrcCustom { en: "Custom server", ru: "Свой сервер", be: "Свой сервер" },
+    IrcConnect { en: "Connect", ru: "Подключиться", be: "Падключыцца" },
+    IrcSetupHint { en: "Tab - next field, Up/Down - server, Enter - connect", ru: "Tab — следующее поле, Вверх/Вниз — сервер, Enter — подключиться", be: "Tab — наступнае поле, Уверх/Уніз — сервер, Enter — падключыцца" },
+    IrcChatHint { en: "Enter - send, Esc - disconnect, PgUp/PgDn - scroll", ru: "Enter — отправить, Esc — отключиться, PgUp/PgDn — прокрутка", be: "Enter — адправіць, Esc — адключыцца, PgUp/PgDn — пракрутка" },
+    IrcConnecting { en: "Connecting...", ru: "Подключение...", be: "Падключэнне..." },
+    IrcConnected { en: "Connected", ru: "Подключено", be: "Падключана" },
+    IrcDisconnected { en: "Disconnected", ru: "Отключено", be: "Адключана" },
+    IrcNoNetwork { en: "No network device", ru: "Нет сетевого устройства", be: "Няма сеткавага прыстасавання" },
+    IrcCannotResolve { en: "Cannot resolve host", ru: "Не удалось разрешить хост", be: "Не ўдалося вырашыць хост" },
+    IrcCannotConnect { en: "Cannot connect", ru: "Не удалось подключиться", be: "Не ўдалося падключыцца" },
+    IrcNickInUse { en: "Nickname is already in use", ru: "Ник уже занят", be: "Нік ужо заняты" },
+    IrcClosed { en: "Connection closed by server", ru: "Сервер закрыл соединение", be: "Сервер зачыніў злучэнне" },
+    IrcSendFailed { en: "Send failed", ru: "Не удалось отправить", be: "Не ўдалося адправіць" },
+    IrcUnknownCommand { en: "Unknown command", ru: "Неизвестная команда", be: "Невядомая каманда" },
+    IrcUsers { en: "Users", ru: "Пользователи", be: "Карыстальнікі" },
     MusicTitle { en: "PMusic - MP3 on the PC Speaker", ru: "PMusic — MP3 на PC Speaker", be: "PMusic — MP3 на PC Speaker" },
     MusicSubtitle { en: "Monophonic: the melody line is played, not the full mix.", ru: "Монофония: звучит мелодическая линия, а не весь микс.", be: "Манафония: гучыць меладычная лінія, а не ўвесь мікс." },
     MusicHint { en: "Up/Down select, Enter play, Space pause, S stop, R refresh", ru: "Вверх/Вниз выбор, Enter играть, Пробел пауза, S стоп, R обновить", be: "Уверх/Уніз выбар, Enter іграць, Прабел пауза, S стоп, R абнавіць" },

@@ -494,6 +494,20 @@ fn valid_now(certificate: &Certificate<'_>) -> bool {
 /// `message` — сообщение рукопожатия целиком, включая 4-байтовый заголовок.
 /// Сообщения об ошибках называют этап проверки: так их видно в консоли.
 pub fn verify(message: &[u8], host: &[u8]) -> Result<(), &'static [u8]> {
+    verify_with_policy(message, host, false)
+}
+
+/// То же, что [`verify`], но позволяет отключить проверку дат.
+///
+/// `allow_expired` ослабляет только сроки действия; подписи, имя узла и
+/// доверие к корневому CA по-прежнему проверяются. Так pIRC может
+/// подключиться к серверу с просроченным сертификатом по явному выбору
+/// пользователя.
+pub fn verify_with_policy(
+    message: &[u8],
+    host: &[u8],
+    allow_expired: bool,
+) -> Result<(), &'static [u8]> {
     if message.len() < 8 {
         return Err(b"tls: cert: short message");
     }
@@ -555,7 +569,7 @@ pub fn verify(message: &[u8], host: &[u8]) -> Result<(), &'static [u8]> {
         return Err(b"tls: cert: cannot parse leaf");
     };
 
-    if !valid_now(&leaf) {
+    if !allow_expired && !valid_now(&leaf) {
         return Err(b"tls: cert: expired or not yet valid");
     }
 
@@ -610,7 +624,7 @@ pub fn verify(message: &[u8], host: &[u8]) -> Result<(), &'static [u8]> {
             return Err(b"tls: cert: cannot parse issuer");
         };
 
-        if !valid_now(&issuer) {
+        if !allow_expired && !valid_now(&issuer) {
             return Err(b"tls: cert: issuer expired");
         }
 

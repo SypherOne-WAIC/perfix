@@ -29,6 +29,7 @@ pub mod installer;
 pub mod mp3;
 pub mod music;
 pub mod paint;
+pub mod pirc;
 pub mod preferences;
 pub mod pview;
 pub mod sdk;
@@ -49,6 +50,7 @@ pub enum App {
     Snake,
     Editor,
     Music,
+    Irc,
     Preferences,
     Installer,
 }
@@ -58,7 +60,7 @@ impl App {
     ///
     /// Установщик всегда последний: на установленной системе он скрывается
     /// простым уменьшением количества видимых приложений на единицу.
-    pub const ALL: [App; 11] = [
+    pub const ALL: [App; 12] = [
         App::Terminal,
         App::Browser,
         App::Files,
@@ -68,6 +70,7 @@ impl App {
         App::Snake,
         App::Editor,
         App::Music,
+        App::Irc,
         App::Preferences,
         App::Installer,
     ];
@@ -84,8 +87,9 @@ impl App {
             App::Snake => 6,
             App::Editor => 7,
             App::Music => 8,
-            App::Preferences => 9,
-            App::Installer => 10,
+            App::Irc => 9,
+            App::Preferences => 10,
+            App::Installer => 11,
         }
     }
 
@@ -103,6 +107,7 @@ impl App {
             App::Snake => tr(Text::AppSnake),
             App::Editor => tr(Text::AppEditor),
             App::Music => tr(Text::AppMusic),
+            App::Irc => tr(Text::AppIrc),
             App::Preferences => tr(Text::AppPreferences),
             App::Installer => tr(Text::AppInstaller),
         }
@@ -151,6 +156,10 @@ impl App {
                 music::CONTENT_WIDTH + chrome_width,
                 music::CONTENT_HEIGHT + chrome_height,
             ),
+            App::Irc => (
+                pirc::CONTENT_WIDTH + chrome_width,
+                pirc::CONTENT_HEIGHT + chrome_height,
+            ),
             App::Preferences => (
                 preferences::CONTENT_WIDTH + chrome_width,
                 preferences::CONTENT_HEIGHT + chrome_height,
@@ -185,6 +194,10 @@ impl App {
             // PMusic рисует текст и список по фиксированным координатам,
             // поэтому меньше своего содержимого окно не становится.
             App::Music => (music::CONTENT_WIDTH, music::CONTENT_HEIGHT),
+            // pIRC рассчитан на фиксированную сетку 640x440: при меньшем
+            // размере поля и строка ввода перестают помещаться, поэтому
+            // окно нельзя уменьшить ниже исходного.
+            App::Irc => (pirc::CONTENT_WIDTH, pirc::CONTENT_HEIGHT),
             App::Preferences => (520, 330),
             App::Installer => (installer::CONTENT_WIDTH, installer::CONTENT_HEIGHT),
         };
@@ -728,6 +741,79 @@ pub trait Platform {
         Err(locale::tr(locale::Text::ErrBrowserUnavailable))
     }
 
+    /// Устанавливает постоянное TCP-соединение с хостом.
+    ///
+    /// `host` — имя (разрешается через DNS) или IPv4-адрес. В отличие от
+    /// [`Platform::fetch_resource`], соединение остаётся открытым, пока
+    /// приложение не вызовет [`Platform::tcp_close`]. Ошибка — статическая
+    /// строка: `no network device`, `cannot resolve host` или
+    /// `cannot connect`.
+    fn tcp_connect(&mut self, host: &[u8], port: u16) -> Result<(), &'static [u8]> {
+        let _ = (host, port);
+        Err(b"tcp unsupported")
+    }
+
+    /// Отправляет данные в открытое TCP-соединение.
+    fn tcp_send(&mut self, data: &[u8]) -> bool {
+        let _ = data;
+        false
+    }
+
+    /// Забирает уже принятые данные из TCP-соединения.
+    ///
+    /// Возвращает количество байт; 0 означает, что данных пока нет.
+    fn tcp_receive(&mut self, out: &mut [u8]) -> usize {
+        let _ = out;
+        0
+    }
+
+    /// Закрыл ли удалённый хост соединение.
+    fn tcp_peer_closed(&mut self) -> bool {
+        false
+    }
+
+    /// Закрывает TCP-соединение.
+    fn tcp_close(&mut self) {}
+
+    /// Открывает TCP-соединение и выполняет поверх него TLS 1.3.
+    ///
+    /// `host` используется для SNI и проверки имени в сертификате. Если
+    /// `allow_expired` истинно, срок действия сертификатов не проверяется
+    /// (подпись, имя и доверие к корню остаются обязательными). После
+    /// успешного вызова обмен идёт через [`Platform::tls_send`] и
+    /// [`Platform::tls_receive`]. Ошибка — статическая строка с причиной.
+    fn tls_connect(
+        &mut self,
+        host: &[u8],
+        port: u16,
+        allow_expired: bool,
+    ) -> Result<(), &'static [u8]> {
+        let _ = (host, port, allow_expired);
+        Err(b"tls unsupported")
+    }
+
+    /// Отправляет данные в TLS-соединение.
+    fn tls_send(&mut self, data: &[u8]) -> bool {
+        let _ = data;
+        false
+    }
+
+    /// Неблокирующее чтение расшифрованных данных из TLS-соединения.
+    ///
+    /// Возвращает 0, если данных пока нет. Не должна задерживать интерфейс.
+    fn tls_receive(&mut self, out: &mut [u8]) -> usize {
+        let _ = out;
+        0
+    }
+
+    /// Закрыл ли удалённый хост TLS-соединение.
+    fn tls_peer_closed(&mut self) -> bool {
+        false
+    }
+
+    /// Закрывает TLS-соединение и лежащий под ним TCP.
+    fn tls_close(&mut self) {}
+
     /// Запускает ELF-программу и ждёт её завершения.
     ///
     /// Используется SDK сторонних приложений: ядро загружает статический
@@ -875,7 +961,7 @@ struct Desktop {
     screen_width: i32,
     screen_height: i32,
     /// Окна приложений в порядке [`App::ALL`].
-    windows: [AppWindow; 11],
+    windows: [AppWindow; 12],
     /// Сколько приложений видно в доке и меню (установщик скрывается).
     app_count: usize,
     /// Активное приложение: получает клавиатуру и рисуется поверх остальных.
@@ -889,6 +975,7 @@ struct Desktop {
     paint: paint::Paint,
     editor: editor::Editor,
     music: music::Music,
+    pirc: pirc::Pirc,
     preferences: preferences::Preferences,
     installer: installer::Installer,
     cursor: cursor::Cursor,
@@ -947,8 +1034,8 @@ struct Desktop {
 const WALLPAPER_CAPACITY: usize = 512;
 
 /// Максимальный размер окна, которое можно перетаскивать.
-const DRAG_BACKGROUND_WIDTH: usize = 768;
-const DRAG_BACKGROUND_HEIGHT: usize = 768;
+pub(crate) const DRAG_BACKGROUND_WIDTH: usize = 1024;
+pub(crate) const DRAG_BACKGROUND_HEIGHT: usize = 768;
 const DRAG_BACKGROUND_AREA: usize = DRAG_BACKGROUND_WIDTH * DRAG_BACKGROUND_HEIGHT;
 
 /// Фон под перетаскиваемым окном.
@@ -957,7 +1044,7 @@ const DRAG_BACKGROUND_AREA: usize = DRAG_BACKGROUND_WIDTH * DRAG_BACKGROUND_HEIG
 /// стеке, а несколько мегабайт фона туда класть нельзя.
 static mut DRAG_BACKGROUND: [u32; DRAG_BACKGROUND_AREA] = [0; DRAG_BACKGROUND_AREA];
 
-fn drag_background() -> &'static mut [u32] {
+pub(crate) fn drag_background() -> &'static mut [u32] {
     let background = core::ptr::addr_of_mut!(DRAG_BACKGROUND);
 
     unsafe { &mut (&mut *background)[..] }
@@ -1001,7 +1088,7 @@ fn difference_rects(a: window::Rect, b: window::Rect) -> [Option<window::Rect>; 
 }
 
 /// Возвращает часть сохранённого фона на экран.
-fn write_drag_strip(
+pub(crate) fn write_drag_strip(
     platform: &mut dyn Platform,
     buffer: &[u32],
     origin: window::Rect,
@@ -1018,7 +1105,7 @@ fn write_drag_strip(
 }
 
 /// Снимает с экрана часть фона в буфер, выровненный по `origin`.
-fn read_drag_strip(
+pub(crate) fn read_drag_strip(
     platform: &mut dyn Platform,
     buffer: &mut [u32],
     origin: window::Rect,
@@ -1103,6 +1190,7 @@ impl Desktop {
                 AppWindow::new(App::Snake, screen_width, screen_height, false),
                 AppWindow::new(App::Editor, screen_width, screen_height, false),
                 AppWindow::new(App::Music, screen_width, screen_height, false),
+                AppWindow::new(App::Irc, screen_width, screen_height, false),
                 AppWindow::new(App::Preferences, screen_width, screen_height, false),
                 AppWindow::new(App::Installer, screen_width, screen_height, false),
             ],
@@ -1117,6 +1205,7 @@ impl Desktop {
             paint: paint::Paint::new(),
             editor,
             music: music::Music::new(),
+            pirc: pirc::Pirc::new(),
             preferences: preferences::Preferences::new(),
             installer: installer::Installer::new(),
             cursor: cursor::Cursor::new(screen_width / 2, screen_height / 2),
@@ -1154,7 +1243,7 @@ impl Desktop {
     }
 
     /// Порядок отрисовки: активное окно последним (оно сверху).
-    fn draw_order(&self) -> [App; 11] {
+    fn draw_order(&self) -> [App; 12] {
         let mut order = App::ALL;
 
         let mut index = 0;
@@ -1255,8 +1344,20 @@ impl Desktop {
             self.screen_width,
             self.screen_height,
         );
+        self.paint_sdk_below(platform);
         self.paint_windows(platform);
         self.paint_chrome(platform);
+    }
+
+    /// Рисует окно стороннего приложения под окнами рабочего стола.
+    ///
+    /// Пока приложение в фокусе, его окно рисует сама SDK-сессия. Когда
+    /// фокус уходит на рабочий стол, окно остаётся видимым, но уходит
+    /// на задний план.
+    fn paint_sdk_below(&self, platform: &mut dyn Platform) {
+        if sdk::active() && !sdk::focused() {
+            sdk::paint_unfocused(platform);
+        }
     }
 
     /// Перерисовка всех открытых окон в порядке наложения.
@@ -1337,6 +1438,7 @@ impl Desktop {
                 // Первый шаг: под окном ещё нет снимка фона. Восстанавливаем
                 // его один раз, перерисовав всё, что находится ниже окна.
                 self.paint_background(platform, old.x, old.y, old.width, old.height);
+                self.paint_sdk_below(platform);
                 self.paint_windows_except(platform, app);
                 self.paint_chrome(platform);
 
@@ -1378,6 +1480,7 @@ impl Desktop {
         // Старое место окна очищаем и заново рисуем всё, что под ним:
         // рабочий стол здесь однотонный, поэтому достаточно заливки.
         self.paint_background(platform, old.x, old.y, old.width, old.height);
+        self.paint_sdk_below(platform);
         self.paint_windows_except(platform, app);
         self.paint_chrome(platform);
 
@@ -1425,6 +1528,7 @@ impl Desktop {
             App::Snake => self.snake.paint(platform, area.x, area.y),
             App::Editor => self.editor.paint(platform, area),
             App::Music => self.music.paint(platform, area),
+            App::Irc => self.pirc.paint(platform, area),
             App::Preferences => self.preferences.paint(platform, area),
             App::Installer => self.installer.paint(platform, area),
         }
@@ -1558,9 +1662,15 @@ impl Desktop {
 
     /// Запускает стороннее приложение в его окне.
     ///
-    /// Программа выполняется синхронно: пока она работает, рабочий стол
-    /// ждёт её завершения (архитектура Perfix не имеет планировщика).
+    /// Программа выполняется синхронно, но её `poll` возвращает управление
+    /// рабочему столу, пока окно приложения не в фокусе, поэтому остальные
+    /// окна и док остаются интерактивными.
     fn launch_external(&mut self, platform: &mut dyn Platform, index: usize) -> Repaint {
+        // Одновременно работает только одна SDK-сессия.
+        if sdk::active() {
+            return Repaint::None;
+        }
+
         if index >= self.external.count() || self.external_running[index] {
             return Repaint::None;
         }
@@ -1712,6 +1822,13 @@ impl Desktop {
             },
             App::Music => {
                 if self.music.handle_key(platform, key) {
+                    KeyOutcome::Redraw
+                } else {
+                    KeyOutcome::Ignore
+                }
+            }
+            App::Irc => {
+                if self.pirc.handle_key(platform, key) {
                     KeyOutcome::Redraw
                 } else {
                     KeyOutcome::Ignore
@@ -2075,6 +2192,20 @@ impl Desktop {
             repaint = repaint.max(Repaint::Window);
         }
 
+        // IRC опрашивается всегда, пока соединение открыто: так PING
+        // получает ответ, даже если окно свёрнуто или не в фокусе.
+        if self.pirc.tick(platform) && self.windows[App::Irc.index()].open {
+            self.dirty_app = Some(App::Irc);
+
+            if self.focus == App::Irc {
+                repaint = repaint.max(Repaint::Window);
+            } else {
+                // Окно не сверху: перерисовываем все окна по порядку,
+                // чтобы не закрасить лежащие выше приложения.
+                repaint = repaint.max(Repaint::Windows);
+            }
+        }
+
         let tetris_active =
             self.windows[App::Tetris.index()].open && self.focus == App::Tetris;
         let snake_active = self.windows[App::Snake.index()].open && self.focus == App::Snake;
@@ -2175,7 +2306,17 @@ impl Desktop {
                     } else if index < self.dock.apps {
                         // Стороннее приложение из манифеста.
                         let external = index - self.dock.builtin;
-                        return self.launch_external(platform, external).max(Repaint::Windows);
+
+                        // Сессия могла быть запущена из терминала, а не из
+                        // дока: в этом случае external_running ещё false,
+                        // но окно приложения уже существует.
+                        if sdk::active() || self.external_running[external] {
+                            sdk::request_focus();
+                        } else {
+                            return self
+                                .launch_external(platform, external)
+                                .max(Repaint::Windows);
+                        }
                     } else if index == self.dock.apps {
                         if !platform.shutdown() {
                             self.terminal.push_line(locale::tr(locale::Text::TermShutdownFailed));
@@ -2220,11 +2361,29 @@ impl Desktop {
                     // Встроенное приложение: показать окно.
                     self.open_app(App::ALL[index - 1]);
                 } else {
-                    // Стороннее приложение: запустить его ELF-файл.
+                    // Стороннее приложение: запустить его ELF-файл или
+                    // вернуть фокус уже работающему.
                     let external = index - 1 - self.dock.builtin;
-                    return self.launch_external(platform, external).max(Repaint::Windows);
+
+                    if sdk::active() || self.external_running[external] {
+                        sdk::request_focus();
+                    } else {
+                        return self
+                            .launch_external(platform, external)
+                            .max(Repaint::Windows);
+                    }
                 }
 
+                return repaint.max(Repaint::Windows);
+            }
+
+            // 2.5. Видимое окно работающего SDK-приложения.
+            if sdk::active()
+                && !sdk::focused()
+                && sdk::window_contains(mouse.x, mouse.y)
+                && self.window_at(mouse.x, mouse.y).is_none()
+            {
+                sdk::request_focus();
                 return repaint.max(Repaint::Windows);
             }
 
@@ -2269,6 +2428,11 @@ impl Desktop {
                             self.paint.reset();
                         }
 
+                        // Закрытие pIRC разрывает соединение IRC.
+                        if app == App::Irc {
+                            self.pirc.reset(platform);
+                        }
+
                         self.damage = Some(old);
                         self.ensure_focus();
                     }
@@ -2310,6 +2474,16 @@ impl Desktop {
                             mouse.y,
                         ));
                         return repaint.max(Repaint::Windows);
+                    }
+                }
+
+                if app == App::Irc {
+                    let content = self.windows[index].window.content();
+
+                    if content.contains(mouse.x, mouse.y)
+                        && self.pirc.handle_click(platform, content, mouse.x, mouse.y)
+                    {
+                        return repaint.max(Repaint::Window);
                     }
                 }
 
@@ -2659,6 +2833,101 @@ impl Desktop {
 
         repaint
     }
+
+    /// Один шаг цикла рабочего стола.
+    ///
+    /// Используется и основным циклом, и SDK-сессией: пока стороннее
+    /// приложение не в фокусе, оно крутит этот шаг вместо ожидания,
+    /// поэтому окна и док остаются живыми.
+    fn pump(&mut self, platform: &mut dyn Platform) -> bool {
+        let mut repaint = Repaint::None;
+
+        while let Some(key) = platform.read_key() {
+            match self.handle_key(platform, key) {
+                KeyOutcome::Ignore => {}
+                KeyOutcome::Redraw => {
+                    self.dirty_app = Some(self.focus);
+                    repaint = repaint.max(Repaint::Window);
+                }
+                KeyOutcome::Windows => repaint = repaint.max(Repaint::Windows),
+                KeyOutcome::Fullscreen => repaint = Repaint::Full,
+                KeyOutcome::Quit => {
+                    self.quit_requested = true;
+                    break;
+                }
+            }
+        }
+
+        if self.quit_requested {
+            return true;
+        }
+
+        let mouse = platform.mouse();
+        repaint = repaint.max(self.handle_mouse(platform, mouse));
+        repaint = repaint.max(self.tick(platform));
+        repaint = repaint.max(self.refresh_clock(platform));
+
+        // Пока окно SDK видимо, но не в фокусе, оно лежит под окнами
+        // рабочего стола. Любая перерисовка окон должна заново нарисовать
+        // и его, иначе на экране останутся дыры.
+        if sdk::activation_pending() {
+            repaint = Repaint::Full;
+        } else if sdk::active()
+            && !sdk::focused()
+            && repaint >= Repaint::Window
+        {
+            repaint = Repaint::Full;
+        }
+
+        self.apply(platform, repaint);
+
+        // Рабочий стол уже нарисован без окна SDK: снимаем фон под ним
+        // и передаём фокус приложению.
+        if sdk::activation_pending() {
+            self.cursor.erase(platform);
+            sdk::activate(platform);
+        }
+
+        if repaint == Repaint::None {
+            platform.idle();
+        }
+
+        false
+    }
+}
+
+/// Активный рабочий стол, которому SDK-сессия отдаёт управление.
+static mut ACTIVE_DESKTOP: *mut Desktop = core::ptr::null_mut();
+
+/// Выполняет один шаг рабочего стола из SDK-сессии.
+pub(crate) fn pump_desktop(platform: &mut dyn Platform) {
+    unsafe {
+        let desktop = ACTIVE_DESKTOP;
+
+        if !desktop.is_null() {
+            let _ = (&mut *desktop).pump(platform);
+        }
+    }
+}
+
+/// Синхронизирует состояние кнопок мыши перед передачей ввода столу.
+pub(crate) fn sync_desktop_mouse(mouse: Mouse) {
+    unsafe {
+        let desktop = ACTIVE_DESKTOP;
+
+        if !desktop.is_null() {
+            (*desktop).last_mouse = mouse;
+        }
+    }
+}
+
+/// Просил ли рабочий стол завершить работу.
+pub(crate) fn desktop_quit_requested() -> bool {
+    unsafe {
+        let desktop = ACTIVE_DESKTOP;
+
+        !desktop.is_null() && (*desktop).quit_requested
+    }
 }
 
 /// Переводит прямоугольник дока в общий прямоугольник экрана.
@@ -2812,41 +3081,19 @@ pub fn run(platform: &mut dyn Platform) -> ExitReason {
     desktop.cursor.draw(platform);
     platform.present();
 
+    unsafe {
+        ACTIVE_DESKTOP = &mut desktop as *mut Desktop;
+    }
+
     loop {
-        let mut repaint = Repaint::None;
-
-        while let Some(key) = platform.read_key() {
-            match desktop.handle_key(platform, key) {
-                KeyOutcome::Ignore => {}
-                KeyOutcome::Redraw => {
-                    // Ввод и шаги игр меняют только активное окно.
-                    desktop.dirty_app = Some(desktop.focus);
-                    repaint = repaint.max(Repaint::Window);
-                }
-                KeyOutcome::Windows => repaint = repaint.max(Repaint::Windows),
-                KeyOutcome::Fullscreen => repaint = Repaint::Full,
-                KeyOutcome::Quit => {
-                    desktop.cursor.erase(platform);
-                    return ExitReason::Quit;
-                }
-            }
-        }
-
-        let mouse = platform.mouse();
-        repaint = repaint.max(desktop.handle_mouse(platform, mouse));
-        repaint = repaint.max(desktop.tick(platform));
-        repaint = repaint.max(desktop.refresh_clock(platform));
-
-        desktop.apply(platform, repaint);
-
-        // Пункт "Exit to shell" в меню лончера.
-        if desktop.quit_requested {
+        if desktop.pump(platform) {
             desktop.cursor.erase(platform);
-            return ExitReason::Quit;
-        }
 
-        if repaint == Repaint::None {
-            platform.idle();
+            unsafe {
+                ACTIVE_DESKTOP = core::ptr::null_mut();
+            }
+
+            return ExitReason::Quit;
         }
     }
 }

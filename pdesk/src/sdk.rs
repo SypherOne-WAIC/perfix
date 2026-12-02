@@ -4,14 +4,19 @@
 //! выполняется синхронно внутри ядра (см. `kernel/src/exec.rs`). Поэтому
 //! SDK работает по кооперативной схеме: PDesk открывает настоящее окно
 //! рабочего стола и запускает программу, а каждый графический системный
-//! вызов программы обслуживает этот модуль. Пока программа работает, её
-//! окно является модальным — остальные окна PDesk заморожены. После
-//! выхода программы управление возвращается обычному циклу рабочего стола.
+//! вызов программы обслуживает этот модуль.
+//!
+//! Окно приложения немодальное: пока оно в фокусе, события получает
+//! программа, а когда фокус уходит на рабочий стол, `poll` выполняет шаги
+//! рабочего стола — окна и док остаются живыми. Приложение при этом
+//! просто ждёт следующего события внутри `poll`. После выхода программы
+//! управление возвращается обычному циклу рабочего стола.
 //!
 //! Регистрация приложений выполняется манифестами `APP.MANIFEST` в
 //! каталогах `/apps/<имя>/`. PDesk сканирует их при каждом запуске, поэтому
 //! иконки в доке и пункты меню перфоратора сохраняются после перезагрузки.
 
+use crate::cursor;
 use crate::image;
 use crate::window::{self, Window};
 use crate::{Key, Mouse, Platform, BUTTON_LEFT, BUTTON_RIGHT};
@@ -528,12 +533,119 @@ struct Session {
     mode: Mode,
     press: Option<(i32, i32)>,
     image: Option<image::Surface>,
+    /// Где окно было нарисовано в прошлом кадре.
+    drawn_rect: Option<window::Rect>,
+    /// Для какого прямоугольника сохранён фон из-под окна.
+    snapshot_rect: Option<window::Rect>,
+    /// Указатель с сохранением фона под ним.
+    cursor: cursor::Cursor,
+    /// Окно приложения на переднем плане.
+    focused: bool,
+    /// Фокус запрошен, но фон под окном ещё не снят.
+    pending_activation: bool,
+    /// После возврата фокуса нужно заново прочитать состояние мыши.
+    resync_mouse: bool,
 }
 
 static mut SESSION: Option<Session> = None;
 
 fn session() -> Option<&'static mut Session> {
     unsafe { (&mut *core::ptr::addr_of_mut!(SESSION)).as_mut() }
+}
+
+/// Есть ли сейчас активная сессия стороннего приложения.
+pub(crate) fn active() -> bool {
+    session().is_some()
+}
+
+/// Окно стороннего приложения сейчас на переднем плане.
+pub(crate) fn focused() -> bool {
+    session().map_or(false, |session| session.focused)
+}
+
+/// Запрашивает фокус для окна приложения.
+pub(crate) fn request_focus() {
+    let Some(session) = session() else {
+        return;
+    };
+
+    if session.focused || session.closed {
+        return;
+    }
+
+    // Свёрнутое окно разворачиваем, иначе фокус ушёл бы в никуда.
+    session.visible = true;
+    session.minimized = false;
+
+    session.focused = true;
+    session.pending_activation = true;
+    session.resync_mouse = true;
+    session.drawn_rect = None;
+    session.snapshot_rect = None;
+}
+
+/// Был ли запрошен фокус, но фон ещё не снят.
+pub(crate) fn activation_pending() -> bool {
+    session().map_or(false, |session| session.pending_activation)
+}
+
+/// Завершает передачу фокуса: снимает фон из-под окна.
+///
+/// Вызывается рабочим столом после того, как он перерисовал себя без
+/// окна приложения. Снимок делается уже с готового фона, поэтому
+/// перетаскивание окна потом возвращает правильные пиксели.
+pub(crate) fn activate(platform: &mut dyn Platform) {
+    let Some(session) = session() else {
+        return;
+    };
+
+    if !session.pending_activation {
+        return;
+    }
+
+    session.pending_activation = false;
+
+    if !session.visible {
+        return;
+    }
+
+    let rect = window_rect(&session.window);
+    session.snapshot_rect = None;
+
+    if rect.width > 0
+        && rect.height > 0
+        && rect.width as usize <= crate::DRAG_BACKGROUND_WIDTH
+        && rect.height as usize <= crate::DRAG_BACKGROUND_HEIGHT
+    {
+        let background = crate::drag_background();
+        crate::read_drag_strip(platform, background, rect, rect);
+        session.snapshot_rect = Some(rect);
+    }
+
+    session.drawn_rect = Some(rect);
+}
+
+/// Рисует окно приложения, пока оно не в фокусе.
+///
+/// Рабочий стол вызывает это после заливки фона и до отрисовки своих
+/// окон, поэтому окно приложения оказывается под ними.
+pub(crate) fn paint_unfocused(platform: &mut dyn Platform) {
+    let Some(session) = session() else {
+        return;
+    };
+
+    if !session.visible || session.focused {
+        return;
+    }
+
+    session.render_content(platform, None);
+}
+
+/// Находится ли точка в видимом окне приложения.
+pub(crate) fn window_contains(x: i32, y: i32) -> bool {
+    session().map_or(false, |session| {
+        session.visible && session.window.contains(x, y)
+    })
 }
 
 fn work_area_height(screen_height: i32) -> i32 {
@@ -586,6 +698,12 @@ pub fn begin_session(
             mode: Mode::None,
             press: None,
             image: None,
+            drawn_rect: None,
+            snapshot_rect: None,
+            cursor: cursor::Cursor::new(0, 0),
+            focused: true,
+            pending_activation: false,
+            resync_mouse: true,
         });
     }
 }
@@ -711,6 +829,9 @@ impl Session {
             OP_WINDOW_CLOSE => {
                 self.closed = true;
                 self.visible = false;
+                self.focused = false;
+                self.pending_activation = false;
+                self.hide();
                 0
             }
             OP_WINDOW_RESIZE => {
@@ -721,7 +842,9 @@ impl Session {
             OP_WINDOW_MINIMIZE => {
                 self.minimized = true;
                 self.visible = false;
-                self.clear();
+                self.focused = false;
+                self.pending_activation = false;
+                self.hide();
                 0
             }
             OP_WINDOW_MAXIMIZE => {
@@ -893,26 +1016,75 @@ impl Session {
         self.push(command)
     }
 
-    fn clear(&mut self) {
+    /// Возвращает на экран фон под окном, нарисованным в прошлом кадре.
+    fn restore_drawn(&mut self, platform: &mut dyn Platform) {
+        let Some(old) = self.drawn_rect else {
+            return;
+        };
+
+        if self.snapshot_rect == Some(old) {
+            let background = crate::drag_background();
+            crate::write_drag_strip(platform, background, old, old);
+        } else {
+            platform.fill_rect(
+                old.x,
+                old.y,
+                old.width,
+                old.height,
+                crate::DESKTOP_COLOR,
+            );
+        }
+    }
+
+    /// Убирает окно с экрана, возвращая сохранённый фон.
+    fn hide(&mut self) {
         let platform = unsafe { &mut *self.platform };
-        platform.fill_rect(
-            self.window.x,
-            self.window.y,
-            self.window.width,
-            self.window.height,
-            crate::DESKTOP_COLOR,
-        );
+        self.cursor.erase(platform);
+        self.restore_drawn(platform);
+
+        self.drawn_rect = None;
+        self.snapshot_rect = None;
+        self.draw_cursor(platform);
         platform.present();
     }
 
-    /// Полная перерисовка окна приложения.
-    fn render(&mut self) {
+    /// Восстанавливает фон под прошлым окном и снимает его под новым.
+    ///
+    /// Без этого при перетаскивании окна SDK остаются шлейфы: сессия
+    /// рисует только само окно и не знает, что было под ним.
+    fn prepare_window(&mut self, platform: &mut dyn Platform) {
+        let rect = window_rect(&self.window);
+
+        if self.drawn_rect == Some(rect) {
+            return;
+        }
+
+        self.restore_drawn(platform);
+        self.snapshot_rect = None;
+
+        if rect.width > 0
+            && rect.height > 0
+            && rect.width as usize <= crate::DRAG_BACKGROUND_WIDTH
+            && rect.height as usize <= crate::DRAG_BACKGROUND_HEIGHT
+        {
+            let background = crate::drag_background();
+            crate::read_drag_strip(platform, background, rect, rect);
+            self.snapshot_rect = Some(rect);
+        }
+
+        self.drawn_rect = Some(rect);
+    }
+
+    /// Рисует рамку и содержимое окна без указателя.
+    fn render_content(
+        &mut self,
+        platform: &mut dyn Platform,
+        hover: Option<window::Control>,
+    ) {
         if !self.visible {
             return;
         }
 
-        let platform = unsafe { &mut *self.platform };
-        let hover = self.control_hover();
         self.window.paint(platform, self.maximized, hover);
 
         let area = self.window.content();
@@ -922,6 +1094,20 @@ impl Session {
             let command = self.commands[index];
             self.draw_command(platform, &command, area);
         }
+    }
+
+    /// Полная перерисовка окна приложения вместе с указателем.
+    fn render(&mut self) {
+        if !self.visible {
+            return;
+        }
+
+        let platform = unsafe { &mut *self.platform };
+        self.cursor.erase(platform);
+        self.prepare_window(platform);
+
+        let hover = self.control_hover();
+        self.render_content(platform, hover);
 
         self.draw_cursor(platform);
         platform.present();
@@ -1019,22 +1205,11 @@ impl Session {
         }
     }
 
-    fn draw_cursor(&self, platform: &mut dyn Platform) {
-        let x = self.mouse.x;
-        let y = self.mouse.y;
-
-        if x < 0 || y < 0 || x >= self.screen_width || y >= self.screen_height {
-            return;
-        }
-
-        for offset in 0..10 {
-            platform.fill_rect(x + offset, y + offset, 1, 1, 0x00000000);
-            platform.fill_rect(x + offset + 1, y + offset, 1, 1, 0x00FFFFFF);
-        }
-
-        for offset in 0..5 {
-            platform.fill_rect(x + offset, y + 8, 1, 1, 0x00FFFFFF);
-        }
+    /// Рисует тот же указатель, что и рабочий стол.
+    fn draw_cursor(&mut self, platform: &mut dyn Platform) {
+        self.cursor.x = self.mouse.x;
+        self.cursor.y = self.mouse.y;
+        self.cursor.draw(platform);
     }
 
     /// Ожидает событие для приложения.
@@ -1050,15 +1225,51 @@ impl Session {
             return 1;
         }
 
-        if self.visible {
-            self.render();
-        }
-
         let start = self.platform().ticks();
         let per_second = self.platform().ticks_per_second().max(1);
         let deadline = start.saturating_add(per_second * timeout_ms as u64 / 1000);
+        let mut rendered = false;
 
         loop {
+            if self.closed {
+                self.write_event(out, EVENT_CLOSE, 0, 0, 0, 0);
+                return 1;
+            }
+
+            if !self.focused {
+                // Приложение в фоне: отдаём процессор рабочему столу.
+                // Программа остаётся приостановленной внутри poll и
+                // продолжит работу, когда окно снова получит фокус.
+                let platform = unsafe { &mut *self.platform };
+                self.cursor.erase(platform);
+                crate::pump_desktop(platform);
+
+                if crate::desktop_quit_requested() {
+                    self.closed = true;
+                    self.write_event(out, EVENT_CLOSE, 0, 0, 0, 0);
+                    return 1;
+                }
+
+                if !self.focused {
+                    self.platform().idle();
+                    continue;
+                }
+
+                rendered = false;
+            }
+
+            if self.resync_mouse {
+                let mouse = self.platform().mouse();
+                self.mouse = mouse;
+                self.resync_mouse = false;
+                rendered = false;
+            }
+
+            if self.visible && !rendered {
+                self.render();
+                rendered = true;
+            }
+
             if let Some(key) = self.platform().read_key() {
                 if key == Key::Quit {
                     self.closed = true;
@@ -1111,6 +1322,20 @@ impl Session {
         let right_is = mouse.buttons & BUTTON_RIGHT != 0;
         self.mouse = mouse;
 
+        // Нажатие мимо окна передаёт управление рабочему столу.
+        if ((left_is && !left_was) || (right_is && !right_was))
+            && !self.window.contains(mouse.x, mouse.y)
+        {
+            self.focused = false;
+            self.pending_activation = false;
+            self.mode = Mode::None;
+            self.press = None;
+            self.drawn_rect = None;
+            self.snapshot_rect = None;
+            crate::sync_desktop_mouse(previous);
+            return None;
+        }
+
         let area = self.window.content();
         let local_x = mouse.x - area.x;
         let local_y = mouse.y - area.y;
@@ -1156,6 +1381,10 @@ impl Session {
                 match control {
                     window::Control::Close => {
                         self.closed = true;
+                        self.visible = false;
+                        self.focused = false;
+                        self.pending_activation = false;
+                        self.hide();
                         return Some(self.event(EVENT_CLOSE, local_x, local_y, 0));
                     }
                     window::Control::Maximize => {
@@ -1165,7 +1394,9 @@ impl Session {
                     window::Control::Minimize => {
                         self.minimized = true;
                         self.visible = false;
-                        self.clear();
+                        self.focused = false;
+                        self.pending_activation = false;
+                        self.hide();
                         return Some(self.event(EVENT_MINIMIZE, local_x, local_y, 0));
                     }
                 }

@@ -1,6 +1,6 @@
 //! Минимальный TLS 1.3 клиент (RFC 8446) для HTTPS в Perfix.
 //!
-//! Реализовано: ClientHello с SNI и key_share X25519, разбор ServerHello,
+//! Реализовано: ClientHello с SNI и key_share X25519/P-256, разбор ServerHello,
 //! расписание ключей TLS 1.3, шифрование/расшифрование записей
 //! AES-128-GCM (TLS_AES_128_GCM_SHA256), проверка Finished сервера,
 //! отправка Finished клиента, прикладные данные, close_notify и KeyUpdate.
@@ -12,7 +12,7 @@
 //! Проверка цепочки сертификатов выполняется в [`super::tls::x509`];
 //! без неё рукопожатие не считается успешным.
 
-use crate::crypto::{hkdf_expand_label, hkdf_extract, hmac_sha256, sha256, x25519, Aes128Gcm};
+use crate::crypto::{hkdf_expand_label, hkdf_extract, hmac_sha256, p256, sha256, x25519, Aes128Gcm};
 use crate::net::tcp;
 use crate::rtc;
 use crate::timer;
@@ -42,6 +42,7 @@ const CONTENT_APPLICATION_DATA: u8 = 23;
 const HANDSHAKE_CLIENT_HELLO: u8 = 1;
 const HANDSHAKE_ENCRYPTED_EXTENSIONS: u8 = 8;
 const HANDSHAKE_CERTIFICATE: u8 = 11;
+const HANDSHAKE_CERTIFICATE_REQUEST: u8 = 13;
 const HANDSHAKE_CERTIFICATE_VERIFY: u8 = 15;
 const HANDSHAKE_FINISHED: u8 = 20;
 const HANDSHAKE_KEY_UPDATE: u8 = 24;
@@ -53,6 +54,7 @@ const EXTENSION_SUPPORTED_VERSIONS: u16 = 43;
 const EXTENSION_KEY_SHARE: u16 = 51;
 
 const GROUP_X25519: u16 = 29;
+const GROUP_SECP256R1: u16 = 23;
 
 /// Максимальный размер записи TLS: 2^14 открытого текста + 256 резерва.
 const MAX_PLAINTEXT: usize = 16384 + 256;
@@ -366,10 +368,11 @@ fn write_record(kind: u8, payload: &[u8], encrypted: bool) -> bool {
 struct ClientHello {
     /// Длина сообщения рукопожатия в буфере `MESSAGE`.
     length: usize,
-    private_key: [u8; 32],
+    x25519_private: [u8; 32],
+    p256_private: [u8; 32],
 }
 
-/// Строит ClientHello с SNI, X25519 key_share и TLS 1.3.
+/// Строит ClientHello с SNI, key_share X25519/P-256 и TLS 1.3.
 fn build_client_hello(host: &[u8]) -> Option<ClientHello> {
     let out = message_mut();
     let mut position = 4usize;
@@ -421,14 +424,16 @@ fn build_client_hello(host: &[u8]) -> Option<ClientHello> {
         put_u16(out, length, (position - length - 2) as u16);
     }
 
-    // supported_groups: x25519.
+    // supported_groups: x25519 и secp256r1.
     put_u16(out, position, EXTENSION_SUPPORTED_GROUPS);
+    position += 2;
+    put_u16(out, position, 6);
     position += 2;
     put_u16(out, position, 4);
     position += 2;
-    put_u16(out, position, 2);
-    position += 2;
     put_u16(out, position, GROUP_X25519);
+    position += 2;
+    put_u16(out, position, GROUP_SECP256R1);
     position += 2;
 
     // signature_algorithms: ECDSA P-256, Ed25519, RSA-PSS, RSA PKCS#1.
@@ -455,25 +460,42 @@ fn build_client_hello(host: &[u8]) -> Option<ClientHello> {
     put_u16(out, position, 0x0304);
     position += 2;
 
-    // key_share: одна эфемерная пара x25519.
-    let mut private_key = [0u8; 32];
-    random_bytes(&mut private_key);
+    // key_share: эфемерные пары x25519 и secp256r1.
+    let mut x25519_private = [0u8; 32];
+    random_bytes(&mut x25519_private);
     let mut basepoint = [0u8; 32];
     basepoint[0] = 9;
-    let public_key = x25519(&private_key, &basepoint);
+    let x25519_public = x25519(&x25519_private, &basepoint);
+
+    let mut p256_private = [0u8; 32];
+    random_bytes(&mut p256_private);
+    let Some(p256_public) = p256::public_key(&p256_private) else {
+        return None;
+    };
 
     put_u16(out, position, EXTENSION_KEY_SHARE);
     position += 2;
-    put_u16(out, position, 38);
+    let key_share_length = position;
     position += 2;
-    put_u16(out, position, 36);
+    let key_share_list = position;
     position += 2;
+
     put_u16(out, position, GROUP_X25519);
     position += 2;
     put_u16(out, position, 32);
     position += 2;
-    out[position..position + 32].copy_from_slice(&public_key);
+    out[position..position + 32].copy_from_slice(&x25519_public);
     position += 32;
+
+    put_u16(out, position, GROUP_SECP256R1);
+    position += 2;
+    put_u16(out, position, 65);
+    position += 2;
+    out[position..position + 65].copy_from_slice(&p256_public);
+    position += 65;
+
+    put_u16(out, key_share_list, (position - key_share_list - 2) as u16);
+    put_u16(out, key_share_length, (position - key_share_length - 2) as u16);
 
     put_u16(out, extensions_length, (position - extensions_length - 2) as u16);
 
@@ -482,13 +504,19 @@ fn build_client_hello(host: &[u8]) -> Option<ClientHello> {
 
     Some(ClientHello {
         length: position,
-        private_key,
+        x25519_private,
+        p256_private,
     })
 }
 
 /// Разобранный ServerHello.
+enum ServerKey {
+    X25519([u8; 32]),
+    P256([u8; 65]),
+}
+
 struct ServerHello {
-    public_key: [u8; 32],
+    key: ServerKey,
 }
 
 fn parse_server_hello(message: &[u8]) -> Option<ServerHello> {
@@ -557,17 +585,30 @@ fn parse_server_hello(message: &[u8]) -> Option<ServerHello> {
                 version_ok = true;
             }
             EXTENSION_KEY_SHARE => {
-                if length != 36 || get_u16(message, position) != GROUP_X25519 {
+                if length < 4 {
                     return None;
                 }
 
-                if get_u16(message, position + 2) != 32 {
+                let group = get_u16(message, position);
+                let key_length = get_u16(message, position + 2) as usize;
+
+                if key_length + 4 != length {
                     return None;
                 }
 
-                let mut key = [0u8; 32];
-                key.copy_from_slice(&message[position + 4..position + 36]);
-                public_key = Some(key);
+                match group {
+                    GROUP_X25519 if key_length == 32 => {
+                        let mut key = [0u8; 32];
+                        key.copy_from_slice(&message[position + 4..position + 36]);
+                        public_key = Some(ServerKey::X25519(key));
+                    }
+                    GROUP_SECP256R1 if key_length == 65 => {
+                        let mut key = [0u8; 65];
+                        key.copy_from_slice(&message[position + 4..position + 69]);
+                        public_key = Some(ServerKey::P256(key));
+                    }
+                    _ => return None,
+                }
             }
             _ => {}
         }
@@ -580,7 +621,7 @@ fn parse_server_hello(message: &[u8]) -> Option<ServerHello> {
     }
 
     Some(ServerHello {
-        public_key: public_key?,
+        key: public_key?,
     })
 }
 
@@ -711,6 +752,12 @@ fn handle_post_handshake(deadline: u64) {
 /// сертификате. При ошибке соединение остаётся открытым: закрывать его
 /// должен вызывающий.
 pub fn connect(host: &[u8]) -> Result<(), &'static [u8]> {
+    connect_with(host, false)
+}
+
+/// То же, что [`connect`], но с явным разрешением просроченных
+/// сертификатов. Используется pIRC только по выбору пользователя.
+pub fn connect_with(host: &[u8], allow_expired: bool) -> Result<(), &'static [u8]> {
     let deadline = crate::timer::deadline(HANDSHAKE_TIMEOUT);
 
     unsafe {
@@ -754,7 +801,15 @@ pub fn connect(host: &[u8]) -> Result<(), &'static [u8]> {
     };
 
     // Общий секрет ECDHE.
-    let shared = x25519(&hello.private_key, &server.public_key);
+    let shared = match server.key {
+        ServerKey::X25519(key) => x25519(&hello.x25519_private, &key),
+        ServerKey::P256(key) => {
+            let Some(shared) = p256::ecdh(&hello.p256_private, &key) else {
+                return Err(b"tls: bad shared secret");
+            };
+            shared
+        }
+    };
 
     if shared == [0u8; 32] {
         return Err(b"tls: bad shared secret");
@@ -791,6 +846,7 @@ pub fn connect(host: &[u8]) -> Result<(), &'static [u8]> {
 
     let mut certificate_checked = false;
     let mut certificate_verify_checked = false;
+    let mut certificate_requested = false;
 
     loop {
         let Some((start, total)) = next_handshake(deadline) else {
@@ -805,10 +861,19 @@ pub fn connect(host: &[u8]) -> Result<(), &'static [u8]> {
 
         match kind {
             HANDSHAKE_ENCRYPTED_EXTENSIONS => {}
+            HANDSHAKE_CERTIFICATE_REQUEST => {
+                // Сервер просит клиентский сертификат (например, Libera.Chat
+                // для SASL EXTERNAL). Своего сертификата у pIRC нет, но
+                // ответить пустым Certificate всё равно обязательно,
+                // иначе сервер считает Finished неожиданным сообщением.
+                certificate_requested = true;
+            }
             HANDSHAKE_CERTIFICATE => {
                 let message = message_mut();
 
-                if let Err(problem) = x509::verify(&message[start..start + total], host) {
+                if let Err(problem) =
+                    x509::verify_with_policy(&message[start..start + total], host, allow_expired)
+                {
                     return Err(problem);
                 }
 
@@ -866,6 +931,20 @@ pub fn connect(host: &[u8]) -> Result<(), &'static [u8]> {
     let client_ap = derive_secret(&master, b"c ap traffic", &transcript);
     let server_ap = derive_secret(&master, b"s ap traffic", &transcript);
 
+    // Пустой клиентский сертификат в ответ на CertificateRequest.
+    // Формат: тип (1), длина (3), пустой контекст (1), пустой список (3).
+    if certificate_requested {
+        let mut certificate = [0u8; 8];
+        certificate[0] = HANDSHAKE_CERTIFICATE;
+        put_u24(&mut certificate, 1, 4);
+
+        if !write_record(CONTENT_HANDSHAKE, &certificate, true) {
+            return Err(b"tls: cannot send certificate");
+        }
+
+        transcript_update(&certificate);
+    }
+
     // Finished клиента: verify_data по транскрипту до этого сообщения.
     let mut finished_key = [0u8; 32];
     hkdf_expand_label(&client_hs, b"finished", &[], &mut finished_key);
@@ -919,8 +998,18 @@ pub fn send(data: &[u8]) -> bool {
 /// Возвращает 0, если данных пока нет (как [`crate::net::tcp::read`]),
 /// либо если соединение закрыто.
 pub fn read(out: &mut [u8]) -> usize {
-    let deadline = crate::timer::deadline(1);
+    read_until(out, crate::timer::deadline(1))
+}
 
+/// Неблокирующее чтение прикладных данных.
+///
+/// Используется фоновыми клиентами (IRC): если полной записи ещё нет,
+/// функция сразу возвращает 0, не задерживая интерфейс на секунду.
+pub fn read_nonblocking(out: &mut [u8]) -> usize {
+    read_until(out, crate::timer::deadline(0))
+}
+
+fn read_until(out: &mut [u8], deadline: u64) -> usize {
     loop {
         let Some((kind, length)) = read_record(deadline) else {
             return 0;

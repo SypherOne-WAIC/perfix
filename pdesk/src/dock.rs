@@ -61,6 +61,8 @@ pub enum Icon {
     Editor,
     /// Проигрыватель MP3 на PC Speaker.
     Music,
+    /// Клиент IRC.
+    Irc,
     /// Настройки внешнего вида.
     Preferences,
     /// Установщик Perfix на ext4.
@@ -159,7 +161,8 @@ impl Dock {
             7 => Icon::Snake,
             8 => Icon::Editor,
             9 => Icon::Music,
-            10 => Icon::Preferences,
+            10 => Icon::Irc,
+            11 => Icon::Preferences,
             _ => Icon::Installer,
         }
     }
@@ -298,6 +301,7 @@ fn paint_icon(
         Icon::Snake => paint_snake(platform, rect),
         Icon::Editor => paint_editor(platform, rect),
         Icon::Music => paint_music(platform, rect),
+        Icon::Irc => paint_irc(platform, rect),
         Icon::Preferences => paint_preferences(platform, rect),
         Icon::Installer => paint_installer(platform, rect),
         Icon::External(index) => paint_external(platform, rect, external_icons.get(index)),
@@ -471,6 +475,23 @@ fn paint_music(platform: &mut dyn Platform, rect: Rect) {
     platform.fill_rect(x + 30, y + 20, 3, 4, 0x0038d8f0);
     platform.fill_rect(x + 34, y + 16, 3, 12, 0x0060e080);
     platform.fill_rect(x + 38, y + 22, 3, 5, 0x0038d8f0);
+}
+
+/// Иконка IRC: облачко сообщения с решёткой канала.
+fn paint_irc(platform: &mut dyn Platform, rect: Rect) {
+    let x = rect.x;
+    let y = rect.y;
+
+    platform.fill_rect(x + 9, y + 12, 30, 20, 0x00a8bccc);
+    platform.fill_rect(x + 12, y + 32, 8, 5, 0x00a8bccc);
+    platform.fill_rect(x + 9, y + 36, 11, 3, 0x00a8bccc);
+    platform.fill_rect(x + 13, y + 16, 22, 12, 0x00161c22);
+
+    // Решётка "#" в центре облачка.
+    platform.fill_rect(x + 19, y + 18, 2, 8, 0x0038d8f0);
+    platform.fill_rect(x + 27, y + 18, 2, 8, 0x0038d8f0);
+    platform.fill_rect(x + 17, y + 20, 14, 2, 0x0038d8f0);
+    platform.fill_rect(x + 17, y + 24, 14, 2, 0x0060e080);
 }
 
 /// Иконка настроек: шестерёнка из восьми зубцов и светлый центр.

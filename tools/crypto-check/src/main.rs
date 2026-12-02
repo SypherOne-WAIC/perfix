@@ -230,6 +230,29 @@ fn main() {
     failed += !rejected as usize;
     println!("ok   ecdsa p256 rejects tampered message: {}", rejected);
 
+    // ECDH P-256: вектор, посчитанный openssl.
+    let mut a_private = [0u8; 32];
+    a_private.copy_from_slice(&hex(
+        "82f9007e04429c82d439f94c0dd4bd9b40a3628ddc08f9960249fb2407a2b491",
+    ));
+    let b_public = hex(
+        "04a6978ee1723209cc690dcd9448e9f615ada1bff46a40631c839476135077aae94d1468a285eaa7c196585e01e8f130f96f06b4c1150aead21d6fea039763df5d",
+    );
+
+    let generated = p256::public_key(&a_private).expect("public key");
+    failed += !check(
+        "p256 public key",
+        &generated,
+        "041b61a70cf4a6ff6006a21961de657c358e11a018dda02553cd951db9dc0c392f780ac74ecf051a1241ba34ac71963dd93c8d9cdb810ae8b65ae722560131077e",
+    ) as usize;
+
+    let shared = p256::ecdh(&a_private, &b_public).expect("ecdh");
+    failed += !check(
+        "p256 ecdh",
+        &shared,
+        "980dac10065f083694b796c9f07fb759e9bb008151776926778f64f30bc0f53f",
+    ) as usize;
+
 
     if failed == 0 {
         println!("\nall crypto vectors passed");

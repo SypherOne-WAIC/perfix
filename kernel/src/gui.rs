@@ -180,6 +180,87 @@ impl pdesk::Platform for KernelPlatform {
         finish_http_response(response, out)
     }
 
+    fn tcp_connect(&mut self, host: &[u8], port: u16) -> Result<(), &'static [u8]> {
+        if !crate::net::ready() {
+            return Err(b"no network device");
+        }
+
+        let address = if let Some(address) = crate::net::parse_ipv4(host) {
+            address
+        } else {
+            crate::net::dns::resolve(host).ok_or(b"cannot resolve host" as &'static [u8])?
+        };
+
+        if crate::net::tcp::connect(address, port) {
+            Ok(())
+        } else {
+            Err(b"cannot connect")
+        }
+    }
+
+    fn tcp_send(&mut self, data: &[u8]) -> bool {
+        crate::net::tcp::send(data)
+    }
+
+    fn tcp_receive(&mut self, out: &mut [u8]) -> usize {
+        // Рабочий стол не крутит сетевой стек сам: забираем кадры из
+        // драйвера здесь, чтобы входящие IRC-сообщения доходили до TCP.
+        crate::net::poll();
+        crate::net::tcp::read(out)
+    }
+
+    fn tcp_peer_closed(&mut self) -> bool {
+        crate::net::tcp::peer_closed()
+    }
+
+    fn tcp_close(&mut self) {
+        crate::net::tcp::close()
+    }
+
+    fn tls_connect(
+        &mut self,
+        host: &[u8],
+        port: u16,
+        allow_expired: bool,
+    ) -> Result<(), &'static [u8]> {
+        if !crate::net::ready() {
+            return Err(b"no network device");
+        }
+
+        let address = if let Some(address) = crate::net::parse_ipv4(host) {
+            address
+        } else {
+            crate::net::dns::resolve(host).ok_or(b"cannot resolve host" as &'static [u8])?
+        };
+
+        if !crate::net::tcp::connect(address, port) {
+            return Err(b"cannot connect");
+        }
+
+        if let Err(message) = crate::tls::connect_with(host, allow_expired) {
+            crate::tls::close();
+            return Err(message);
+        }
+
+        Ok(())
+    }
+
+    fn tls_send(&mut self, data: &[u8]) -> bool {
+        crate::tls::send(data)
+    }
+
+    fn tls_receive(&mut self, out: &mut [u8]) -> usize {
+        crate::tls::read_nonblocking(out)
+    }
+
+    fn tls_peer_closed(&mut self) -> bool {
+        crate::tls::peer_closed()
+    }
+
+    fn tls_close(&mut self) {
+        crate::tls::close()
+    }
+
     fn list_directory(
         &mut self,
         path: &[u8],
