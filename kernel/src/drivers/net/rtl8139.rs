@@ -103,9 +103,17 @@ pub fn link_up() -> bool {
     inb(base() + MSR) & MSR_LINK_BAD == 0
 }
 
-/// Работает ли линк на 10 Мбит/с (иначе 100).
-pub fn link_is_10mbit() -> bool {
-    inb(base() + MSR) & MSR_SPD_10 != 0
+/// Скорость линка в Мбит/с (0, если линк не поднят).
+pub fn link_speed_mbps() -> u16 {
+    if !link_up() {
+        return 0;
+    }
+
+    if inb(base() + MSR) & MSR_SPD_10 != 0 {
+        10
+    } else {
+        100
+    }
 }
 
 fn delay() {

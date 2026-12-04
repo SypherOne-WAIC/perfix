@@ -198,7 +198,7 @@ impl App {
             // размере поля и строка ввода перестают помещаться, поэтому
             // окно нельзя уменьшить ниже исходного.
             App::Irc => (pirc::CONTENT_WIDTH, pirc::CONTENT_HEIGHT),
-            App::Preferences => (520, 330),
+            App::Preferences => (520, 460),
             App::Installer => (installer::CONTENT_WIDTH, installer::CONTENT_HEIGHT),
         };
 
@@ -912,6 +912,22 @@ struct AppWindow {
     saved: (i32, i32, i32, i32),
 }
 
+/// Действие контекстного меню дока.
+#[derive(Clone, Copy)]
+enum ContextAction {
+    /// Убрать встроенное приложение из дока.
+    Remove(usize),
+    /// Вернуть встроенное приложение в док.
+    Restore(usize),
+}
+
+/// Открытое контекстное меню с одной командой.
+#[derive(Clone, Copy)]
+struct ContextMenu {
+    action: ContextAction,
+    rect: dock::Rect,
+}
+
 impl AppWindow {
     fn new(app: App, screen_width: i32, screen_height: i32, open: bool) -> Self {
         let (width, height) = fit_size(app, screen_width, screen_height);
@@ -981,6 +997,12 @@ struct Desktop {
     cursor: cursor::Cursor,
     /// Док с иконками приложений.
     dock: dock::Dock,
+    /// Какие встроенные приложения убраны из дока.
+    dock_hidden: [bool; dock::APP_COUNT],
+    /// Открытое контекстное меню иконки или меню перфоратора.
+    context: Option<ContextMenu>,
+    /// Указатель наведён на пункт контекстного меню.
+    context_hover: bool,
     /// Открыто ли меню лончера-перфоратора.
     menu_open: bool,
     /// Элемент дока или меню под указателем.
@@ -1177,6 +1199,8 @@ impl Desktop {
         let mut editor = editor::Editor::new();
         editor.reset();
 
+        let dock_hidden = [false; dock::APP_COUNT];
+
         Self {
             screen_width,
             screen_height,
@@ -1209,7 +1233,16 @@ impl Desktop {
             preferences: preferences::Preferences::new(),
             installer: installer::Installer::new(),
             cursor: cursor::Cursor::new(screen_width / 2, screen_height / 2),
-            dock: dock::Dock::new(screen_width, screen_height, app_count, 0),
+            dock: dock::Dock::new(
+                screen_width,
+                screen_height,
+                app_count,
+                0,
+                &dock_hidden,
+            ),
+            dock_hidden,
+            context: None,
+            context_hover: false,
             menu_open: false,
             hover: None,
             control_hover: None,
@@ -1554,7 +1587,16 @@ impl Desktop {
                 &self.dock,
                 &self.external,
                 &self.external_icons,
+                &self.dock_hidden,
             );
+        }
+
+        if let Some(context) = self.context {
+            let label = match context.action {
+                ContextAction::Remove(_) => locale::tr(locale::Text::DockRemove),
+                ContextAction::Restore(_) => locale::tr(locale::Text::DockRestore),
+            };
+            dock::paint_context(platform, &context.rect, label, self.context_hover);
         }
     }
 
@@ -1600,8 +1642,9 @@ impl Desktop {
                         None => self.paint_windows(platform),
                     }
 
-                    // Открытое меню дока рисуется поверх окон.
-                    if self.menu_open {
+                    // Открытое меню дока и контекстная подсказка рисуются
+                    // поверх окон.
+                    if self.menu_open || self.context.is_some() {
                         self.paint_chrome(platform);
                     }
                 }
@@ -1657,7 +1700,60 @@ impl Desktop {
             self.screen_height,
             self.app_count,
             self.external.count(),
+            &self.dock_hidden,
         );
+    }
+
+    /// Перестраивает док после скрытия или возврата приложения.
+    fn rebuild_dock(&mut self) {
+        self.dock = dock::Dock::new(
+            self.screen_width,
+            self.screen_height,
+            self.app_count,
+            self.external.count(),
+            &self.dock_hidden,
+        );
+        self.context = None;
+        self.context_hover = false;
+        self.hover = None;
+    }
+
+    /// Применяет сохранённый или новый набор убранных приложений.
+    fn set_dock_hidden(&mut self, hidden: [bool; dock::APP_COUNT]) {
+        self.dock_hidden = hidden;
+        self.preferences.set_dock_hidden(hidden);
+        self.rebuild_dock();
+    }
+
+    /// Записывает состав дока в `~/.pdesk.conf`.
+    fn persist_dock(&mut self, platform: &mut dyn Platform) {
+        preferences::save(
+            platform,
+            self.background,
+            self.preferences.border_color(),
+            &self.wallpaper_path[..self.wallpaper_path_len],
+            &self.dock_hidden,
+        );
+    }
+
+    /// Убирает встроенное приложение из дока.
+    fn remove_from_dock(&mut self, platform: &mut dyn Platform, app: usize) {
+        if app < self.app_count && app < dock::APP_COUNT {
+            let mut hidden = self.dock_hidden;
+            hidden[app] = true;
+            self.set_dock_hidden(hidden);
+            self.persist_dock(platform);
+        }
+    }
+
+    /// Возвращает встроенное приложение в док.
+    fn restore_to_dock(&mut self, platform: &mut dyn Platform, app: usize) {
+        if app < self.app_count && app < dock::APP_COUNT {
+            let mut hidden = self.dock_hidden;
+            hidden[app] = false;
+            self.set_dock_hidden(hidden);
+            self.persist_dock(platform);
+        }
     }
 
     /// Запускает стороннее приложение в его окне.
@@ -1839,6 +1935,10 @@ impl Desktop {
                 preferences::Outcome::Redraw => KeyOutcome::Redraw,
                 preferences::Outcome::BackgroundChanged => {
                     self.background = self.preferences.color();
+                    KeyOutcome::Fullscreen
+                }
+                preferences::Outcome::BorderChanged => {
+                    window::set_border_color(self.preferences.border_color());
                     KeyOutcome::Fullscreen
                 }
                 preferences::Outcome::TimezoneChanged => {
@@ -2044,8 +2144,13 @@ impl Desktop {
         match self.set_wallpaper(platform, &path[..length]) {
             Ok(()) => {
                 self.remember_wallpaper(&path[..length]);
-                let saved =
-                    preferences::save(platform, self.background, &path[..length]);
+                let saved = preferences::save(
+                    platform,
+                    self.background,
+                    self.preferences.border_color(),
+                    &path[..length],
+                    &self.dock_hidden,
+                );
 
                 if saved {
                     self.pview.set_status(locale::tr(locale::Text::WallpaperSaved));
@@ -2122,10 +2227,16 @@ impl Desktop {
 
     /// Элемент дока или меню под указателем.
     fn hit_chrome(&self, x: i32, y: i32) -> Option<dock::Hover> {
+        if let Some(context) = self.context {
+            if context.rect.contains(x, y) {
+                return None;
+            }
+        }
+
         if self.menu_open {
             let menu = dock::menu_rect(&self.dock, self.screen_width);
 
-            if let Some(index) = dock::menu_hit(&menu, x, y, self.dock.apps) {
+            if let Some(index) = dock::menu_hit(&menu, x, y, self.dock.menu_apps) {
                 return Some(dock::Hover::Menu(index));
             }
 
@@ -2271,8 +2382,80 @@ impl Desktop {
             repaint = repaint.max(Repaint::Window);
         }
 
-        // Правая кнопка в Paint берёт цвет пипеткой.
+        let context_hover = matches!(
+            self.context,
+            Some(context) if context.rect.contains(mouse.x, mouse.y)
+        );
+
+        if context_hover != self.context_hover {
+            self.context_hover = context_hover;
+            repaint = repaint.max(Repaint::Chrome);
+        } else if self.context.is_none() {
+            self.context_hover = false;
+        }
+
+        // Правая кнопка: контекстное меню иконки дока или пункта меню
+        // перфоратора. Пипетка Paint обрабатывается ниже, если меню нет.
         if right_is && !right_was {
+            if let Some(context) = self.context.take() {
+                self.context_hover = false;
+                self.damage = Some(dock_rect(context.rect));
+                repaint = repaint.max(Repaint::Windows);
+            }
+
+            if let Some(index) = self.dock.hit(mouse.x, mouse.y) {
+                if index > 0 && index - 1 < self.dock.visible {
+                    if let Some(app) = self.dock.builtin_at(index - 1) {
+                        let anchor = self.dock.item_rect(index);
+                        let rect = dock::context_rect(
+                            anchor,
+                            self.screen_width,
+                            self.screen_height,
+                            false,
+                        );
+                        self.context = Some(ContextMenu {
+                            action: ContextAction::Remove(app),
+                            rect,
+                        });
+                        self.context_hover = rect.contains(mouse.x, mouse.y);
+                        return repaint.max(Repaint::Chrome);
+                    }
+                }
+
+                return repaint;
+            }
+
+            if self.menu_open {
+                let menu = dock::menu_rect(&self.dock, self.screen_width);
+
+                if let Some(index) =
+                    dock::menu_hit(&menu, mouse.x, mouse.y, self.dock.menu_apps)
+                {
+                    if index < self.dock.builtin && self.dock_hidden[index] {
+                        let item = dock::menu_item_rect(&menu, index, self.dock.menu_apps);
+                        let rect = dock::context_rect(
+                            item,
+                            self.screen_width,
+                            self.screen_height,
+                            true,
+                        );
+                        self.context = Some(ContextMenu {
+                            action: ContextAction::Restore(index),
+                            rect,
+                        });
+                        self.context_hover = rect.contains(mouse.x, mouse.y);
+                        return repaint.max(Repaint::Chrome);
+                    }
+
+                    return repaint;
+                }
+
+                if menu.contains(mouse.x, mouse.y) {
+                    return repaint;
+                }
+            }
+
+            // Правая кнопка в Paint берёт цвет пипеткой.
             if let Some(App::Paint) = self.window_at(mouse.x, mouse.y) {
                 let index = App::Paint.index();
                 let content = self.windows[index].window.content();
@@ -2291,11 +2474,38 @@ impl Desktop {
         let mut closed_menu = false;
 
         if left_is && !left_was {
+            // 0. Пункт контекстного меню.
+            if let Some(context) = self.context.take() {
+                let inside = context.rect.contains(mouse.x, mouse.y);
+                self.context_hover = false;
+                self.damage = Some(dock_rect(context.rect));
+                repaint = repaint.max(Repaint::Windows);
+
+                if inside {
+                    self.menu_open = false;
+                    self.drag = None;
+                    self.resize = None;
+
+                    match context.action {
+                        ContextAction::Remove(app) => {
+                            self.remove_from_dock(platform, app)
+                        }
+                        ContextAction::Restore(app) => {
+                            self.restore_to_dock(platform, app)
+                        }
+                    }
+
+                    return Repaint::Full;
+                }
+            }
+
             // 1. Пункты открытого меню лончера.
             if self.menu_open {
                 let menu = dock::menu_rect(&self.dock, self.screen_width);
 
-                if let Some(index) = dock::menu_hit(&menu, mouse.x, mouse.y, self.dock.apps) {
+                if let Some(index) =
+                    dock::menu_hit(&menu, mouse.x, mouse.y, self.dock.menu_apps)
+                {
                     self.menu_open = false;
                     self.drag = None;
                     self.resize = None;
@@ -2303,7 +2513,7 @@ impl Desktop {
 
                     if index < self.dock.builtin {
                         self.open_app(App::ALL[index]);
-                    } else if index < self.dock.apps {
+                    } else if index < self.dock.menu_apps {
                         // Стороннее приложение из манифеста.
                         let external = index - self.dock.builtin;
 
@@ -2317,7 +2527,7 @@ impl Desktop {
                                 .launch_external(platform, external)
                                 .max(Repaint::Windows);
                         }
-                    } else if index == self.dock.apps {
+                    } else if index == self.dock.menu_apps {
                         if !platform.shutdown() {
                             self.terminal.push_line(locale::tr(locale::Text::TermShutdownFailed));
                         }
@@ -2357,13 +2567,15 @@ impl Desktop {
                     }
 
                     return repaint.max(Repaint::Chrome);
-                } else if index - 1 < self.dock.builtin {
+                } else if index - 1 < self.dock.visible {
                     // Встроенное приложение: показать окно.
-                    self.open_app(App::ALL[index - 1]);
+                    if let Some(app) = self.dock.builtin_at(index - 1) {
+                        self.open_app(App::ALL[app]);
+                    }
                 } else {
                     // Стороннее приложение: запустить его ELF-файл или
                     // вернуть фокус уже работающему.
-                    let external = index - 1 - self.dock.builtin;
+                    let external = index - 1 - self.dock.visible;
 
                     if sdk::active() || self.external_running[external] {
                         sdk::request_focus();
@@ -2514,6 +2726,10 @@ impl Desktop {
                             }
                             preferences::Outcome::BackgroundChanged => {
                                 self.background = self.preferences.color();
+                                repaint.max(Repaint::Full)
+                            }
+                            preferences::Outcome::BorderChanged => {
+                                window::set_border_color(self.preferences.border_color());
                                 repaint.max(Repaint::Full)
                             }
                             preferences::Outcome::TimezoneChanged => {
@@ -3049,9 +3265,12 @@ pub fn run(platform: &mut dyn Platform) -> ExitReason {
     let mut desktop =
         Desktop::new(screen_width, screen_height, app_count, config.color);
     desktop.preferences.set_color(config.color);
+    desktop.preferences.set_border_color(config.border_color);
+    window::set_border_color(config.border_color);
     desktop
         .preferences
         .set_wallpaper(&config.wallpaper[..config.wallpaper_len]);
+    desktop.set_dock_hidden(config.dock_hidden);
 
     if config.wallpaper_len > 0
         && desktop
@@ -3062,7 +3281,13 @@ pub fn run(platform: &mut dyn Platform) -> ExitReason {
         // чтобы при следующей загрузке не пытаться снова и снова.
         desktop.clear_wallpaper();
         desktop.preferences.set_wallpaper(&[]);
-        preferences::save(platform, config.color, &[]);
+        preferences::save(
+            platform,
+            config.color,
+            config.border_color,
+            &[],
+            &config.dock_hidden,
+        );
     }
     let timezone = platform.timezone_minutes();
     let timezone_saved = platform.timezone_saved();

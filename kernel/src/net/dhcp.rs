@@ -6,7 +6,8 @@
 //! вызывающая сторона оставляет статическую конфигурацию — это сохраняет
 //! совместимость с сетями без DHCP.
 
-use super::{put_u16, rtl8139};
+use super::put_u16;
+use crate::drivers::net;
 use crate::rtc;
 
 pub(crate) const SERVER_PORT: u16 = 67;
@@ -45,6 +46,20 @@ static mut OFFER: Config = Config {
     server: [0; 4],
 };
 
+/// Этап неблокирующего обмена с DHCP-сервером.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Idle,
+    Offer,
+    Ack,
+    Done,
+}
+
+static mut PHASE: Phase = Phase::Idle;
+static mut RETRIES: u8 = 0;
+static mut ELAPSED: u32 = 0;
+static mut LAST_SECOND: u32 = 0;
+
 /// Идёт ли сейчас обмен с DHCP-сервером.
 pub fn active() -> bool {
     unsafe { ACTIVE }
@@ -68,7 +83,7 @@ fn send(message_type: u8, requested: Option<[u8; 4]>, server: Option<[u8; 4]>) -
     // UDP: 8 байт заголовка + BOOTP (240) + параметры.
     let mut packet = [0u8; 320];
     let mut length = 240usize;
-    let mac = rtl8139::mac();
+    let mac = net::mac();
 
     packet[0] = BOOTREQUEST;
     packet[1] = 1; // Ethernet
@@ -170,7 +185,7 @@ pub fn handle(source_port: u16, destination_port: u16, data: &[u8]) {
     }
 
     // Ответ должен быть адресован нашей карте.
-    if data[28..34] != rtl8139::mac() {
+    if data[28..34] != net::mac() {
         return;
     }
 
@@ -206,98 +221,137 @@ pub fn handle(source_port: u16, destination_port: u16, data: &[u8]) {
     }
 }
 
-/// Ждёт ответ заданного типа не дольше `seconds` секунд.
-fn wait_for(expected: u8, seconds: u32) -> bool {
+/// Запускает обмен с DHCP-сервером, не дожидаясь ответа.
+///
+/// Раньше клиент блокировал загрузку до получения адреса. У e1000 в
+/// QEMU первый кадр после включения приёма задерживается примерно на
+/// секунду (таймер сброса очереди), поэтому загрузка заметно
+/// замедлялась. Теперь обмен продвигается из [`poll`](self::poll),
+/// который вызывается в простое оболочки.
+pub fn start() {
     unsafe {
-        EXPECTED = expected;
+        ACTIVE = true;
+        CONFIGURED = false;
+        PHASE = Phase::Offer;
+        EXPECTED = DHCPOFFER;
         RECEIVED = false;
+        RETRIES = 0;
+        ELAPSED = 0;
+        LAST_SECOND = rtc::second();
     }
 
-    let mut last = rtc::second();
-    let mut elapsed = 0u32;
+    // Неудачная отправка не фатальна: повтор будет по тайм-ауту.
+    let _ = send(DHCPDISCOVER, None, None);
+}
 
-    loop {
-        super::poll();
+fn tick() {
+    let now = rtc::second();
 
-        if unsafe { RECEIVED } {
-            return true;
-        }
-
-        for _ in 0..1000 {
-            core::hint::spin_loop();
-        }
-
-        let now = rtc::second();
-
-        if now != last {
-            elapsed += 1;
-            last = now;
-        }
-
-        if elapsed >= seconds {
-            return false;
+    unsafe {
+        if now != LAST_SECOND {
+            LAST_SECOND = now;
+            ELAPSED = ELAPSED.saturating_add(1);
         }
     }
 }
 
-/// Запрашивает конфигурацию у DHCP-сервера.
-pub fn configure() -> Option<Config> {
-    unsafe {
-        ACTIVE = true;
-        EXPECTED = 0;
-        RECEIVED = false;
+fn resend() {
+    let phase = unsafe { PHASE };
+
+    match phase {
+        Phase::Offer => {
+            let _ = send(DHCPDISCOVER, None, None);
+        }
+        Phase::Ack => {
+            let offer = unsafe { OFFER };
+            let _ = send(
+                DHCPREQUEST,
+                Some(offer.address),
+                Some(offer.server),
+            );
+        }
+        _ => {}
     }
+}
 
-    let mut offer = None;
-
-    for _ in 0..2 {
-        if !send(DHCPDISCOVER, None, None) {
-            break;
-        }
-
-        if wait_for(DHCPOFFER, 1) {
-            offer = Some(unsafe { OFFER });
-            break;
-        }
-    }
-
-    let Some(offer) = offer else {
-        unsafe {
-            ACTIVE = false;
-        }
+/// Продвигает обмен с DHCP-сервером. Возвращает готовую конфигурацию,
+/// когда получен ACK.
+pub fn poll() -> Option<Config> {
+    if matches!(unsafe { PHASE }, Phase::Idle | Phase::Done) {
         return None;
+    }
+
+    tick();
+
+    if unsafe { RECEIVED } {
+        match unsafe { PHASE } {
+            Phase::Offer => {
+                let offer = unsafe { OFFER };
+
+                if send(
+                    DHCPREQUEST,
+                    Some(offer.address),
+                    Some(offer.server),
+                ) {
+                    unsafe {
+                        PHASE = Phase::Ack;
+                        EXPECTED = DHCPACK;
+                        RECEIVED = false;
+                        RETRIES = 0;
+                        ELAPSED = 0;
+                    }
+                } else {
+                    unsafe {
+                        RECEIVED = false;
+                    }
+                }
+            }
+            Phase::Ack => {
+                unsafe {
+                    ACTIVE = false;
+                    CONFIGURED = true;
+                    PHASE = Phase::Done;
+                    RECEIVED = false;
+                }
+
+                return Some(unsafe { OFFER });
+            }
+            _ => {
+                unsafe {
+                    RECEIVED = false;
+                }
+            }
+        }
+    }
+
+    let timeout = match unsafe { PHASE } {
+        Phase::Offer => 1,
+        Phase::Ack => 2,
+        _ => 0,
     };
 
-    let mut acknowledged = false;
-
-    for _ in 0..2 {
-        if !send(
-            DHCPREQUEST,
-            Some(offer.address),
-            Some(offer.server),
-        ) {
-            break;
-        }
-
-        if wait_for(DHCPACK, 2) {
-            acknowledged = true;
-            break;
-        }
-    }
-
-    unsafe {
-        ACTIVE = false;
-    }
-
-    if !acknowledged {
+    if timeout == 0 || unsafe { ELAPSED } < timeout {
         return None;
     }
 
-    unsafe {
-        CONFIGURED = true;
+    let retry = unsafe {
+        if RETRIES + 1 < 2 {
+            RETRIES += 1;
+            ELAPSED = 0;
+            RECEIVED = false;
+            true
+        } else {
+            ACTIVE = false;
+            PHASE = Phase::Done;
+            false
+        }
+    };
+
+    if retry {
+        resend();
     }
 
-    Some(offer)
+    None
 }
 
 /// Число единичных бит в маске — для записи вида `/24`.

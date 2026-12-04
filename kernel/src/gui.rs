@@ -519,6 +519,10 @@ impl pdesk::Platform for KernelPlatform {
     }
 
     fn idle(&mut self) {
+        // В простое оболочки продвигаем сетевой стек: так завершается
+        // DHCP и обслуживаются входящие кадры без блокировки загрузки.
+        crate::net::poll();
+
         unsafe {
             asm!("pause", options(nomem, nostack, preserves_flags));
         }

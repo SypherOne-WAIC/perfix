@@ -560,6 +560,9 @@ loop {
         }
 
         keyboard::Key::None => {
+            // Обслуживаем сеть в простое, чтобы DHCP завершился и без GUI.
+            net::poll();
+
             unsafe {
                 asm!("pause", options(nomem, nostack, preserves_flags));
             }

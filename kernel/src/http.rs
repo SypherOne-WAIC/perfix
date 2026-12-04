@@ -186,7 +186,7 @@ fn build_request(url: &Url, body: Option<&[u8]>) -> ([u8; 2048], usize) {
     push(
         &mut request,
         &mut length,
-        b"\r\nUser-Agent: Perfix/0.3.4\r\nConnection: close\r\n",
+        b"\r\nUser-Agent: Perfix/0.3.5\r\nConnection: close\r\n",
     );
 
     if let Some(body) = body {

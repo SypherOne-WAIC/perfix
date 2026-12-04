@@ -3,7 +3,59 @@
 //! Кнопки расположены справа, как в Windows: свернуть, развернуть, закрыть.
 //! Значки рисуются примитивами — без растровых картинок.
 
-use crate::{Platform, BORDER_COLOR, TITLE_COLOR, TITLE_TEXT_COLOR, WINDOW_COLOR};
+use core::sync::atomic::{AtomicU32, Ordering};
+
+use crate::{Platform, TITLE_COLOR, WINDOW_COLOR};
+
+/// Настраиваемый цвет рамки и заголовка окон. Хранится глобально, чтобы его
+/// использовали и окна встроенных приложений, и окна сторонних программ.
+static WINDOW_BORDER_COLOR: AtomicU32 = AtomicU32::new(TITLE_COLOR);
+
+/// Задаёт цвет рамок и заголовков всех окон.
+pub fn set_border_color(color: u32) {
+    WINDOW_BORDER_COLOR.store(color, Ordering::Relaxed);
+}
+
+/// Текущий цвет рамок и заголовков окон.
+pub fn border_color() -> u32 {
+    WINDOW_BORDER_COLOR.load(Ordering::Relaxed)
+}
+
+/// Достаточно ли светлый цвет, чтобы рисовать на нём тёмный текст.
+fn is_light(color: u32) -> bool {
+    let red = (color >> 16) & 0xff;
+    let green = (color >> 8) & 0xff;
+    let blue = color & 0xff;
+    red * 299 + green * 587 + blue * 114 >= 140_000
+}
+
+/// Цвет текста и значков на фоне рамки.
+fn frame_text_color(frame: u32) -> u32 {
+    if is_light(frame) {
+        0x00101010
+    } else {
+        0x00ffffff
+    }
+}
+
+/// Подсветка кнопок заголовка: светлее на тёмной рамке и темнее на светлой.
+fn button_hover_color(frame: u32) -> u32 {
+    let red = (frame >> 16) & 0xff;
+    let green = (frame >> 8) & 0xff;
+    let blue = frame & 0xff;
+
+    let (red, green, blue) = if is_light(frame) {
+        (red * 4 / 5, green * 4 / 5, blue * 4 / 5)
+    } else {
+        (
+            red + (255 - red) / 4,
+            green + (255 - green) / 4,
+            blue + (255 - blue) / 4,
+        )
+    };
+
+    (red << 16) | (green << 8) | blue
+}
 
 /// Толщина рамки окна в пикселях.
 pub const BORDER: i32 = 2;
@@ -16,12 +68,8 @@ pub const RESIZE_GRIP: i32 = 5;
 
 /// Ширина кнопки управления.
 const BUTTON_WIDTH: i32 = 40;
-/// Подсветка кнопок «свернуть» и «развернуть».
-const BUTTON_HOVER: u32 = 0x003a4a5a;
 /// Подсветка кнопки закрытия.
 const BUTTON_CLOSE_HOVER: u32 = 0x00e81123;
-const GLYPH_COLOR: u32 = 0x00e0e0e0;
-const GLYPH_HOVER_COLOR: u32 = 0x00ffffff;
 
 /// Кнопка управления окном в заголовке.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -230,7 +278,10 @@ impl Window {
 impl Window {
     /// Рисует рамку, заголовок, кнопки управления и фон окна.
     pub fn paint(&self, platform: &mut dyn Platform, maximized: bool, hover: Option<Control>) {
-        platform.fill_rect(self.x, self.y, self.width, self.height, BORDER_COLOR);
+        let frame = WINDOW_BORDER_COLOR.load(Ordering::Relaxed);
+        let text_color = frame_text_color(frame);
+
+        platform.fill_rect(self.x, self.y, self.width, self.height, frame);
 
         platform.fill_rect(
             self.x + BORDER,
@@ -245,7 +296,7 @@ impl Window {
             self.y + BORDER,
             self.width - 2 * BORDER,
             TITLE_HEIGHT,
-            TITLE_COLOR,
+            frame,
         );
 
         // Кнопки справа: свернуть, развернуть, закрыть.
@@ -256,14 +307,20 @@ impl Window {
             let background = if highlighted {
                 match control {
                     Control::Close => BUTTON_CLOSE_HOVER,
-                    _ => BUTTON_HOVER,
+                    _ => button_hover_color(frame),
                 }
             } else {
-                TITLE_COLOR
+                frame
+            };
+
+            let glyph_color = if highlighted && control == Control::Close {
+                0x00ffffff
+            } else {
+                text_color
             };
 
             platform.fill_rect(rect.x, rect.y, rect.width, rect.height, background);
-            draw_glyph(platform, control, rect, maximized, highlighted);
+            draw_glyph(platform, control, rect, maximized, glyph_color);
         }
 
         // Название окна — слева, чтобы не залезать на кнопки.
@@ -278,26 +335,21 @@ impl Window {
                 text_x,
                 self.y + BORDER + (TITLE_HEIGHT - crate::terminal::CHAR_HEIGHT) / 2,
                 &title[..max_chars],
-                TITLE_TEXT_COLOR,
-                TITLE_COLOR,
+                text_color,
+                frame,
             );
         }
     }
 }
 
 /// Рисует значок кнопки управления.
-fn draw_glyph(    platform: &mut dyn Platform,
+fn draw_glyph(
+    platform: &mut dyn Platform,
     control: Control,
     rect: Rect,
     maximized: bool,
-    highlighted: bool,
+    color: u32,
 ) {
-    let color = if highlighted {
-        GLYPH_HOVER_COLOR
-    } else {
-        GLYPH_COLOR
-    };
-
     let center_x = rect.x + rect.width / 2;
     let center_y = rect.y + rect.height / 2;
 

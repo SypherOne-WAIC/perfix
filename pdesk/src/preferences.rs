@@ -6,13 +6,14 @@
 //! перезагрузку. На установочном носителе без домашнего каталога
 //! настройка действует только до выключения.
 
+use crate::dock::APP_COUNT;
 use crate::locale::{tr, Text};
 use crate::{Platform, TEXT_COLOR, TITLE_COLOR, WINDOW_COLOR, window};
 
 /// Ширина клиентской области окна.
 pub const CONTENT_WIDTH: i32 = 520;
 /// Высота клиентской области окна.
-pub const CONTENT_HEIGHT: i32 = 330;
+pub const CONTENT_HEIGHT: i32 = 460;
 
 const TAB_HEIGHT: i32 = 32;
 const TAB_BACKGROUND: u32 = 0x001a222b;
@@ -68,6 +69,15 @@ const RGB_GROUP_X: [i32; 3] = [16, 180, 344];
 const RGB_STEP: u8 = 16;
 const BUTTON_SIZE: i32 = 24;
 
+const BORDER_LABEL_TOP: i32 = 304;
+const BORDER_PALETTE_X: i32 = 16;
+const BORDER_PALETTE_Y: i32 = 328;
+const BORDER_PALETTE_COLUMNS: usize = 6;
+const BORDER_PALETTE_ROWS: usize = 2;
+const BORDER_PREVIEW_X: i32 = 312;
+const BORDER_PREVIEW_WIDTH: i32 = 192;
+const BORDER_PREVIEW_HEIGHT: i32 = 64;
+
 /// Палитра готовых цветов фона.
 const PALETTE: [u32; PALETTE_COLUMNS * PALETTE_ROWS] = [
     0x001b2b38,
@@ -90,6 +100,25 @@ const PALETTE: [u32; PALETTE_COLUMNS * PALETTE_ROWS] = [
     0x0048a0d0,
 ];
 
+/// Цвет рамок и заголовков окон по умолчанию.
+pub const DEFAULT_BORDER_COLOR: u32 = crate::TITLE_COLOR;
+
+/// Палитра готовых цветов рамок и заголовков окон.
+const BORDER_PALETTE: [u32; BORDER_PALETTE_COLUMNS * BORDER_PALETTE_ROWS] = [
+    0x002c5a7c,
+    0x005a6a7a,
+    0x0060b8e8,
+    0x003a8a5a,
+    0x00d07a20,
+    0x00e81123,
+    0x00c8d0d8,
+    0x00ffffff,
+    0x003a3a3a,
+    0x008a6a3a,
+    0x006a3a8a,
+    0x00000000,
+];
+
 /// Цвет фона по умолчанию.
 pub const DEFAULT_COLOR: u32 = 0x001b2b38;
 
@@ -102,6 +131,8 @@ pub enum Outcome {
     Redraw,
     /// Изменён цвет фона рабочего стола.
     BackgroundChanged,
+    /// Изменён цвет рамок окон.
+    BorderChanged,
     /// Изменён часовой пояс.
     TimezoneChanged,
     /// Фотография рабочего стола убрана.
@@ -112,10 +143,13 @@ pub enum Outcome {
 pub struct Preferences {
     tab: usize,
     color: u32,
+    border_color: u32,
     timezone: i32,
     timezone_saved: bool,
     wallpaper: [u8; WALLPAPER_CAPACITY],
     wallpaper_len: usize,
+    /// Какие встроенные приложения убраны из дока.
+    dock_hidden: [bool; APP_COUNT],
     /// Открыто ли маленькое окно со спонсорами.
     sponsors_open: bool,
 }
@@ -125,10 +159,12 @@ impl Preferences {
         Self {
             tab: 0,
             color: DEFAULT_COLOR,
+            border_color: DEFAULT_BORDER_COLOR,
             timezone: 0,
             timezone_saved: true,
             wallpaper: [0; WALLPAPER_CAPACITY],
             wallpaper_len: 0,
+            dock_hidden: [false; APP_COUNT],
             sponsors_open: false,
         }
     }
@@ -143,8 +179,20 @@ impl Preferences {
         self.color = color;
     }
 
+    pub fn set_border_color(&mut self, color: u32) {
+        self.border_color = color;
+    }
+
+    pub fn set_dock_hidden(&mut self, hidden: [bool; APP_COUNT]) {
+        self.dock_hidden = hidden;
+    }
+
     pub fn color(&self) -> u32 {
         self.color
+    }
+
+    pub fn border_color(&self) -> u32 {
+        self.border_color
     }
 
     pub fn set_timezone(&mut self, minutes: i32, saved: bool) {
@@ -162,6 +210,7 @@ impl Preferences {
                 platform,
                 area,
                 self.color,
+                self.border_color,
                 &self.wallpaper[..self.wallpaper_len],
             ),
             1 => paint_about(platform, area),
@@ -299,6 +348,12 @@ impl Preferences {
             }
         }
 
+        for index in 0..BORDER_PALETTE.len() {
+            if border_swatch_rect(index).contains(local_x, local_y) {
+                return self.apply_border(platform, BORDER_PALETTE[index]);
+            }
+        }
+
         for (channel, group_x) in RGB_GROUP_X.iter().enumerate() {
             if minus_rect(*group_x).contains(local_x, local_y) {
                 return self.adjust(platform, channel, -1);
@@ -311,7 +366,13 @@ impl Preferences {
 
         if self.wallpaper_len > 0 && wallpaper_clear_rect(area).contains(x, y) {
             self.wallpaper_len = 0;
-            save(platform, self.color, &[]);
+            save(
+                platform,
+                self.color,
+                self.border_color,
+                &[],
+                &self.dock_hidden,
+            );
             return Outcome::WallpaperCleared;
         }
 
@@ -339,8 +400,30 @@ impl Preferences {
         }
 
         self.color = color;
-        save(platform, color, &self.wallpaper[..self.wallpaper_len]);
+        save(
+            platform,
+            color,
+            self.border_color,
+            &self.wallpaper[..self.wallpaper_len],
+            &self.dock_hidden,
+        );
         Outcome::BackgroundChanged
+    }
+
+    fn apply_border(&mut self, platform: &mut dyn Platform, color: u32) -> Outcome {
+        if color == self.border_color {
+            return Outcome::Redraw;
+        }
+
+        self.border_color = color;
+        save(
+            platform,
+            self.color,
+            color,
+            &self.wallpaper[..self.wallpaper_len],
+            &self.dock_hidden,
+        );
+        Outcome::BorderChanged
     }
 }
 
@@ -393,6 +476,7 @@ fn paint_look_and_feel(
     platform: &mut dyn Platform,
     area: window::Rect,
     color: u32,
+    border_color: u32,
     wallpaper: &[u8],
 ) {
     platform.draw_text(
@@ -497,7 +581,58 @@ fn paint_look_and_feel(
 
     platform.draw_text(
         area.x + PALETTE_X,
-        area.y + 306,
+        area.y + BORDER_LABEL_TOP,
+        tr(Text::PrefWindowBorders),
+        SECTION_COLOR,
+        WINDOW_COLOR,
+    );
+
+    for index in 0..BORDER_PALETTE.len() {
+        let rect = border_swatch_rect(index);
+        let x = area.x + rect.x;
+        let y = area.y + rect.y;
+
+        platform.fill_rect(x, y, rect.width, rect.height, BORDER_PALETTE[index]);
+
+        if BORDER_PALETTE[index] == border_color {
+            platform.draw_rect(x - 2, y - 2, rect.width + 4, rect.height + 4, 0x00ffffff);
+            platform.draw_rect(x - 3, y - 3, rect.width + 6, rect.height + 6, TAB_ACTIVE);
+        } else {
+            platform.draw_rect(x, y, rect.width, rect.height, BUTTON_BORDER);
+        }
+    }
+
+    // Образец выбранного цвета рамки справа от палитры.
+    let preview_x = area.x + BORDER_PREVIEW_X;
+    let preview_y = area.y + BORDER_PALETTE_Y;
+    platform.fill_rect(
+        preview_x,
+        preview_y,
+        BORDER_PREVIEW_WIDTH,
+        BORDER_PREVIEW_HEIGHT,
+        border_color,
+    );
+    platform.draw_rect(
+        preview_x,
+        preview_y,
+        BORDER_PREVIEW_WIDTH,
+        BORDER_PREVIEW_HEIGHT,
+        BUTTON_BORDER,
+    );
+
+    let mut hex = [b'#'; 7];
+    hex_encode(border_color, &mut hex[1..]);
+    platform.draw_text(
+        preview_x + (BORDER_PREVIEW_WIDTH - 7 * 8) / 2,
+        preview_y + BORDER_PREVIEW_HEIGHT + 8,
+        &hex,
+        SECTION_COLOR,
+        WINDOW_COLOR,
+    );
+
+    platform.draw_text(
+        area.x + PALETTE_X,
+        area.y + 430,
         tr(Text::PrefSavedAutomatically),
         HINT_COLOR,
         WINDOW_COLOR,
@@ -864,6 +999,18 @@ fn swatch_rect(index: usize) -> window::Rect {
     }
 }
 
+fn border_swatch_rect(index: usize) -> window::Rect {
+    let column = (index % BORDER_PALETTE_COLUMNS) as i32;
+    let row = (index / BORDER_PALETTE_COLUMNS) as i32;
+
+    window::Rect {
+        x: BORDER_PALETTE_X + column * (SWATCH_WIDTH + SWATCH_GAP),
+        y: BORDER_PALETTE_Y + row * (SWATCH_HEIGHT + SWATCH_GAP),
+        width: SWATCH_WIDTH,
+        height: SWATCH_HEIGHT,
+    }
+}
+
 fn minus_rect(group_x: i32) -> window::Rect {
     window::Rect {
         x: group_x + 20,
@@ -916,16 +1063,20 @@ fn config_path(platform: &mut dyn Platform, out: &mut [u8]) -> Option<usize> {
 /// Настройки рабочего стола из `~/.pdesk.conf`.
 pub struct Config {
     pub color: u32,
+    pub border_color: u32,
     pub wallpaper: [u8; WALLPAPER_CAPACITY],
     pub wallpaper_len: usize,
+    pub dock_hidden: [bool; APP_COUNT],
 }
 
 impl Config {
     fn new() -> Self {
         Self {
             color: DEFAULT_COLOR,
+            border_color: DEFAULT_BORDER_COLOR,
             wallpaper: [0; WALLPAPER_CAPACITY],
             wallpaper_len: 0,
+            dock_hidden: [false; APP_COUNT],
         }
     }
 }
@@ -953,13 +1104,19 @@ pub fn load(platform: &mut dyn Platform) -> Config {
 ///
 /// Ошибки записи не мешают работе: настройка остаётся применённой до
 /// конца сеанса.
-pub fn save(platform: &mut dyn Platform, color: u32, wallpaper: &[u8]) -> bool {
+pub fn save(
+    platform: &mut dyn Platform,
+    color: u32,
+    border_color: u32,
+    wallpaper: &[u8],
+    dock_hidden: &[bool; APP_COUNT],
+) -> bool {
     let mut path = [0u8; 128];
     let Some(path_len) = config_path(platform, &mut path) else {
         return false;
     };
 
-    let mut text = [0u8; WALLPAPER_CAPACITY + 64];
+    let mut text = [0u8; WALLPAPER_CAPACITY + 96];
     let mut length = 0usize;
 
     for &byte in b"background=" {
@@ -971,6 +1128,29 @@ pub fn save(platform: &mut dyn Platform, color: u32, wallpaper: &[u8]) -> bool {
     hex_encode(color, &mut hex);
     text[length..length + 6].copy_from_slice(&hex);
     length += 6;
+    text[length] = b'\n';
+    length += 1;
+
+    for &byte in b"border=" {
+        text[length] = byte;
+        length += 1;
+    }
+
+    hex_encode(border_color, &mut hex);
+    text[length..length + 6].copy_from_slice(&hex);
+    length += 6;
+    text[length] = b'\n';
+    length += 1;
+
+    for &byte in b"dock_hidden=" {
+        text[length] = byte;
+        length += 1;
+    }
+
+    let mut mask = [b'0'; 8];
+    hex_encode(dock_mask(dock_hidden), &mut mask);
+    text[length..length + 8].copy_from_slice(&mask);
+    length += 8;
     text[length] = b'\n';
     length += 1;
 
@@ -1007,12 +1187,53 @@ fn parse(text: &[u8], config: &mut Config) {
 
         if let Some(value) = line.strip_prefix(b"background=") {
             config.color = parse_color(value);
+        } else if let Some(value) = line.strip_prefix(b"border=") {
+            config.border_color = parse_color(value);
         } else if let Some(value) = line.strip_prefix(b"wallpaper=") {
             config.wallpaper_len = value.len().min(config.wallpaper.len());
             config.wallpaper[..config.wallpaper_len]
                 .copy_from_slice(&value[..config.wallpaper_len]);
+        } else if let Some(value) = line.strip_prefix(b"dock_hidden=") {
+            config.dock_hidden = parse_dock_hidden(value);
         }
     }
+}
+
+/// Собирает маску убранных из дока приложений.
+fn dock_mask(hidden: &[bool; APP_COUNT]) -> u32 {
+    let mut mask = 0u32;
+
+    for (index, &hidden) in hidden.iter().enumerate().take(32) {
+        if hidden {
+            mask |= 1 << index;
+        }
+    }
+
+    mask
+}
+
+/// Разбирает маску убранных из дока приложений.
+fn parse_dock_hidden(value: &[u8]) -> [bool; APP_COUNT] {
+    let mut mask = 0u32;
+
+    for &byte in value.iter().take(8) {
+        let digit = match byte {
+            b'0'..=b'9' => (byte - b'0') as u32,
+            b'a'..=b'f' => (byte - b'a' + 10) as u32,
+            b'A'..=b'F' => (byte - b'A' + 10) as u32,
+            _ => return [false; APP_COUNT],
+        };
+
+        mask = (mask << 4) | digit;
+    }
+
+    let mut hidden = [false; APP_COUNT];
+
+    for (index, slot) in hidden.iter_mut().enumerate() {
+        *slot = mask & (1 << index) != 0;
+    }
+
+    hidden
 }
 
 fn parse_color(value: &[u8]) -> u32 {

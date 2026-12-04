@@ -104,12 +104,18 @@ pub struct Dock {
     pub height: i32,
     /// Количество иконок: лончер и видимые приложения.
     pub items: usize,
-    /// Количество видимых приложений (встроенные + сторонние).
+    /// Количество видимых приложений в доке (встроенные + сторонние).
     pub apps: usize,
-    /// Сколько первых приложений — встроенные.
+    /// Сколько всего встроенных приложений (включая убранные из дока).
     pub builtin: usize,
+    /// Сколько встроенных приложений сейчас видно в доке.
+    pub visible: usize,
+    /// Сколько пунктов меню занимают приложения (все встроенные + сторонние).
+    pub menu_apps: usize,
     /// Сколько приложений зарегистрировано манифестами.
     pub external: usize,
+    /// Индексы видимых встроенных приложений в порядке [`App::ALL`].
+    slots: [usize; APP_COUNT],
 }
 
 impl Dock {
@@ -118,10 +124,23 @@ impl Dock {
         screen_height: i32,
         builtin: usize,
         external: usize,
+        hidden: &[bool; APP_COUNT],
     ) -> Self {
         let builtin = builtin.min(APP_COUNT);
         let external = external.min(crate::sdk::MAX_APPS);
-        let apps = builtin + external;
+
+        let mut slots = [0usize; APP_COUNT];
+        let mut count = 0usize;
+
+        for index in 0..builtin {
+            if !hidden[index] {
+                slots[count] = index;
+                count += 1;
+            }
+        }
+
+        let visible = count;
+        let apps = visible + external;
         let items = apps + 1;
         let count = items as i32;
         let icons_width = count * ICON_SIZE + (count - 1) * ICON_GAP;
@@ -137,7 +156,19 @@ impl Dock {
             items,
             apps,
             builtin,
+            visible,
+            menu_apps: builtin + external,
             external,
+            slots,
+        }
+    }
+
+    /// Индекс встроенного приложения для видимой ячейки дока.
+    pub fn builtin_at(&self, slot: usize) -> Option<usize> {
+        if slot < self.visible {
+            Some(self.slots[slot])
+        } else {
+            None
         }
     }
 
@@ -147,24 +178,11 @@ impl Dock {
             return Icon::Perforator;
         }
 
-        if index - 1 >= self.builtin {
-            return Icon::External(index - 1 - self.builtin);
+        if index - 1 < self.visible {
+            return builtin_icon(self.slots[index - 1]);
         }
 
-        match index {
-            1 => Icon::Terminal,
-            2 => Icon::Browser,
-            3 => Icon::Files,
-            4 => Icon::Pview,
-            5 => Icon::Paint,
-            6 => Icon::Tetris,
-            7 => Icon::Snake,
-            8 => Icon::Editor,
-            9 => Icon::Music,
-            10 => Icon::Irc,
-            11 => Icon::Preferences,
-            _ => Icon::Installer,
-        }
+        Icon::External(index - 1 - self.visible)
     }
 
     pub fn item_rect(&self, index: usize) -> Rect {
@@ -276,6 +294,24 @@ fn paint_clock(platform: &mut dyn Platform, rect: Rect, clock: &[u8]) {
     }
 }
 
+
+/// Иконка встроенного приложения по индексу в [`App::ALL`].
+fn builtin_icon(index: usize) -> Icon {
+    match index {
+        0 => Icon::Terminal,
+        1 => Icon::Browser,
+        2 => Icon::Files,
+        3 => Icon::Pview,
+        4 => Icon::Paint,
+        5 => Icon::Tetris,
+        6 => Icon::Snake,
+        7 => Icon::Editor,
+        8 => Icon::Music,
+        9 => Icon::Irc,
+        10 => Icon::Preferences,
+        _ => Icon::Installer,
+    }
+}
 
 /// Рисует иконку на плитке.
 fn paint_icon(
@@ -542,7 +578,7 @@ fn paint_perforator(platform: &mut dyn Platform, rect: Rect) {
     platform.fill_rect(x + 37, y + 22, 5, 6, 0x00d8d8d8);
     platform.fill_rect(x + 41, y + 24, 2, 2, 0x00ffffff);
     // Рукоятка и курок.
-    platform.fill_rect(x + 10, y + 16, 8, 18, 0x00e0a020);
+    platform.fill_rect(x + 10, y + 16, 8, 18, 0x0060b8e8);
     platform.fill_rect(x + 16, y + 30, 4, 6, 0x00404040);
     // Сетевой шнур.
     platform.fill_rect(x + 6, y + 32, 6, 2, 0x00303030);
@@ -560,7 +596,7 @@ pub fn menu_items(apps: usize) -> usize {
 
 /// Прямоугольник меню — над иконкой перфоратора.
 pub fn menu_rect(dock: &Dock, screen_width: i32) -> Rect {
-    let apps = dock.apps as i32;
+    let apps = dock.menu_apps as i32;
     let system = MENU_EXTRA as i32;
     let height = 2 * MENU_PADDING
         + apps * MENU_ITEM_HEIGHT
@@ -637,6 +673,7 @@ pub fn paint_menu(
     dock: &Dock,
     registry: &Registry,
     external_icons: &[Option<image::Surface>],
+    hidden: &[bool; APP_COUNT],
 ) {
     platform.fill_rect(menu.x, menu.y, menu.width, menu.height, DOCK_BORDER);
     platform.fill_rect(
@@ -648,7 +685,7 @@ pub fn paint_menu(
     );
 
     let builtin = dock.builtin;
-    let apps = dock.apps;
+    let apps = dock.menu_apps;
 
     for index in 0..menu_items(apps) {
         let rect = menu_item_rect(menu, index, apps);
@@ -675,10 +712,106 @@ pub fn paint_menu(
             TEXT_COLOR,
             background,
         );
+
+        // Точка у приложения, убранного из дока: его можно вернуть
+        // правой кнопкой.
+        if index < builtin && hidden.get(index).copied().unwrap_or(false) {
+            platform.fill_rect(
+                rect.x + rect.width - 12,
+                rect.y + rect.height / 2 - 2,
+                4,
+                4,
+                0x0060e080,
+            );
+        }
     }
 
     // Разделитель между приложениями и системными пунктами.
     let separator_y =
         menu.y + MENU_PADDING + apps as i32 * MENU_ITEM_HEIGHT + MENU_SEPARATOR / 2;
     platform.fill_rect(menu.x + 6, separator_y, menu.width - 12, 1, DOCK_BORDER);
+}
+
+const CONTEXT_WIDTH: i32 = 168;
+const CONTEXT_ITEM_HEIGHT: i32 = 26;
+const CONTEXT_PADDING: i32 = 4;
+
+/// Прямоугольник контекстного меню рядом с элементом.
+///
+/// `to_right` используется для пунктов меню перфоратора: подсказка
+/// появляется сбоку, а для иконок дока — над иконкой.
+pub fn context_rect(
+    anchor: Rect,
+    screen_width: i32,
+    screen_height: i32,
+    to_right: bool,
+) -> Rect {
+    let height = 2 * CONTEXT_PADDING + CONTEXT_ITEM_HEIGHT;
+    let (mut x, mut y) = if to_right {
+        (
+            anchor.x + anchor.width + 4,
+            anchor.y + anchor.height / 2 - height / 2,
+        )
+    } else {
+        (
+            anchor.x + anchor.width / 2 - CONTEXT_WIDTH / 2,
+            anchor.y - height - 6,
+        )
+    };
+
+    if to_right && x + CONTEXT_WIDTH > screen_width - 8 {
+        x = anchor.x - CONTEXT_WIDTH - 4;
+    }
+
+    x = x.clamp(8, (screen_width - CONTEXT_WIDTH - 8).max(8));
+    y = y.clamp(8, (screen_height - height - 8).max(8));
+
+    Rect {
+        x,
+        y,
+        width: CONTEXT_WIDTH,
+        height,
+    }
+}
+
+/// Единственный пункт контекстного меню.
+pub fn context_item_rect(menu: &Rect) -> Rect {
+    Rect {
+        x: menu.x + CONTEXT_PADDING,
+        y: menu.y + CONTEXT_PADDING,
+        width: menu.width - 2 * CONTEXT_PADDING,
+        height: CONTEXT_ITEM_HEIGHT,
+    }
+}
+
+/// Рисует контекстное меню с одной командой.
+pub fn paint_context(
+    platform: &mut dyn Platform,
+    menu: &Rect,
+    label: &[u8],
+    hovered: bool,
+) {
+    platform.fill_rect(menu.x, menu.y, menu.width, menu.height, DOCK_BORDER);
+    platform.fill_rect(
+        menu.x + 2,
+        menu.y + 2,
+        menu.width - 4,
+        menu.height - 4,
+        MENU_COLOR,
+    );
+
+    let item = context_item_rect(menu);
+    let background = if hovered { ICON_HOVER_COLOR } else { MENU_COLOR };
+
+    if hovered {
+        platform.fill_rect(item.x, item.y, item.width, item.height, background);
+    }
+
+    platform.draw_text(
+        item.x + 8,
+        item.y + (item.height - 16) / 2,
+        label,
+        TEXT_COLOR,
+        background,
+    );
 }

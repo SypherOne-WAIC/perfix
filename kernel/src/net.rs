@@ -11,7 +11,7 @@ pub(crate) mod tcp;
 pub(crate) mod udp;
 
 use crate::rtc;
-use crate::drivers::net::rtl8139;
+use crate::drivers::net;
 use crate::timer;
 use crate::vga;
 
@@ -99,24 +99,16 @@ static mut LAST_REPLY: PingReply = PingReply::EMPTY;
 
 /// Инициализирует сетевую карту и получает конфигурацию по DHCP.
 pub fn init() -> bool {
-    let ok = rtl8139::init();
+    let ok = net::init();
 
     unsafe {
         READY = ok;
     }
 
     if ok {
-        if let Some(config) = dhcp::configure() {
-            unsafe {
-                ADDRESS = config.address;
-                NETMASK = config.netmask;
-                GATEWAY = config.gateway;
-
-                if config.dns != [0; 4] {
-                    DNS_SERVER = config.dns;
-                }
-            }
-        }
+        // Получение адреса не блокирует загрузку: обмен продвигается
+        // в net::poll, который вызывается из простоя оболочки.
+        dhcp::start();
     }
 
     ok
@@ -195,7 +187,7 @@ fn arp_store(ip: [u8; 4], mac: [u8; 6]) {
 
 fn send_arp_request(target: [u8; 4]) {
     let mut frame = [0u8; 60];
-    let mac = rtl8139::mac();
+    let mac = net::mac();
 
     frame[0..6].copy_from_slice(&BROADCAST_MAC);
     frame[6..12].copy_from_slice(&mac);
@@ -213,12 +205,12 @@ fn send_arp_request(target: [u8; 4]) {
     // MAC получателя пока неизвестен — нули.
     frame[38..42].copy_from_slice(&target);
 
-    rtl8139::send(&frame[..42]);
+    net::send(&frame[..42]);
 }
 
 fn send_arp_reply(target_mac: [u8; 6], target_ip: [u8; 4]) {
     let mut frame = [0u8; 60];
-    let mac = rtl8139::mac();
+    let mac = net::mac();
 
     frame[0..6].copy_from_slice(&target_mac);
     frame[6..12].copy_from_slice(&mac);
@@ -235,7 +227,7 @@ fn send_arp_reply(target_mac: [u8; 6], target_ip: [u8; 4]) {
     frame[32..38].copy_from_slice(&target_mac);
     frame[38..42].copy_from_slice(&target_ip);
 
-    rtl8139::send(&frame[..42]);
+    net::send(&frame[..42]);
 }
 
 fn handle_arp(frame: &[u8]) {
@@ -350,9 +342,21 @@ pub fn poll() {
     let mut frame = [0u8; MAX_FRAME];
 
     for _ in 0..16 {
-        match rtl8139::recv(&mut frame) {
+        match net::recv(&mut frame) {
             Some(length) => handle_frame(&frame[..length]),
             None => break,
+        }
+    }
+
+    if let Some(config) = dhcp::poll() {
+        unsafe {
+            ADDRESS = config.address;
+            NETMASK = config.netmask;
+            GATEWAY = config.gateway;
+
+            if config.dns != [0; 4] {
+                DNS_SERVER = config.dns;
+            }
         }
     }
 }
@@ -425,7 +429,7 @@ fn send_ipv4(destination: [u8; 4], protocol: u8, payload: &[u8]) -> bool {
         return false;
     };
 
-    let source_mac = rtl8139::mac();
+    let source_mac = net::mac();
     let mut frame = [0u8; MAX_FRAME];
 
     frame[0..6].copy_from_slice(&destination_mac);
@@ -457,7 +461,7 @@ fn send_ipv4(destination: [u8; 4], protocol: u8, payload: &[u8]) -> bool {
 
     frame[34..34 + payload.len()].copy_from_slice(payload);
 
-    rtl8139::send(&frame[..34 + payload.len()])
+    net::send(&frame[..34 + payload.len()])
 }
 
 /// Отправляет BOOTP/DHCP-датаграмму широковещательно с адреса
@@ -467,7 +471,7 @@ pub(crate) fn send_bootp(body: &[u8]) -> bool {
         return false;
     }
 
-    let source_mac = rtl8139::mac();
+    let source_mac = net::mac();
     let mut frame = [0u8; MAX_FRAME];
 
     frame[0..6].copy_from_slice(&BROADCAST_MAC);
@@ -498,7 +502,7 @@ pub(crate) fn send_bootp(body: &[u8]) -> bool {
     put_u16(&mut frame, 40, 0);
     frame[42..42 + body.len()].copy_from_slice(body);
 
-    rtl8139::send(&frame[..34 + udp_length])
+    net::send(&frame[..34 + udp_length])
 }
 
 pub(crate) fn parse_ipv4(text: &[u8]) -> Option<[u8; 4]> {
@@ -614,14 +618,15 @@ pub fn print_info(start_row: usize) -> usize {
     let mut line = [b' '; 80];
     let mut len = 0usize;
 
-    push_bytes(&mut line, &mut len, b"Network: RTL8139");
+    push_bytes(&mut line, &mut len, b"Network: ");
+    push_bytes(&mut line, &mut len, net::name().as_bytes());
     vga::print_at(row, 0, &line[..len]);
     row += 1;
 
     line = [b' '; 80];
     len = 0;
     push_bytes(&mut line, &mut len, b"MAC: ");
-    push_mac(&mut line, &mut len, rtl8139::mac());
+    push_mac(&mut line, &mut len, net::mac());
     vga::print_at(row, 0, &line[..len]);
     row += 1;
 
@@ -664,14 +669,11 @@ pub fn print_info(start_row: usize) -> usize {
     line = [b' '; 80];
     len = 0;
 
-    if rtl8139::link_up() {
+    if net::link_up() {
         push_bytes(&mut line, &mut len, b"Link: up");
-
-        if rtl8139::link_is_10mbit() {
-            push_bytes(&mut line, &mut len, b", 10 Mbps");
-        } else {
-            push_bytes(&mut line, &mut len, b", 100 Mbps");
-        }
+        push_bytes(&mut line, &mut len, b", ");
+        push_dec(&mut line, &mut len, net::link_speed_mbps() as usize);
+        push_bytes(&mut line, &mut len, b" Mbps");
     } else {
         push_bytes(&mut line, &mut len, b"Link: down");
     }
@@ -679,7 +681,7 @@ pub fn print_info(start_row: usize) -> usize {
     vga::print_at(row, 0, &line[..len]);
     row += 1;
 
-    let (rx_ok, rx_bad, tx_ok, tx_fail) = rtl8139::stats();
+    let (rx_ok, rx_bad, tx_ok, tx_fail) = net::stats();
 
     line = [b' '; 80];
     len = 0;

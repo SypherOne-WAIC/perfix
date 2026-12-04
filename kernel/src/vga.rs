@@ -75,6 +75,16 @@ static mut GUI_DIRTY_Y1: usize = 0;
 static mut CURSOR: Option<(usize, usize)> = None;
 static mut CONSOLE: [u8; MAX_WIDTH * MAX_HEIGHT * 2] =
     [0; MAX_WIDTH * MAX_HEIGHT * 2];
+/// Строка кадра для преобразования из теневого буфера в аппаратный формат.
+///
+/// Раньше `gui_present` писала в видеопамять по одному пикселю и заново
+/// вычисляла цвет для каждого из них. На старых картах (ATI Rage и
+/// подобных) в 16-битном режиме это делало перетаскивание окон очень
+/// медленным. Теперь строка сначала собирается в обычной памяти, а затем
+/// переносится во фреймбуфер одной операцией.
+static mut PRESENT_ROW: [u32; 2048] = [0; 2048];
+/// Сколько пикселей помещается в [`PRESENT_ROW`].
+const PRESENT_ROW_PIXELS: usize = 2048;
 
 /// Стандартная палитра VGA в формате 0x00RRGGBB.
 const PALETTE: [u32; 16] = [
@@ -1035,6 +1045,44 @@ pub fn gui_present() {
         },
         _ => false,
     };
+    let count = x1 - x0;
+    let scratch = core::ptr::addr_of_mut!(PRESENT_ROW) as *mut u8;
+
+    // Стандартная раскладка 16 бит: RRRRRGGGGGGBBBBB.
+    let fast_565 = unsafe {
+        PIXEL_BYTES == 2
+            && RED_POSITION == 11
+            && RED_SIZE == 5
+            && GREEN_POSITION == 5
+            && GREEN_SIZE == 6
+            && BLUE_POSITION == 0
+            && BLUE_SIZE == 5
+    };
+
+    // Сдвиги для произвольной 16-битной раскладки VBE.
+    let (r_shift, g_shift, b_shift, r_mask, g_mask, b_mask) = unsafe {
+        let r_shift = 8u32.saturating_sub(RED_SIZE as u32);
+        let g_shift = 8u32.saturating_sub(GREEN_SIZE as u32);
+        let b_shift = 8u32.saturating_sub(BLUE_SIZE as u32);
+        let mask = |bits: u8| {
+            if bits >= 32 {
+                u32::MAX
+            } else {
+                (1u32 << bits) - 1
+            }
+        };
+
+        (
+            r_shift,
+            g_shift,
+            b_shift,
+            mask(RED_SIZE),
+            mask(GREEN_SIZE),
+            mask(BLUE_SIZE),
+        )
+    };
+    let (r_pos, g_pos, b_pos) =
+        unsafe { (RED_POSITION as u32, GREEN_POSITION as u32, BLUE_POSITION as u32) };
 
     for row in y0..y1 {
         let source = unsafe { shadow.add(row * shadow_width + x0) };
@@ -1042,16 +1090,86 @@ pub fn gui_present() {
 
         if direct {
             // Совпадающий 32-битный формат: строка копируется как есть.
-            copy_bytes(source as usize, destination as usize, (x1 - x0) * 4);
-        } else {
-            for column in x0..x1 {
-                let color = unsafe { source.add(column - x0).read_volatile() };
-                store_pixel_raw(
-                    destination,
-                    (column - x0) * pixel_bytes,
-                    pack_color(color),
-                );
+            copy_bytes(source as usize, destination as usize, count * 4);
+            continue;
+        }
+
+        let mut done = 0usize;
+
+        while done < count {
+            let chunk = (count - done).min(PRESENT_ROW_PIXELS);
+
+            match pixel_bytes {
+                2 => {
+                    let line = scratch as *mut u16;
+
+                    if fast_565 {
+                        for index in 0..chunk {
+                            let color = unsafe { source.add(done + index).read_volatile() };
+                            let packed = ((color >> 8) & 0xf800)
+                                | ((color >> 5) & 0x07e0)
+                                | ((color >> 3) & 0x001f);
+
+                            unsafe { line.add(index).write(packed as u16) };
+                        }
+                    } else {
+                        for index in 0..chunk {
+                            let color = unsafe { source.add(done + index).read_volatile() };
+                            let red = ((color >> 16) & 0xff) >> r_shift & r_mask;
+                            let green = ((color >> 8) & 0xff) >> g_shift & g_mask;
+                            let blue = (color & 0xff) >> b_shift & b_mask;
+                            let packed =
+                                (red << r_pos) | (green << g_pos) | (blue << b_pos);
+
+                            unsafe { line.add(index).write(packed as u16) };
+                        }
+                    }
+
+                    present_row_16(
+                        scratch,
+                        unsafe { destination.add(done * 2) },
+                        chunk,
+                    );
+                }
+                3 => {
+                    for index in 0..chunk {
+                        let color = unsafe { source.add(done + index).read_volatile() };
+                        let packed = pack_color(color);
+
+                        unsafe {
+                            scratch
+                                .add(index * 3)
+                                .write_volatile(packed as u8);
+                            scratch
+                                .add(index * 3 + 1)
+                                .write_volatile((packed >> 8) as u8);
+                            scratch
+                                .add(index * 3 + 2)
+                                .write_volatile((packed >> 16) as u8);
+                        }
+                    }
+
+                    copy_bytes(
+                        scratch as usize,
+                        unsafe { destination.add(done * 3) } as usize,
+                        chunk * 3,
+                    );
+                }
+                _ => {
+                    // Нестандартная глубина: по пикселям, как раньше.
+                    for index in 0..chunk {
+                        let color = unsafe { source.add(done + index).read_volatile() };
+
+                        store_pixel_raw(
+                            destination,
+                            (done + index) * pixel_bytes,
+                            pack_color(color),
+                        );
+                    }
+                }
             }
+
+            done += chunk;
         }
     }
 
@@ -1060,6 +1178,57 @@ pub fn gui_present() {
         GUI_DIRTY_Y0 = usize::MAX;
         GUI_DIRTY_X1 = 0;
         GUI_DIRTY_Y1 = 0;
+    }
+}
+
+/// Переносит готовую строку 16-битных пикселей во фреймбуфер.
+///
+/// Запись парами (32 бита) уменьшает число обращений к видеопамяти вдвое,
+/// что особенно важно для старых карт без быстрого write-combining.
+fn present_row_16(scratch: *const u8, destination: *mut u8, count: usize) {
+    let bytes = count * 2;
+    let mut source_offset = 0usize;
+    let mut destination_offset = 0usize;
+
+    // Фреймбуфер выровнен, но x0 может быть нечётным.
+    if (destination as usize) & 3 != 0 && bytes >= 4 {
+        unsafe {
+            (destination as *mut u16).write_unaligned((scratch as *const u16).read());
+        }
+
+        source_offset = 2;
+        destination_offset = 2;
+    }
+
+    let remaining = bytes - destination_offset;
+
+    if ((destination as usize) + destination_offset) & 1 != 0 {
+        // Совсем невыровненный случай (нечёткий pitch): копируем побайтно.
+        copy_bytes(
+            unsafe { scratch.add(source_offset) } as usize,
+            unsafe { destination.add(destination_offset) } as usize,
+            remaining,
+        );
+        return;
+    }
+
+    let dwords = remaining / 4;
+
+    if dwords > 0 {
+        copy_dwords(
+            unsafe { scratch.add(source_offset) } as usize,
+            unsafe { destination.add(destination_offset) } as usize,
+            dwords,
+        );
+    }
+
+    let tail = remaining - dwords * 4;
+
+    if tail >= 2 {
+        let source = unsafe { scratch.add(source_offset + dwords * 4) } as *const u16;
+        let target = unsafe { destination.add(destination_offset + dwords * 4) } as *mut u16;
+
+        unsafe { target.write_unaligned(source.read()) };
     }
 }
 

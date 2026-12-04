@@ -486,6 +486,8 @@ messages! {
     AppInstaller { en: "Install", ru: "Установка", be: "Усталяванне" },
     Shutdown { en: "Shutdown", ru: "Выключить", be: "Выключыць" },
     ExitToShell { en: "Exit to shell", ru: "Выйти в оболочку", be: "Выйсці ў абалонку" },
+    DockRemove { en: "Remove", ru: "Убрать", be: "Прыбраць" },
+    DockRestore { en: "Return to dock", ru: "Вернуть в док", be: "Вярнуць у док" },
 
     // Экран входа.
     Login { en: "login", ru: "логин", be: "лагін" },
@@ -626,6 +628,7 @@ messages! {
     PrefAbout { en: "About", ru: "О системе", be: "Пра сістэму" },
     PrefDateTime { en: "Date & Time", ru: "Дата и время", be: "Дата і час" },
     PrefDesktopBackground { en: "Desktop background", ru: "Фон рабочего стола", be: "Фон працоўнага стала" },
+    PrefWindowBorders { en: "Window borders", ru: "Рамки окон", be: "Рамкі акон" },
     PrefWallpaper { en: "Wallpaper", ru: "Обои", be: "Шпалеры" },
     PrefNoWallpaper { en: "None - open a photo in pview and press W", ru: "Нет - откройте фото в pview и нажмите W", be: "Няма - адкрыйце фота ў pview і націсніце W" },
     PrefClear { en: "Clear", ru: "Убрать", be: "Прыбраць" },
