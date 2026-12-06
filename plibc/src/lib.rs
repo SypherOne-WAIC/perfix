@@ -11,6 +11,7 @@
 use core::ffi::{c_char, c_int};
 
 pub mod alloc;
+pub mod audio;
 pub mod errno;
 pub mod fcntl;
 pub mod pdesk;

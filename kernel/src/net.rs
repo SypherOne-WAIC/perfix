@@ -7,6 +7,7 @@
 
 pub(crate) mod dhcp;
 pub(crate) mod dns;
+pub(crate) mod sntp;
 pub(crate) mod tcp;
 pub(crate) mod udp;
 

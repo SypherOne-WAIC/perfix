@@ -1,0 +1,41 @@
+# TinyGL для Perfix
+
+Пакет требует Perfix 0.3.6 или новее: вывод кадра использует системный
+вызов `pdesk_draw_pixels_ex`, появившийся в этой версии.
+
+Пакет содержит библиотеку TinyGL 0.4.1, заголовки OpenGL-совместимого
+API и небольшую обёртку для вывода кадра в окно PDesk.
+
+## Состав
+
+- `/usr/include/GL/gl.h` — заголовок подмножества OpenGL 1.1;
+- `/usr/include/tinygl.h` — обёртка `tgl_*` для PDesk;
+- `/usr/lib/libtinygl.a` — TinyGL, обёртка PDesk и математические функции;
+- `/usr/share/doc/tinygl/` — лицензия и этот файл.
+
+## Сборка приложения
+
+```c
+#include <GL/gl.h>
+#include <tinygl.h>
+
+tgl_context *ctx = tgl_create(640, 480);
+tgl_make_current(ctx);
+
+/* ... обычные вызовы glBegin/glEnd/glClear ... */
+tgl_present(ctx);
+tgl_destroy(ctx);
+```
+
+`tgl_create` создаёт 16-битный буфер RGB565 и Z-буфер. `tgl_present`
+передаёт готовый кадр в клиентскую область окна PDesk. При изменении
+размера окна вызовите `tgl_resize` и заново настройте `glViewport`.
+
+Для сборки с TCC достаточно указать `-I/usr/include -ltinygl`. При
+сборке обычным gcc с plibc используйте `-I<plibc>/include` и
+`libplibc.a`.
+
+## Лицензия
+
+TinyGL распространяется по лицензии MIT. Полный текст —
+в `/usr/share/doc/tinygl/LICENSE`.

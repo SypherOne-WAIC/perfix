@@ -58,6 +58,11 @@ pub fn next() -> u32 {
     unsafe { NEXT }
 }
 
+/// Начало арены сразу за образом ядра и Multiboot-модулями.
+pub fn base() -> u32 {
+    unsafe { BASE }
+}
+
 /// Запоминает состояние арены для последующего [`release`].
 pub fn mark() -> u32 {
     unsafe { NEXT }

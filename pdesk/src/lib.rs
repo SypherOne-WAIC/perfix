@@ -18,9 +18,11 @@ mod image;
 mod locale;
 mod logo;
 mod login;
+mod screenshot;
 mod timezone;
 
 pub mod browser;
+pub mod clipboard;
 pub mod cursor;
 pub mod dock;
 pub mod editor;
@@ -233,6 +235,8 @@ pub enum Key {
     LayoutChanged,
     /// Запрос на выход из оболочки (Ctrl+Q).
     Quit,
+    /// Снимок экрана (Print Screen).
+    Screenshot,
 }
 
 /// Состояние мыши в пиксельных координатах экрана.
@@ -249,6 +253,9 @@ pub const BUTTON_LEFT: u8 = 0x01;
 pub const BUTTON_RIGHT: u8 = 0x02;
 /// Средняя кнопка мыши.
 pub const BUTTON_MIDDLE: u8 = 0x04;
+
+/// Версия графической оболочки.
+pub const VERSION: &str = "0.3.6";
 
 /// Цвета рабочего стола и окон в формате 0x00RRGGBB.
 pub const DESKTOP_COLOR: u32 = 0x001b2b38;
@@ -1011,6 +1018,8 @@ struct Desktop {
     control_hover: Option<(App, window::Control)>,
     /// Запрошен выход в консольную оболочку.
     quit_requested: bool,
+    /// Запрошен снимок экрана (Print Screen).
+    screenshot_requested: bool,
     /// Время и дата для часов в доке ("HH:MM\nDD.MM.YYYY").
     clock: [u8; 20],
     clock_len: usize,
@@ -1247,6 +1256,7 @@ impl Desktop {
             hover: None,
             control_hover: None,
             quit_requested: false,
+            screenshot_requested: false,
             clock: [0; 20],
             clock_len: 0,
             clock_ticks: 0,
@@ -1849,6 +1859,11 @@ impl Desktop {
     fn handle_key(&mut self, platform: &mut dyn Platform, key: Key) -> KeyOutcome {
         if key == Key::Quit {
             return KeyOutcome::Quit;
+        }
+
+        if key == Key::Screenshot {
+            self.screenshot_requested = true;
+            return KeyOutcome::Ignore;
         }
 
         if !self.windows[self.focus.index()].open {
@@ -3097,6 +3112,11 @@ impl Desktop {
 
         self.apply(platform, repaint);
 
+        if self.screenshot_requested {
+            self.screenshot_requested = false;
+            let _ = screenshot::capture(platform);
+        }
+
         // Рабочий стол уже нарисован без окна SDK: снимаем фон под ним
         // и передаём фокус приложению.
         if sdk::activation_pending() {
@@ -3114,6 +3134,15 @@ impl Desktop {
 
 /// Активный рабочий стол, которому SDK-сессия отдаёт управление.
 static mut ACTIVE_DESKTOP: *mut Desktop = core::ptr::null_mut();
+
+/// Статическое хранилище рабочего стола.
+///
+/// `Desktop` занимает около 190 КиБ. На стеке ядра (256 КиБ) он оставлял
+/// слишком мало места вложенным вызовам: чтение ext4 переполняло стек,
+/// затирало защитную зону и `.bss` — в том числе текущий язык интерфейса.
+/// Поэтому состояние оболочки хранится вне стека.
+static mut DESKTOP_STORAGE: core::mem::MaybeUninit<Desktop> =
+    core::mem::MaybeUninit::uninit();
 
 /// Выполняет один шаг рабочего стола из SDK-сессии.
 pub(crate) fn pump_desktop(platform: &mut dyn Platform) {
@@ -3262,8 +3291,17 @@ pub fn run(platform: &mut dyn Platform) -> ExitReason {
     };
 
     let config = preferences::load(platform);
-    let mut desktop =
-        Desktop::new(screen_width, screen_height, app_count, config.color);
+    // Создаём рабочий стол сразу в статическом хранилище, чтобы его
+    // ~190 КиБ не занимали стек ядра.
+    let desktop = unsafe {
+        let slot = core::ptr::addr_of_mut!(DESKTOP_STORAGE);
+        (*slot).write(Desktop::new(
+            screen_width,
+            screen_height,
+            app_count,
+            config.color,
+        ))
+    };
     desktop.preferences.set_color(config.color);
     desktop.preferences.set_border_color(config.border_color);
     window::set_border_color(config.border_color);
@@ -3307,7 +3345,7 @@ pub fn run(platform: &mut dyn Platform) -> ExitReason {
     platform.present();
 
     unsafe {
-        ACTIVE_DESKTOP = &mut desktop as *mut Desktop;
+        ACTIVE_DESKTOP = desktop as *mut Desktop;
     }
 
     loop {

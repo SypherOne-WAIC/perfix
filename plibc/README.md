@@ -68,6 +68,16 @@ bash tools/build-plibc-csrc.sh
 - `ctype.h`, `time.h`, `signal.h`, `setjmp.h`, `sys/stat.h`,
   `sys/mman.h`, `sys/time.h`: минимальные реализации (часть заглушек,
   достаточных для TCC и типовых программ).
+- `math.h`: `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `exp`,
+  `exp2`, `expm1`, `log`, `log2`, `log10`, `log1p`, `pow`, `sqrt`, `fabs`,
+  `floor`, `ceil`, `trunc`, `round`, `rint`, `fmod`, `frexp`, `ldexp`,
+  `modf`, `hypot`, `fmin`, `fmax`, `copysign` и `float`-обёртки. Реализация
+  не зависит от libm и libgcc.
+- `pdesk.h`: системные вызовы PDesk SDK, включая `pdesk_draw_pixels()` и
+  `pdesk_draw_pixels_ex()` для вывода буфера RGB565/RGB888/XRGB8888.
+- `audio.h`: неблокирующий вывод PCM через AC'97 —
+  `perfix_audio_write()` и `perfix_audio_stop()`. Формат: 48 кГц,
+  16 бит со знаком, стерео (чередующиеся L, R).
 
 ## Системные вызовы
 

@@ -110,3 +110,21 @@ pub fn modules_end() -> u32 {
 pub fn ram_kb() -> u64 {
     unsafe { RAM_KB }
 }
+
+/// Оценка занятой памяти в килобайтах.
+///
+/// Ядро с Multiboot-модулями занимает область от 1 МиБ до начала арены,
+/// а видеопамять под framebuffer учитывается отдельно. Отдельного учёта
+/// всех страниц в системе нет, поэтому это именно оценка для `fetch`.
+pub fn used_kb() -> u64 {
+    let image = (crate::arena::base() as u64).saturating_sub(0x10_0000);
+    let framebuffer = crate::vga::framebuffer_bytes() as u64;
+    let used = (image + framebuffer + 1023) / 1024;
+    let total = ram_kb();
+
+    if total > 0 {
+        used.min(total)
+    } else {
+        used
+    }
+}

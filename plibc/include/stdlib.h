@@ -23,6 +23,7 @@ void abort(void) __attribute__((noreturn));
 
 int atoi(const char *string);
 long atol(const char *string);
+double atof(const char *string);
 long strtol(const char *string, char **end, int base);
 unsigned long strtoul(const char *string, char **end, int base);
 long long strtoll(const char *string, char **end, int base);
@@ -33,6 +34,9 @@ long double strtold(const char *string, char **end);
 
 int abs(int value);
 long labs(long value);
+
+/* Внешние команды в Perfix не поддерживаются: system() всегда -1. */
+int system(const char *command);
 
 char *getenv(const char *name);
 int setenv(const char *name, const char *value, int overwrite);

@@ -3,7 +3,10 @@
 use core::ffi::{c_int, c_long, c_void};
 
 use crate::errno::{fail, EBADF, EIO};
-use crate::syscall::{syscall3, SYS_CLOSE, SYS_LSEEK, SYS_READ, SYS_WRITE};
+use crate::syscall::{
+    syscall2, syscall3, SYS_CLOSE, SYS_GETTIMEOFDAY, SYS_LSEEK, SYS_READ,
+    SYS_WRITE,
+};
 
 pub const SEEK_SET: c_int = 0;
 pub const SEEK_CUR: c_int = 1;
@@ -75,6 +78,30 @@ pub unsafe extern "C" fn lseek(
     }
 
     result as c_long
+}
+
+/// Заполняет секунды и микросекунды монотонного времени с загрузки.
+///
+/// Вызывается из C-части plibc: так `struct timeval` остаётся
+/// определённой в `time.h`, а с ядром общается только эта функция.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __plibc_gettimeofday(
+    seconds: *mut u32,
+    micros: *mut u32,
+) -> c_int {
+    if seconds.is_null() || micros.is_null() {
+        return fail(crate::errno::EINVAL);
+    }
+
+    let result = unsafe {
+        syscall2(SYS_GETTIMEOFDAY, seconds as u32, micros as u32)
+    };
+
+    if result < 0 {
+        return fail(EIO);
+    }
+
+    0
 }
 
 /// `sbrk` в стиле POSIX: сдвигает границу кучи на `increment` байт.

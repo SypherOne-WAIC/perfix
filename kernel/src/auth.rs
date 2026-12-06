@@ -176,6 +176,20 @@ pub fn home() -> &'static [u8] {
     unsafe { &SESSION_HOME[..SESSION_HOME_LEN] }
 }
 
+/// Имя текущего пользователя.
+///
+/// На установочном носителе сеанс ещё не открыт, поэтому возвращается
+/// `root` — так же, как система ведёт себя без `/etc/users`.
+pub fn username() -> &'static [u8] {
+    unsafe {
+        if SESSION_NAME_LEN > 0 {
+            &SESSION_NAME[..SESSION_NAME_LEN]
+        } else {
+            b"root"
+        }
+    }
+}
+
 /// Работает ли сеанс с правами суперпользователя.
 ///
 /// На установочном носителе без `/etc/users` это всегда `true`.

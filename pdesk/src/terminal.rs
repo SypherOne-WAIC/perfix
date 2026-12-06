@@ -5,6 +5,7 @@
 //! `kernel/src/pterm.rs`). Здесь хранятся только прокручиваемый буфер
 //! вывода, строка ввода и приглашение с раскладкой и каталогом.
 
+use crate::clipboard;
 use crate::locale::{tr, Text};
 use crate::{Key, Platform, PROMPT_COLOR, TEXT_COLOR, WINDOW_COLOR};
 
@@ -20,6 +21,20 @@ pub const CHAR_HEIGHT: i32 = 16;
 pub const PROMPT_CAPACITY: usize = 64;
 /// Ёмкость буфера вывода одной команды (строки через `\n`).
 pub const OUTPUT_CAPACITY: usize = COLS * ROWS + ROWS;
+
+/// Маркер растрового логотипа в выводе команды `fetch`.
+///
+/// Ядро не может нарисовать картинку в текстовую консоль, поэтому
+/// `fetch` печатает этот маркер отдельной строкой, а pterm сам
+/// подставляет настоящий логотип Perfix.
+pub const LOGO_MARKER: &[u8] = b"\x1b[PLOGO]";
+
+/// Сколько текстовых строк занимает логотип по высоте.
+pub const LOGO_ROWS: usize =
+    (crate::logo::HEIGHT as usize + CHAR_HEIGHT as usize - 1) / CHAR_HEIGHT as usize;
+
+/// Сколько логотипов может быть видно в прокрутке одновременно.
+const LOGO_SPANS: usize = 4;
 
 /// Сколько последних команд хранит история (как в консольной оболочке).
 const HISTORY_DEPTH: usize = 16;
@@ -58,6 +73,9 @@ pub struct Terminal {
     /// Состояние разбора escape-последовательностей вывода программы.
     session_esc: u8,
     session_param: u32,
+    /// Строки буфера, на которых нарисован растровый логотип `fetch`.
+    logo_rows: [usize; LOGO_SPANS],
+    logo_count: usize,
 }
 
 impl Terminal {
@@ -84,6 +102,8 @@ impl Terminal {
             session_col: 0,
             session_esc: 0,
             session_param: 0,
+            logo_rows: [0; LOGO_SPANS],
+            logo_count: 0,
         }
     }
 
@@ -109,6 +129,23 @@ impl Terminal {
             }
 
             self.count -= 1;
+
+            // Логотипы прокручиваются вместе с текстом; полностью
+            // ушедшие за верхнюю границу строки забываются.
+            let mut index = 0usize;
+
+            while index < self.logo_count {
+                if self.logo_rows[index] > 0 {
+                    self.logo_rows[index] -= 1;
+                    index += 1;
+                } else {
+                    for next in index + 1..self.logo_count {
+                        self.logo_rows[next - 1] = self.logo_rows[next];
+                    }
+
+                    self.logo_count -= 1;
+                }
+            }
         }
 
         let row = self.count;
@@ -119,19 +156,43 @@ impl Terminal {
     }
 
     /// Добавляет многострочный текст вывода команды.
+    ///
+    /// Строка-маркер [`LOGO_MARKER`] не попадает в буфер: вместо неё
+    /// запоминается место, где терминал должен нарисовать логотип.
     pub fn append_text(&mut self, text: &[u8]) {
         let mut start = 0usize;
 
         for (index, &byte) in text.iter().enumerate() {
             if byte == b'\n' {
-                self.push_line(&text[start..index]);
+                self.append_line(&text[start..index]);
                 start = index + 1;
             }
         }
 
         if start < text.len() {
-            self.push_line(&text[start..]);
+            self.append_line(&text[start..]);
         }
+    }
+
+    fn append_line(&mut self, line: &[u8]) {
+        if line.starts_with(LOGO_MARKER) {
+            self.add_logo();
+        } else {
+            self.push_line(line);
+        }
+    }
+
+    fn add_logo(&mut self) {
+        if self.logo_count == LOGO_SPANS {
+            for index in 1..LOGO_SPANS {
+                self.logo_rows[index - 1] = self.logo_rows[index];
+            }
+
+            self.logo_count -= 1;
+        }
+
+        self.logo_rows[self.logo_count] = self.count;
+        self.logo_count += 1;
     }
 
     /// Выводит в буфер строку с приглашением и введённой командой.
@@ -266,6 +327,7 @@ impl Terminal {
     /// Очищает экран терминала.
     pub fn clear(&mut self) {
         self.count = 0;
+        self.logo_count = 0;
     }
 
     /// Начинает новую сессию: очищает экран и печатает приветствие.
@@ -364,8 +426,59 @@ impl Terminal {
             Key::ArrowUp => self.history_previous(),
             Key::ArrowDown => self.history_next(),
 
+            Key::Control(b'c') => {
+                if self.input_len > 0 {
+                    clipboard::set(&self.input[..self.input_len]);
+                    true
+                } else {
+                    false
+                }
+            }
+
+            Key::Control(b'x') => {
+                if self.input_len > 0 {
+                    clipboard::set(&self.input[..self.input_len]);
+                    self.input_len = 0;
+                    self.cursor = 0;
+                    true
+                } else {
+                    false
+                }
+            }
+
+            Key::Control(b'v') => self.paste_clipboard(),
+
             _ => false,
         }
+    }
+
+    /// Вставляет буфер обмена в строку ввода.
+    fn paste_clipboard(&mut self) -> bool {
+        let text = clipboard::get();
+        if text.is_empty() {
+            return false;
+        }
+
+        let mut changed = false;
+
+        for &byte in text {
+            if byte == b'\n' || byte == b'\r' || byte < 0x20 {
+                continue;
+            }
+
+            if self.input_len + self.prompt_len >= COLS {
+                break;
+            }
+
+            self.input
+                .copy_within(self.cursor..self.input_len, self.cursor + 1);
+            self.input[self.cursor] = byte;
+            self.input_len += 1;
+            self.cursor += 1;
+            changed = true;
+        }
+
+        changed
     }
 
     /// Начинает сеанс интерактивной программы в окне pterm.
@@ -657,6 +770,27 @@ impl Terminal {
                 TEXT_COLOR,
                 WINDOW_COLOR,
             );
+        }
+
+        // Растровый логотип `fetch` рисуется поверх пустых колонок слева
+        // от полей. Показываем его только целиком, чтобы не залезть на
+        // рамку окна при прокрутке.
+        if area.width >= crate::logo::WIDTH {
+            for index in 0..self.logo_count {
+                let row = self.logo_rows[index];
+
+                if row < start || row >= self.count {
+                    continue;
+                }
+
+                let y = area.y + (row - start) as i32 * CHAR_HEIGHT;
+
+                if y + crate::logo::HEIGHT > area.y + area.height {
+                    continue;
+                }
+
+                crate::logo::paint(platform, area.x, y);
+            }
         }
 
         let input_y = area.y + (rows - 1) as i32 * CHAR_HEIGHT;

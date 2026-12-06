@@ -42,4 +42,5 @@ pub fn handle(payload: &[u8], source_ip: [u8; 4]) {
 
     super::dhcp::handle(source_port, destination_port, data);
     super::dns::handle(source_ip, source_port, destination_port, data);
+    super::sntp::handle(source_ip, source_port, destination_port, data);
 }

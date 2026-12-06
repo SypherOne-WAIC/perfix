@@ -18,8 +18,12 @@ pub const SYS_CLOSE: u32 = 6;
 pub const SYS_LSEEK: u32 = 19;
 /// `brk`.
 pub const SYS_BRK: u32 = 45;
+/// `gettimeofday` (в Perfix — монотонное время с момента загрузки).
+pub const SYS_GETTIMEOFDAY: u32 = 78;
 /// Графический вызов SDK PDesk.
 pub const SYS_PDESK: u32 = 0x500;
+/// Неблокирующий вывод PCM-звука.
+pub const SYS_AUDIO: u32 = 0x501;
 
 /// Универсальный вызов с тремя аргументами.
 #[inline(always)]

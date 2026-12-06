@@ -20,6 +20,8 @@ pub enum Key {
     Control(u8),
     /// Переключена раскладка (Right Ctrl).
     LayoutChanged,
+    /// Клавиша Print Screen.
+    PrintScreen,
     None,
 }
 
@@ -310,6 +312,10 @@ fn handle_scancode(sc: u8) -> Key {
                 0x49 => Key::PageUp,
                 0x51 => Key::PageDown,
                 0x53 => Key::Delete,
+                // Print Screen приходит как 0xE0 0x37 (иногда с
+                // фиктивным Shift 0x2A/0xAA), отпускание — 0xE0 0xB7.
+                0x37 => Key::PrintScreen,
+                0x2A | 0xAA => Key::None,
                 _ => Key::None,
             };
         }

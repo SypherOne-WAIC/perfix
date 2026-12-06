@@ -209,6 +209,32 @@ fn list(printer: &mut Printer) -> Result<(), store::Error> {
     Ok(())
 }
 
+/// Сколько пакетов установлено (каталогов в `InstalledPaks`).
+///
+/// Ошибки монтирования и чтения не выводятся: для сводки `fetch`
+/// достаточно показать ноль.
+pub fn installed_count() -> usize {
+    let Ok(filesystem) = store::mount_readonly() else {
+        return 0;
+    };
+
+    if !store::is_directory(&filesystem, INSTALLED_DIR) {
+        return 0;
+    }
+
+    let mut count = 0usize;
+
+    let _ = store::for_each_entry(&filesystem, INSTALLED_DIR, |_name, is_dir| {
+        if is_dir {
+            count += 1;
+        }
+
+        true
+    });
+
+    count
+}
+
 fn info(argument: &[u8], printer: &mut Printer) -> Result<(), store::Error> {
     let package = trim(argument);
 

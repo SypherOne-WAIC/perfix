@@ -73,6 +73,7 @@ impl pdesk::Platform for KernelPlatform {
                 keyboard::Key::PageUp => return Some(pdesk::Key::PageUp),
                 keyboard::Key::PageDown => return Some(pdesk::Key::PageDown),
                 keyboard::Key::LayoutChanged => return Some(pdesk::Key::LayoutChanged),
+                keyboard::Key::PrintScreen => return Some(pdesk::Key::Screenshot),
                 keyboard::Key::Control(b'q') => return Some(pdesk::Key::Quit),
                 keyboard::Key::Control(ch) => return Some(pdesk::Key::Control(ch)),
             }

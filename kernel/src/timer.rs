@@ -14,6 +14,8 @@ const PIT_FREQ: u64 = 1_193_182;
 const CALIBRATION_DIVISOR: u16 = 11_932;
 
 static mut TICKS_PER_SECOND: u64 = 0;
+/// Значение TSC при инициализации таймера, то есть вскоре после загрузки.
+static mut BOOT_TICKS: u64 = 0;
 
 /// Читает счётчик тактов процессора.
 pub fn rdtsc() -> u64 {
@@ -120,6 +122,26 @@ pub fn frequency() -> u64 {
 /// Выполняет калибровку заранее, чтобы первый вызов не тормозил.
 pub fn init() {
     ensure_calibrated();
+
+    // Запоминаем начало отсчёта только один раз: повторная инициализация
+    // не должна обнулять время работы системы.
+    unsafe {
+        if BOOT_TICKS == 0 {
+            BOOT_TICKS = rdtsc();
+        }
+    }
+}
+
+/// Время работы системы в секундах.
+pub fn uptime_seconds() -> u64 {
+    let boot = unsafe { BOOT_TICKS };
+
+    if boot == 0 {
+        return 0;
+    }
+
+    // `tenth_millis_since` возвращает десятые доли миллисекунды.
+    tenth_millis_since(boot) / 10_000
 }
 
 /// Текущее значение счётчика тактов.

@@ -73,6 +73,16 @@ int pdesk_draw_rect_outline(int x, int y, int width, int height,
                             unsigned int color);
 int pdesk_draw_image(int x, int y, int width, int height, const char *path);
 
+/* Пиксельные буферы (для TinyGL и других программ рендеринга) */
+#define PDESK_PIXELS_RGB565    1
+#define PDESK_PIXELS_RGB888    2
+#define PDESK_PIXELS_XRGB8888  3
+
+int pdesk_draw_pixels(int x, int y, int width, int height,
+                      const void *pixels, unsigned int format);
+int pdesk_draw_pixels_ex(int x, int y, int width, int height,
+                         const void *pixels, int stride, unsigned int format);
+
 /* События: возвращает 1, если событие получено, 0 при таймауте, -1 при ошибке */
 int pdesk_event_poll(pdesk_event *event, unsigned int timeout_ms);
 

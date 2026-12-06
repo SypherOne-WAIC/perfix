@@ -56,6 +56,7 @@ pub const OP_MENU_ADD_ITEM: u32 = 15;
 pub const OP_QUERY_SCREEN: u32 = 16;
 pub const OP_BEGIN_FRAME: u32 = 17;
 pub const OP_UNREGISTER_APP: u32 = 18;
+pub const OP_DRAW_PIXELS: u32 = 19;
 
 /// Аргументы графического вызова. Раскладка совпадает с `pdesk_call`
 /// в `plibc/include/pdesk.h`.
@@ -111,6 +112,7 @@ pub const KEY_LEFT: i32 = 0x109;
 pub const KEY_RIGHT: i32 = 0x10A;
 pub const KEY_PAGE_UP: i32 = 0x10B;
 pub const KEY_PAGE_DOWN: i32 = 0x10C;
+pub const KEY_SCREENSHOT: i32 = 0x10D;
 pub const KEY_CONTROL: i32 = 0x200;
 
 /// Разобранный манифест стороннего приложения.
@@ -485,6 +487,12 @@ struct Command {
     color: u32,
     color2: u32,
     len: u16,
+    /// Адрес пиксельного буфера для [`CMD_PIXELS`].
+    ptr: u32,
+    /// Байтов между строками пиксельного буфера.
+    stride: u32,
+    /// Формат пикселей [`CMD_PIXELS`].
+    format: u32,
     text: [u8; COMMAND_TEXT],
 }
 
@@ -498,6 +506,9 @@ impl Command {
         color: 0,
         color2: 0,
         len: 0,
+        ptr: 0,
+        stride: 0,
+        format: 0,
         text: [0; COMMAND_TEXT],
     };
 }
@@ -506,6 +517,7 @@ const CMD_FILL: u8 = 1;
 const CMD_RECT: u8 = 2;
 const CMD_TEXT: u8 = 3;
 const CMD_IMAGE: u8 = 4;
+const CMD_PIXELS: u8 = 5;
 
 #[derive(Clone, Copy)]
 enum Mode {
@@ -856,6 +868,7 @@ impl Session {
             OP_DRAW_RECT_FILLED => self.push_rect(call, CMD_FILL),
             OP_DRAW_RECT => self.push_rect(call, CMD_RECT),
             OP_DRAW_IMAGE => self.push_image(call),
+            OP_DRAW_PIXELS => self.push_pixels(call),
             OP_EVENT_POLL => self.poll(call.ptr as *mut Event, call.len),
             OP_QUERY_SCREEN => {
                 (self.screen_width & 0xFFFF) | ((self.screen_height & 0xFFFF) << 16)
@@ -1013,6 +1026,44 @@ impl Session {
         command.y = call.y;
         command.w = call.w;
         command.h = call.h;
+        self.push(command)
+    }
+
+    /// Ставит в очередь копирование пиксельного буфера приложения.
+    ///
+    /// Буфер читается во время отрисовки кадра, поэтому он должен
+    /// оставаться в памяти до возврата из `pdesk_event_poll`.
+    fn push_pixels(&mut self, call: &Call) -> i32 {
+        if call.ptr == 0 || call.w <= 0 || call.h <= 0 {
+            return -1;
+        }
+
+        let width = call.w as u32;
+        let bytes_per_pixel = match call.flags {
+            image::PIXELS_RGB565 => 2u32,
+            image::PIXELS_RGB888 => 3u32,
+            image::PIXELS_XRGB8888 => 4u32,
+            _ => return -1,
+        };
+
+        let Some(row_bytes) = width.checked_mul(bytes_per_pixel) else {
+            return -1;
+        };
+        let stride = if call.len == 0 { row_bytes } else { call.len };
+
+        if stride < row_bytes {
+            return -1;
+        }
+
+        let mut command = Command::EMPTY;
+        command.op = CMD_PIXELS;
+        command.x = call.x;
+        command.y = call.y;
+        command.w = call.w;
+        command.h = call.h;
+        command.ptr = call.ptr;
+        command.stride = stride;
+        command.format = call.flags;
         self.push(command)
     }
 
@@ -1198,6 +1249,30 @@ impl Session {
                         area.y + command.y,
                         command.w,
                         command.h,
+                    );
+                }
+            }
+            CMD_PIXELS => {
+                let rect = window::Rect {
+                    x: area.x + command.x,
+                    y: area.y + command.y,
+                    width: command.w,
+                    height: command.h,
+                };
+                let clipped = clip(area, rect);
+
+                if clipped.width > 0 && clipped.height > 0 {
+                    image::blit_pixels(
+                        platform,
+                        command.ptr,
+                        command.stride as usize,
+                        command.format,
+                        (clipped.x - rect.x) as usize,
+                        (clipped.y - rect.y) as usize,
+                        clipped.x,
+                        clipped.y,
+                        clipped.width as usize,
+                        clipped.height as usize,
                     );
                 }
             }
@@ -1483,6 +1558,7 @@ fn key_code(key: Key) -> i32 {
         Key::Control(byte) => KEY_CONTROL + byte as i32,
         Key::LayoutChanged => KEY_CONTROL + 0x7F,
         Key::Quit => KEY_ESCAPE,
+        Key::Screenshot => KEY_SCREENSHOT,
     }
 }
 

@@ -56,6 +56,14 @@ const OP_MENU_ADD_ITEM: u32 = 15;
 const OP_QUERY_SCREEN: u32 = 16;
 const OP_BEGIN_FRAME: u32 = 17;
 const OP_UNREGISTER_APP: u32 = 18;
+const OP_DRAW_PIXELS: u32 = 19;
+
+/// Формат пикселей для [`pdesk_draw_pixels`]: 16-битный RGB565.
+pub const PDESK_PIXELS_RGB565: u32 = 1;
+/// Формат пикселей: упакованный 24-битный RGB.
+pub const PDESK_PIXELS_RGB888: u32 = 2;
+/// Формат пикселей: 32-битный XRGB (старший байт игнорируется).
+pub const PDESK_PIXELS_XRGB8888: u32 = 3;
 
 fn call(mut value: Call) -> c_int {
     unsafe { syscall1(SYS_PDESK, &mut value as *mut Call as u32) }
@@ -222,6 +230,44 @@ pub unsafe extern "C" fn pdesk_draw_image(
     value.ptr = ptr;
     value.len = len;
     call(value)
+}
+
+/// Копирует пиксельный буфер в клиентскую область окна.
+///
+/// `format` — одно из `PDESK_PIXELS_*`; `stride` — число байт между
+/// строками буфера (0 — плотная упаковка).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pdesk_draw_pixels_ex(
+    x: c_int,
+    y: c_int,
+    width: c_int,
+    height: c_int,
+    pixels: *const core::ffi::c_void,
+    stride: c_int,
+    format: u32,
+) -> c_int {
+    let mut value = empty(OP_DRAW_PIXELS);
+    value.x = x;
+    value.y = y;
+    value.w = width;
+    value.h = height;
+    value.ptr = pixels as u32;
+    value.len = if stride > 0 { stride as u32 } else { 0 };
+    value.flags = format;
+    call(value)
+}
+
+/// Копирует пиксельный буфер в клиентскую область окна.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pdesk_draw_pixels(
+    x: c_int,
+    y: c_int,
+    width: c_int,
+    height: c_int,
+    pixels: *const core::ffi::c_void,
+    format: u32,
+) -> c_int {
+    unsafe { pdesk_draw_pixels_ex(x, y, width, height, pixels, 0, format) }
 }
 
 /// Ожидает событие. `timeout_ms == 0` — ждать до первого события.

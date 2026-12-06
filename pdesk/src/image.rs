@@ -21,6 +21,11 @@ const FILE_CHUNK: usize = 16384;
 /// Сколько пикселей за раз отдавать во framebuffer при блите.
 const BLIT_CHUNK: usize = 256;
 
+/// Форматы пиксельных буферов сторонних приложений (`pdesk_draw_pixels`).
+pub const PIXELS_RGB565: u32 = 1;
+pub const PIXELS_RGB888: u32 = 2;
+pub const PIXELS_XRGB8888: u32 = 3;
+
 static mut ROW_A: [u8; MAX_ROW_BYTES] = [0; MAX_ROW_BYTES];
 static mut ROW_B: [u8; MAX_ROW_BYTES] = [0; MAX_ROW_BYTES];
 static mut INFLATE_WINDOW: [u8; WINDOW_SIZE] = [0; WINDOW_SIZE];
@@ -309,6 +314,86 @@ pub fn blit_region(
             platform.write_rect(
                 start_x as i32 + column as i32,
                 row as i32,
+                take as i32,
+                1,
+                &buffer[..take],
+            );
+
+            column += take;
+        }
+    }
+}
+
+/// Копирует пиксельный буфер приложения в клиентскую область окна.
+///
+/// Поддерживаются RGB565, упакованный RGB888 и XRGB8888. Буфер
+/// принадлежит приложению и живёт в том же адресном пространстве.
+#[allow(clippy::too_many_arguments)]
+pub fn blit_pixels(
+    platform: &mut dyn Platform,
+    pointer: u32,
+    stride: usize,
+    format: u32,
+    skip_x: usize,
+    skip_y: usize,
+    x: i32,
+    y: i32,
+    width: usize,
+    height: usize,
+) {
+    if pointer == 0 || width == 0 || height == 0 {
+        return;
+    }
+
+    let bytes_per_pixel = match format {
+        PIXELS_RGB565 => 2usize,
+        PIXELS_RGB888 => 3usize,
+        PIXELS_XRGB8888 => 4usize,
+        _ => return,
+    };
+
+    if stride < width.saturating_mul(bytes_per_pixel).saturating_add(skip_x * bytes_per_pixel) {
+        return;
+    }
+
+    let base = pointer as *const u8;
+    let mut buffer = [0u32; BLIT_CHUNK];
+
+    for row in 0..height {
+        let Some(row_offset) = (skip_y + row).checked_mul(stride) else {
+            return;
+        };
+        let Some(offset) = row_offset.checked_add(skip_x.saturating_mul(bytes_per_pixel)) else {
+            return;
+        };
+        let source = unsafe { base.add(offset) };
+        let mut column = 0usize;
+
+        while column < width {
+            let take = (width - column).min(BLIT_CHUNK);
+
+            for index in 0..take {
+                let pixel = unsafe { source.add((column + index) * bytes_per_pixel) };
+
+                buffer[index] = unsafe {
+                    match format {
+                        PIXELS_RGB565 => {
+                            rgb565_to_u32(core::ptr::read_unaligned(pixel as *const u16))
+                        }
+                        PIXELS_RGB888 => {
+                            let red = pixel.read();
+                            let green = pixel.add(1).read();
+                            let blue = pixel.add(2).read();
+                            ((red as u32) << 16) | ((green as u32) << 8) | blue as u32
+                        }
+                        _ => core::ptr::read_unaligned(pixel as *const u32) & 0x00FF_FFFF,
+                    }
+                };
+            }
+
+            platform.write_rect(
+                x + column as i32,
+                y + row as i32,
                 take as i32,
                 1,
                 &buffer[..take],

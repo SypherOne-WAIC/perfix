@@ -897,6 +897,24 @@ pub fn pixel_height() -> usize {
     unsafe { PIXEL_HEIGHT }
 }
 
+/// Объём видеопамяти, занимаемый текущим режимом (0 в текстовом режиме).
+pub fn framebuffer_bytes() -> usize {
+    if !is_graphics() {
+        return 0;
+    }
+
+    let pitch = unsafe { PITCH };
+    let height = unsafe { PIXEL_HEIGHT };
+
+    if pitch > 0 {
+        pitch.saturating_mul(height)
+    } else {
+        pixel_width()
+            .saturating_mul(height)
+            .saturating_mul(unsafe { PIXEL_BYTES })
+    }
+}
+
 /// Включает теневой буфер для отрисовки pdesk.
 ///
 /// `buffer` должен вмещать `width * height` значений `u32`. Возвращает

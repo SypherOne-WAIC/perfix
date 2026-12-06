@@ -163,6 +163,54 @@ pub unsafe extern "C" fn strncmp(
     0
 }
 
+fn ascii_lower(byte: u8) -> u8 {
+    if byte >= b'A' && byte <= b'Z' {
+        byte + (b'a' - b'A')
+    } else {
+        byte
+    }
+}
+
+/// Сравнивает строки без учёта регистра букв ASCII.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strcasecmp(left: *const c_char, right: *const c_char) -> c_int {
+    let mut index = 0;
+
+    loop {
+        let a = ascii_lower(unsafe { left.add(index).read() as u8 });
+        let b = ascii_lower(unsafe { right.add(index).read() as u8 });
+
+        if a != b || a == 0 {
+            return a as c_int - b as c_int;
+        }
+
+        index += 1;
+    }
+}
+
+/// Сравнивает не более `count` байт строк без учёта регистра ASCII.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strncasecmp(
+    left: *const c_char,
+    right: *const c_char,
+    count: usize,
+) -> c_int {
+    let mut index = 0;
+
+    while index < count {
+        let a = ascii_lower(unsafe { left.add(index).read() as u8 });
+        let b = ascii_lower(unsafe { right.add(index).read() as u8 });
+
+        if a != b || a == 0 {
+            return a as c_int - b as c_int;
+        }
+
+        index += 1;
+    }
+
+    0
+}
+
 /// Копирует строку вместе с завершающим нулём.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn strcpy(

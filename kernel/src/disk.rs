@@ -546,6 +546,7 @@ static mut SELECTED_KIND: FsKind = FsKind::Exfat;
 static mut SELECTED_LBA: u32 = 0;
 static mut SELECTED_SECTORS: u32 = 0;
 static mut SELECTED_DEVICE: usize = 0;
+static mut SELECTED_PARTITION_INDEX: usize = 0;
 
 pub fn selected_kind() -> FsKind {
     unsafe { SELECTED_KIND }
@@ -561,6 +562,11 @@ pub fn selected_sectors() -> u32 {
 
 pub fn selected_device() -> usize {
     unsafe { SELECTED_DEVICE }
+}
+
+/// Номер выбранного раздела внутри физического диска, с единицы.
+pub fn selected_partition_index() -> usize {
+    unsafe { SELECTED_PARTITION_INDEX }
 }
 
 /// Сколько разделов проверяет автоподключение при старте.
@@ -663,6 +669,7 @@ pub fn select_partition(number: usize) -> Result<FsKind, &'static [u8]> {
         SELECTED_LBA = partition.start_lba;
         SELECTED_SECTORS = partition.sectors;
         SELECTED_DEVICE = partition.device;
+        SELECTED_PARTITION_INDEX = partition.partition_index;
     }
     Ok(partition.kind)
 }

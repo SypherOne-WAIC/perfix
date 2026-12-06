@@ -112,6 +112,29 @@ int putc(int character, FILE *file)
     return file_put(file, character);
 }
 
+int putchar(int character)
+{
+    return fputc(character, stdout);
+}
+
+int puts(const char *string)
+{
+    if (string == NULL) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    if (fputs(string, stdout) < 0) {
+        return -1;
+    }
+
+    if (fputc('\n', stdout) < 0) {
+        return -1;
+    }
+
+    return 0;
+}
+
 int fputs(const char *string, FILE *file)
 {
     if (string == NULL || file == NULL) {
@@ -1248,6 +1271,177 @@ long atol(const char *string)
     return strtol(string, NULL, 10);
 }
 
+double atof(const char *string)
+{
+    return strtod(string, NULL);
+}
+
+int system(const char *command)
+{
+    (void)command;
+    errno = ENOSYS;
+    return -1;
+}
+
+int sscanf(const char *input, const char *format, ...)
+{
+    const char *cursor = input;
+    va_list arguments;
+    int assigned = 0;
+
+    if (input == NULL || format == NULL) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    va_start(arguments, format);
+
+    while (*format != '\0') {
+        if (*format == ' ' || *format == '\t' || *format == '\n') {
+            while (*cursor == ' ' || *cursor == '\t' ||
+                   *cursor == '\n' || *cursor == '\r') {
+                cursor++;
+            }
+            format++;
+            continue;
+        }
+
+        if (*format != '%') {
+            if (*cursor != *format) {
+                break;
+            }
+            cursor++;
+            format++;
+            continue;
+        }
+
+        format++;
+
+        if (*format == '%') {
+            if (*cursor != '%') {
+                break;
+            }
+            cursor++;
+            format++;
+            continue;
+        }
+
+        while (*format >= '0' && *format <= '9') {
+            format++;
+        }
+
+        if (*format == 'l' || *format == 'h') {
+            format++;
+        }
+
+        char *end = NULL;
+        char specifier = *format++;
+
+        switch (specifier) {
+        case 'd': {
+            long value = strtol(cursor, &end, 10);
+            if (end == cursor) {
+                goto done;
+            }
+            *va_arg(arguments, int *) = (int)value;
+            cursor = end;
+            assigned++;
+            break;
+        }
+
+        case 'i': {
+            long value = strtol(cursor, &end, 0);
+            if (end == cursor) {
+                goto done;
+            }
+            *va_arg(arguments, int *) = (int)value;
+            cursor = end;
+            assigned++;
+            break;
+        }
+
+        case 'x':
+        case 'X': {
+            unsigned long value = strtoul(cursor, &end, 16);
+            if (end == cursor) {
+                goto done;
+            }
+            *va_arg(arguments, unsigned int *) = (unsigned int)value;
+            cursor = end;
+            assigned++;
+            break;
+        }
+
+        case 'o': {
+            unsigned long value = strtoul(cursor, &end, 8);
+            if (end == cursor) {
+                goto done;
+            }
+            *va_arg(arguments, unsigned int *) = (unsigned int)value;
+            cursor = end;
+            assigned++;
+            break;
+        }
+
+        case 'u': {
+            unsigned long value = strtoul(cursor, &end, 10);
+            if (end == cursor) {
+                goto done;
+            }
+            *va_arg(arguments, unsigned int *) = (unsigned int)value;
+            cursor = end;
+            assigned++;
+            break;
+        }
+
+        case 'f':
+        case 'F':
+        case 'g':
+        case 'G':
+        case 'e':
+        case 'E': {
+            double value = strtod(cursor, &end);
+            if (end == cursor) {
+                goto done;
+            }
+            *va_arg(arguments, double *) = value;
+            cursor = end;
+            assigned++;
+            break;
+        }
+
+        case 's': {
+            while (*cursor == ' ' || *cursor == '\t' ||
+                   *cursor == '\n' || *cursor == '\r') {
+                cursor++;
+            }
+
+            if (*cursor == '\0') {
+                goto done;
+            }
+
+            char *output = va_arg(arguments, char *);
+
+            while (*cursor != '\0' && *cursor != ' ' && *cursor != '\t' &&
+                   *cursor != '\n' && *cursor != '\r') {
+                *output++ = *cursor++;
+            }
+
+            *output = '\0';
+            assigned++;
+            break;
+        }
+
+        default:
+            goto done;
+        }
+    }
+
+done:
+    va_end(arguments);
+    return assigned;
+}
+
 long double ldexpl(long double value, int exponent)
 {
     while (exponent > 0) {
@@ -1641,18 +1835,29 @@ static struct tm time_value;
 
 time_t time(time_t *result)
 {
-    time_t value = 0;
+    struct timeval value;
+    time_t seconds = 0;
 
-    if (result != NULL) {
-        *result = value;
+    if (gettimeofday(&value, NULL) == 0) {
+        seconds = (time_t)value.tv_sec;
     }
 
-    return value;
+    if (result != NULL) {
+        *result = seconds;
+    }
+
+    return seconds;
 }
 
 clock_t clock(void)
 {
-    return 0;
+    struct timeval value;
+
+    if (gettimeofday(&value, NULL) != 0) {
+        return (clock_t)-1;
+    }
+
+    return (clock_t)value.tv_sec * CLOCKS_PER_SEC + (clock_t)value.tv_usec;
 }
 
 double difftime(time_t later, time_t earlier)
@@ -1736,14 +1941,26 @@ size_t strftime(char *buffer, size_t size, const char *format,
     return 0;
 }
 
+extern int __plibc_gettimeofday(unsigned int *seconds,
+                                unsigned int *micros);
+
 int gettimeofday(struct timeval *value, void *timezone)
 {
+    unsigned int seconds = 0;
+    unsigned int micros = 0;
+
     (void)timezone;
 
-    if (value != NULL) {
-        value->tv_sec = 0;
-        value->tv_usec = 0;
+    if (value == NULL) {
+        return 0;
     }
+
+    if (__plibc_gettimeofday(&seconds, &micros) != 0) {
+        return -1;
+    }
+
+    value->tv_sec = (long)seconds;
+    value->tv_usec = (long)micros;
 
     return 0;
 }

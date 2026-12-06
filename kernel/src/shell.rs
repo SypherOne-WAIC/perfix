@@ -535,9 +535,9 @@ fn parse_datetime(input: &[u8]) -> Option<(u32, u32, u32, u32, u32, u32)> {
 fn command_lines(input: &[u8]) -> usize {
     if input == b"help" {
         if crate::installer::available() {
-            45
+            46
         } else {
-            43
+            44
         }
     } else if input == b"version" {
         6
@@ -548,7 +548,7 @@ fn command_lines(input: &[u8]) -> usize {
     } else if input == b"charset" {
         6
     } else if input == b"fetch" {
-        4
+        13
     } else if input == b"listpart" {
         17
     } else if input == b"rootdir" {
@@ -1042,6 +1042,144 @@ pub fn execute(input: &[u8], row: &mut usize) {
         return;
     }
 
+    if let Some(argument) = command_arg(input, b"sound") {
+        // sound [test|info|stop|volume <0-100>|tone <hz> [ms]]
+        make_room(row, 5);
+        let output_row = *row + 1;
+        let mut parts = argument
+            .split(|byte| *byte == b' ' || *byte == b'\t')
+            .filter(|part| !part.is_empty());
+
+        let action = parts.next().unwrap_or(b"test");
+        let mut used = 1usize;
+        let mut line = [b' '; 80];
+        let mut len = 0usize;
+
+        if action == b"info" {
+            if !crate::drivers::audio::ready() {
+                push_message(&mut line, &mut len, b"sound: AC'97 not found");
+                vga::print_at(output_row, 0, &line[..len]);
+                push_message(
+                    &mut line,
+                    &mut len,
+                    b"start QEMU with: -device AC97",
+                );
+                vga::print_at(output_row + 1, 0, &line[..len]);
+                used = 2;
+            } else {
+                push_message(&mut line, &mut len, b"sound: Intel AC'97 8086:");
+                push_hex_message(
+                    &mut line,
+                    &mut len,
+                    crate::drivers::audio::device_id() as u32,
+                    4,
+                );
+                vga::print_at(output_row, 0, &line[..len]);
+
+                len = 0;
+                push_message(&mut line, &mut len, b"mixer ");
+                push_hex_message(
+                    &mut line,
+                    &mut len,
+                    crate::drivers::audio::mixer_base() as u32,
+                    4,
+                );
+                push_message(&mut line, &mut len, b", bus ");
+                push_hex_message(
+                    &mut line,
+                    &mut len,
+                    crate::drivers::audio::bus_base() as u32,
+                    4,
+                );
+                vga::print_at(output_row + 1, 0, &line[..len]);
+
+                len = 0;
+                push_dec_message(
+                    &mut line,
+                    &mut len,
+                    crate::drivers::audio::sample_rate() as usize,
+                );
+                push_message(
+                    &mut line,
+                    &mut len,
+                    b" Hz, 16-bit stereo, volume ",
+                );
+                push_dec_message(
+                    &mut line,
+                    &mut len,
+                    crate::drivers::audio::volume() as usize,
+                );
+                push_message(&mut line, &mut len, b"%");
+                vga::print_at(output_row + 2, 0, &line[..len]);
+                used = 3;
+            }
+        } else if action == b"stop" {
+            crate::drivers::audio::stop();
+            vga::print_at(output_row, 0, b"sound: stopped");
+        } else if action == b"volume" {
+            let value = parts
+                .next()
+                .and_then(parse_i32)
+                .unwrap_or(100)
+                .clamp(0, 100) as u8;
+            crate::drivers::audio::set_volume(value);
+            if !crate::drivers::audio::ready() {
+                vga::print_at(output_row, 0, b"sound: AC'97 not found");
+            } else {
+                push_message(&mut line, &mut len, b"sound: volume ");
+                push_dec_message(&mut line, &mut len, value as usize);
+                push_message(&mut line, &mut len, b"%");
+                vga::print_at(output_row, 0, &line[..len]);
+            }
+        } else if action == b"tone" {
+            let hz = parts
+                .next()
+                .and_then(parse_i32)
+                .unwrap_or(440)
+                .clamp(20, 20_000) as u32;
+            let ms = parts
+                .next()
+                .and_then(parse_i32)
+                .unwrap_or(500)
+                .clamp(20, 3000) as u32;
+
+            if !crate::drivers::audio::ready()
+                || !crate::drivers::audio::play_tone(hz, ms)
+            {
+                vga::print_at(output_row, 0, b"sound: AC'97 not found");
+            } else {
+                vga::print_at(output_row, 0, b"sound: tone finished");
+            }
+        } else if action == b"test" || action == b"" {
+            if !crate::drivers::audio::ready() {
+                vga::print_at(output_row, 0, b"sound: AC'97 not found");
+                vga::print_at(
+                    output_row + 1,
+                    0,
+                    b"start QEMU with: -device AC97",
+                );
+                used = 2;
+            } else {
+                vga::print_at(output_row, 0, b"sound: playing test melody");
+                crate::drivers::audio::play_tone(523, 180);
+                crate::drivers::audio::play_tone(659, 180);
+                crate::drivers::audio::play_tone(784, 320);
+                vga::print_at(output_row + 1, 0, b"sound: done");
+                used = 2;
+            }
+        } else {
+            vga::print_at(
+                output_row,
+                0,
+                b"Usage: sound [test|info|stop|volume 0-100|tone hz ms]",
+            );
+        }
+
+        *row = output_row + used;
+        prompt(*row);
+        return;
+    }
+
     if let Some(argument) = command_arg(input, b"speaker") {
         // speaker <hz> [ms] — проверка PC Speaker; без аргументов выключает.
         make_room(row, 3);
@@ -1132,6 +1270,33 @@ pub fn execute(input: &[u8], row: &mut usize) {
         let mut line = [b' '; 80];
         let mut len = 0usize;
 
+        if argument == b"sync" || argument.starts_with(b"sync ") {
+            let host = if let Some(rest) = argument.strip_prefix(b"sync ") {
+                rest
+            } else {
+                b"" as &[u8]
+            };
+
+            match crate::net::sntp::sync(host) {
+                Ok(address) => {
+                    push_message(&mut line, &mut len, b"time synced: ");
+                    push_dec_message(&mut line, &mut len, address[0] as usize);
+                    push_message(&mut line, &mut len, b".");
+                    push_dec_message(&mut line, &mut len, address[1] as usize);
+                    push_message(&mut line, &mut len, b".");
+                    push_dec_message(&mut line, &mut len, address[2] as usize);
+                    push_message(&mut line, &mut len, b".");
+                    push_dec_message(&mut line, &mut len, address[3] as usize);
+                }
+                Err(message) => push_message(&mut line, &mut len, message),
+            }
+
+            vga::print_at(output_row, 0, &line[..len]);
+            *row = output_row + 1;
+            prompt(*row);
+            return;
+        }
+
         match parse_datetime(argument) {
             Some((year, month, day, hour, minute, second)) => {
                 let (utc_year, utc_month, utc_day, utc_hour, utc_minute) =
@@ -1156,7 +1321,11 @@ pub fn execute(input: &[u8], row: &mut usize) {
                     push_message(&mut line, &mut len, b"time: invalid date or time");
                 }
             }
-            None => push_message(&mut line, &mut len, b"Usage: time <dd/mm/yyyy/hh/mm/ss>"),
+            None => push_message(
+                &mut line,
+                &mut len,
+                b"Usage: time <dd/mm/yyyy/hh/mm/ss> | time sync [host]",
+            ),
         }
 
         vga::print_at(output_row, 0, &line[..len]);
@@ -1376,7 +1545,7 @@ pub fn execute(input: &[u8], row: &mut usize) {
         vga::print_at(output_row + 27, 0, b"mouse     - PS/2 mouse demo");
         vga::print_at(output_row + 28, 0, b"guinit    - start pdesk (GUI)");
         vga::print_at(output_row + 29, 0, b"timezone <GMT+N> - set time zone");
-        vga::print_at(output_row + 30, 0, b"time <dd/mm/yyyy/hh/mm/ss> - set clock");
+        vga::print_at(output_row + 30, 0, b"time [sync [host]] - set clock via SNTP");
         vga::print_at(output_row + 31, 0, b"mkfs.ext4 <n> - format partition as ext4");
         vga::print_at(output_row + 32, 0, b"elev <cmd> - run one command as superuser");
         vga::print_at(output_row + 33, 0, b"exec <file> - run a static i386 ELF program");
@@ -1392,10 +1561,15 @@ pub fn execute(input: &[u8], row: &mut usize) {
             0,
             b"program   - run from /bin,/usr/bin,/lib,/apps",
         );
+        vga::print_at(
+            output_row + 42,
+            0,
+            b"sound [test|info|volume|tone] - AC'97 audio",
+        );
 
         if crate::installer::available() {
-            vga::print_at(output_row + 42, 0, b"install [n] [format] - install Perfix");
-            vga::print_at(output_row + 43, 0, b"setup [n] [format]   - alias for install");
+            vga::print_at(output_row + 43, 0, b"install [n] [format] - install Perfix");
+            vga::print_at(output_row + 44, 0, b"setup [n] [format]   - alias for install");
         }
     } else if input == b"about" {
         vga::print_at(output_row, 0, b"Perfix");

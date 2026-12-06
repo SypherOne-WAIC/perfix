@@ -100,6 +100,8 @@ pub fn handle_exception(vector: u32, error: u32, eip: u32) -> ! {
 
 /// Завершает программу по системному вызову `exit`.
 pub fn exit_program(_code: u32) -> ! {
+    // Не оставляем звук играть после выхода игры.
+    crate::drivers::audio::stream_stop();
     unsafe { elf_restore_kernel() }
 }
 
@@ -163,7 +165,7 @@ pub fn uname_output(pointer: u32) -> i32 {
         b"Linux",
         b"perfix",
         b"6.1.0",
-        b"Perfix 0.3.5",
+        b"Perfix 0.3.6",
         b"i686",
         b"(none)",
     ];
@@ -207,6 +209,7 @@ pub fn run_with_args(location: &FileLocation, start_row: usize, args: &[u8]) -> 
     // Программа могла не закрыть файлы: сохраняем изменения, пока буферы
     // ещё живы, и только затем освобождаем арену.
     crate::sysfile::close_all();
+    crate::drivers::audio::stream_stop();
     arena::release(mark);
     result
 }
@@ -673,6 +676,29 @@ fn map_heap_page(page: u32) -> Result<(), &'static [u8]> {
     }
 
     Ok(())
+}
+
+/// Записывает монотонное время с момента загрузки в два указателя.
+///
+/// `seconds` и `micros` — отдельные адреса (см. `__plibc_gettimeofday`).
+/// Doom и другие порты используют это время для таймера; RTC здесь не
+/// подходит, потому что время должно идти монотонно.
+pub fn write_timeval(seconds: u32, micros: u32) {
+    let frequency = crate::timer::frequency();
+    let ticks = crate::timer::ticks();
+    let whole = ticks / frequency;
+    let remainder = ticks % frequency;
+    let fraction = remainder.saturating_mul(1_000_000) / frequency;
+
+    unsafe {
+        if seconds != 0 {
+            (seconds as *mut u32).write_volatile(whole as u32);
+        }
+
+        if micros != 0 {
+            (micros as *mut u32).write_volatile(fraction as u32);
+        }
+    }
 }
 
 /// Реализация Linux-вызова `brk` (номер 45) для запущенной программы.

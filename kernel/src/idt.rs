@@ -145,6 +145,14 @@ pub extern "C" fn syscall_handler(frame: *mut u32) {
         45 => {
             registers[7] = crate::exec::set_break(registers[4]);
         }
+        // gettimeofday: plibc передаёт два отдельных указателя — на
+        // секунды и на микросекунды, чтобы структура оставалась
+        // определённой только в C-части.
+        78 => {
+            // Второй аргумент Linux-вызова лежит в ECX (frame[6]).
+            crate::exec::write_timeval(registers[4], registers[6]);
+            registers[7] = 0;
+        }
         // set_thread_area(user_desc *)
         243 => {
             registers[7] = crate::gdt::set_thread_area(registers[4]) as u32;
@@ -155,6 +163,14 @@ pub extern "C" fn syscall_handler(frame: *mut u32) {
             registers[7] = unsafe {
                 pdesk::sdk::dispatch(registers[4] as *mut pdesk::sdk::Call)
             } as u32;
+        }
+        // PCM-вывод: EBX — буфер с чередующимися i16, ECX — размер.
+        // EBX = 0 останавливает поток. Вызов неблокирующий.
+        0x501 => {
+            registers[7] = crate::drivers::audio::write(
+                registers[4],
+                registers[6],
+            ) as u32;
         }
         _ => {
             registers[7] = u32::MAX;

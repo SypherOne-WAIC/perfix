@@ -539,6 +539,43 @@ pub fn set_datetime(
     true
 }
 
+/// Записывает в RTC время из секунд Unix (UTC).
+pub fn set_unix_time(unix: u64) -> bool {
+    let mut days = (unix / 86_400) as u32;
+    let mut rest = unix % 86_400;
+
+    let hour = (rest / 3_600) as u32;
+    rest %= 3_600;
+    let minute = (rest / 60) as u32;
+    let second = (rest % 60) as u32;
+
+    let mut year = 1970u32;
+
+    loop {
+        let year_days = days_in_month(year as i32, 2) as u32 + 337; // 365 или 366
+        if days < year_days {
+            break;
+        }
+        days -= year_days;
+        year += 1;
+        if year > 2099 {
+            return false;
+        }
+    }
+
+    let mut month = 1u32;
+    loop {
+        let month_days = days_in_month(year as i32, month as i32) as u32;
+        if days < month_days {
+            break;
+        }
+        days -= month_days;
+        month += 1;
+    }
+
+    set_datetime(year, month, days + 1, hour, minute, second)
+}
+
 /// Текущее время в формате timestamp exFAT.
 pub fn timestamp() -> u32 {
     match read_rtc() {

@@ -403,7 +403,7 @@ fn key_bytes(key: crate::keyboard::Key) -> ([u8; 8], usize) {
             bytes[0] = letter.wrapping_sub(b'a').wrapping_add(1);
             (bytes, 1)
         }
-        Key::LayoutChanged | Key::None => (bytes, 0),
+        Key::LayoutChanged | Key::None | Key::PrintScreen => (bytes, 0),
     }
 }
 

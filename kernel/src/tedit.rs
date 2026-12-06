@@ -97,10 +97,116 @@ impl Buffer {
 static mut BUFFER: Buffer = Buffer::new();
 static mut UTF8: [u8; MAX_UTF8] = [0; MAX_UTF8];
 
+/// Глубина истории отмены.
+const UNDO_ENTRIES: usize = 64;
+/// Максимальный объём данных одного шага.
+const UNDO_DATA: usize = 256;
+const UNDO_INSERT: u8 = 1;
+const UNDO_DELETE: u8 = 2;
+const UNDO_REPLACE: u8 = 3;
+/// Максимальная длина строки поиска/замены.
+const QUERY_CAPACITY: usize = 128;
+
+#[derive(Clone, Copy)]
+struct UndoEntry {
+    kind: u8,
+    pos: usize,
+    old_len: usize,
+    new_len: usize,
+    cursor_before: usize,
+    cursor_after: usize,
+    group: u32,
+    data: [u8; UNDO_DATA],
+}
+
+impl UndoEntry {
+    const fn empty() -> Self {
+        Self {
+            kind: 0,
+            pos: 0,
+            old_len: 0,
+            new_len: 0,
+            cursor_before: 0,
+            cursor_after: 0,
+            group: 0,
+            data: [0; UNDO_DATA],
+        }
+    }
+}
+
+struct UndoState {
+    entries: [UndoEntry; UNDO_ENTRIES],
+    head: usize,
+    count: usize,
+    applied: usize,
+    next_group: u32,
+    merge: bool,
+}
+
+impl UndoState {
+    const fn new() -> Self {
+        Self {
+            entries: [UndoEntry::empty(); UNDO_ENTRIES],
+            head: 0,
+            count: 0,
+            applied: 0,
+            next_group: 1,
+            merge: false,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.head = 0;
+        self.count = 0;
+        self.applied = 0;
+        self.next_group = 1;
+        self.merge = false;
+    }
+
+    fn at(&self, logical: usize) -> usize {
+        (self.head + logical) % UNDO_ENTRIES
+    }
+
+    fn push(&mut self, mut entry: UndoEntry, mergeable: bool) {
+        if self.applied < self.count {
+            self.count = self.applied;
+        }
+
+        let slot = if self.count < UNDO_ENTRIES {
+            let slot = self.at(self.count);
+            self.count += 1;
+            slot
+        } else {
+            let slot = self.head;
+            self.head = (self.head + 1) % UNDO_ENTRIES;
+            slot
+        };
+
+        if entry.group == 0 {
+            entry.group = self.next_group;
+            self.next_group = self.next_group.wrapping_add(1).max(1);
+        }
+
+        self.entries[slot] = entry;
+        self.applied = self.count;
+        self.merge = mergeable;
+    }
+}
+
+static mut UNDO: UndoState = UndoState::new();
+
+fn undo_state() -> &'static mut UndoState {
+    unsafe { &mut *core::ptr::addr_of_mut!(UNDO) }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Edit,
     ConfirmExit,
+    Search,
+    ReplaceSearch,
+    ReplaceWith,
+    ReplaceConfirm,
 }
 
 struct Editor<'a> {
@@ -116,6 +222,14 @@ struct Editor<'a> {
     status_len: usize,
     cut: [u8; CUT_CAPACITY],
     cut_len: usize,
+    find: [u8; QUERY_CAPACITY],
+    find_len: usize,
+    replace: [u8; QUERY_CAPACITY],
+    replace_len: usize,
+    prompt: [u8; QUERY_CAPACITY],
+    prompt_len: usize,
+    match_pos: usize,
+    replaced: usize,
 }
 
 impl<'a> Editor<'a> {
@@ -133,6 +247,14 @@ impl<'a> Editor<'a> {
             status_len: 0,
             cut: [0; CUT_CAPACITY],
             cut_len: 0,
+            find: [0; QUERY_CAPACITY],
+            find_len: 0,
+            replace: [0; QUERY_CAPACITY],
+            replace_len: 0,
+            prompt: [0; QUERY_CAPACITY],
+            prompt_len: 0,
+            match_pos: 0,
+            replaced: 0,
         }
     }
 
@@ -335,6 +457,7 @@ pub fn run(name: &[u8]) -> Result<Outcome, FsError> {
 
     let buffer = unsafe { &mut *core::ptr::addr_of_mut!(BUFFER) };
     buffer.len = 0;
+    undo_state().reset();
 
     let mut editor = Editor::new(name);
 
@@ -403,24 +526,33 @@ pub fn run(name: &[u8]) -> Result<Outcome, FsError> {
             continue;
         }
 
+        if matches!(
+            editor.mode,
+            Mode::Search | Mode::ReplaceSearch | Mode::ReplaceWith | Mode::ReplaceConfirm
+        ) {
+            handle_find_key(buffer, &mut editor, key);
+            needs_render = true;
+            continue;
+        }
+
         match key {
             Key::None => pause(),
 
             Key::Character(ch) => {
                 editor.clear_status();
-                insert_bytes(buffer, &mut editor, &[ch]);
+                insert_bytes(buffer, &mut editor, &[ch], true);
                 needs_render = true;
             }
 
             Key::Enter => {
                 editor.clear_status();
-                insert_bytes(buffer, &mut editor, b"\n");
+                insert_bytes(buffer, &mut editor, b"\n", false);
                 needs_render = true;
             }
 
             Key::Tab => {
                 editor.clear_status();
-                insert_bytes(buffer, &mut editor, b"    ");
+                insert_bytes(buffer, &mut editor, b"    ", false);
                 needs_render = true;
             }
 
@@ -493,7 +625,34 @@ pub fn run(name: &[u8]) -> Result<Outcome, FsError> {
             }
 
             Key::Control(b'o') => {
+                undo_break();
                 save(buffer, &mut editor);
+                needs_render = true;
+            }
+
+            Key::Control(b'z') => {
+                undo(buffer, &mut editor);
+                needs_render = true;
+            }
+
+            Key::Control(b'y') => {
+                redo(buffer, &mut editor);
+                needs_render = true;
+            }
+
+            Key::Control(b'f') => {
+                editor.mode = Mode::Search;
+                editor.prompt_len = 0;
+                editor.clear_status();
+                undo_break();
+                needs_render = true;
+            }
+
+            Key::Control(b'r') => {
+                editor.mode = Mode::ReplaceSearch;
+                editor.prompt_len = 0;
+                editor.clear_status();
+                undo_break();
                 needs_render = true;
             }
 
@@ -521,7 +680,7 @@ pub fn run(name: &[u8]) -> Result<Outcome, FsError> {
 
             Key::Control(b'g') => {
                 editor.set_status(
-                    b"Arrows/Home/End/PgUp/PgDn move  ^O save  ^X exit  ^K cut  ^U paste",
+                    b"^O save  ^X exit  ^K cut  ^U paste  ^Z undo  ^Y redo  ^F find  ^R replace",
                 );
                 needs_render = true;
             }
@@ -531,7 +690,7 @@ pub fn run(name: &[u8]) -> Result<Outcome, FsError> {
                 needs_render = true;
             }
 
-            Key::LayoutChanged | Key::Escape | Key::Control(_) => {
+            Key::LayoutChanged | Key::Escape | Key::Control(_) | Key::PrintScreen => {
                 editor.clear_status();
                 needs_render = true;
             }
@@ -545,14 +704,469 @@ fn pause() {
     }
 }
 
-fn insert_bytes(buffer: &mut Buffer, editor: &mut Editor, bytes: &[u8]) {
+fn record_insert(
+    pos: usize,
+    bytes: &[u8],
+    cursor_before: usize,
+    cursor_after: usize,
+    mergeable: bool,
+) {
+    let stored = bytes.len().min(UNDO_DATA);
+    let state = undo_state();
+
+    if mergeable && state.merge && state.applied == state.count && state.applied > 0 {
+        let idx = state.at(state.applied - 1);
+        let last = &mut state.entries[idx];
+        if last.kind == UNDO_INSERT
+            && last.old_len == last.new_len
+            && last.pos + last.old_len == pos
+            && last.old_len + stored <= UNDO_DATA
+        {
+            last.data[last.old_len..last.old_len + stored].copy_from_slice(&bytes[..stored]);
+            last.old_len += stored;
+            last.new_len += stored;
+            last.cursor_after = cursor_after;
+            return;
+        }
+    }
+
+    let mut entry = UndoEntry::empty();
+    entry.kind = UNDO_INSERT;
+    entry.pos = pos;
+    entry.old_len = bytes.len();
+    entry.new_len = stored;
+    entry.cursor_before = cursor_before;
+    entry.cursor_after = cursor_after;
+    entry.data[..stored].copy_from_slice(&bytes[..stored]);
+    state.push(entry, mergeable);
+}
+
+fn record_delete(
+    pos: usize,
+    bytes: &[u8],
+    cursor_before: usize,
+    cursor_after: usize,
+    mergeable: bool,
+) {
+    if bytes.len() > UNDO_DATA {
+        undo_state().merge = false;
+        return;
+    }
+
+    let state = undo_state();
+
+    if mergeable && state.merge && state.applied == state.count && state.applied > 0 {
+        let idx = state.at(state.applied - 1);
+        let last = &mut state.entries[idx];
+        if last.kind == UNDO_DELETE && last.pos + last.old_len == pos && last.old_len + bytes.len() <= UNDO_DATA {
+            let old = last.old_len;
+            let mut i = old;
+            while i > 0 {
+                last.data[i - 1 + bytes.len()] = last.data[i - 1];
+                i -= 1;
+            }
+            last.data[..bytes.len()].copy_from_slice(bytes);
+            last.pos = pos;
+            last.old_len = old + bytes.len();
+            last.cursor_after = cursor_after;
+            return;
+        }
+        if last.kind == UNDO_DELETE && last.pos == pos && last.old_len + bytes.len() <= UNDO_DATA {
+            last.data[last.old_len..last.old_len + bytes.len()].copy_from_slice(bytes);
+            last.old_len += bytes.len();
+            last.cursor_after = cursor_after;
+            return;
+        }
+    }
+
+    let mut entry = UndoEntry::empty();
+    entry.kind = UNDO_DELETE;
+    entry.pos = pos;
+    entry.old_len = bytes.len();
+    entry.cursor_before = cursor_before;
+    entry.cursor_after = cursor_after;
+    entry.data[..bytes.len()].copy_from_slice(bytes);
+    state.push(entry, mergeable);
+}
+
+fn apply_inverse(buffer: &mut Buffer, entry: &UndoEntry) {
+    match entry.kind {
+        UNDO_INSERT => buffer.delete(entry.pos, entry.old_len),
+        UNDO_DELETE => {
+            buffer.insert(entry.pos, &entry.data[..entry.old_len]);
+        }
+        UNDO_REPLACE => {
+            buffer.delete(entry.pos, entry.new_len);
+            buffer.insert(entry.pos, &entry.data[..entry.old_len]);
+        }
+        _ => {}
+    }
+}
+
+fn apply_forward(buffer: &mut Buffer, entry: &UndoEntry) -> bool {
+    match entry.kind {
+        UNDO_INSERT => {
+            if entry.new_len != entry.old_len {
+                return false;
+            }
+            buffer.insert(entry.pos, &entry.data[..entry.new_len])
+        }
+        UNDO_DELETE => {
+            buffer.delete(entry.pos, entry.old_len);
+            true
+        }
+        UNDO_REPLACE => {
+            buffer.delete(entry.pos, entry.old_len);
+            if entry.old_len + entry.new_len > UNDO_DATA {
+                return false;
+            }
+            buffer.insert(
+                entry.pos,
+                &entry.data[entry.old_len..entry.old_len + entry.new_len],
+            )
+        }
+        _ => false,
+    }
+}
+
+fn undo(buffer: &mut Buffer, editor: &mut Editor) {
+    let state = undo_state();
+    if state.applied == 0 {
+        state.merge = false;
+        editor.set_status(b"Nothing to undo");
+        return;
+    }
+
+    state.applied -= 1;
+    let idx = state.at(state.applied);
+    let entry = state.entries[idx];
+    state.merge = false;
+    apply_inverse(buffer, &entry);
+    editor.cursor = entry.cursor_before.min(buffer.len);
+    editor.dirty = true;
+    editor.set_status(b"Undo");
+}
+
+fn redo(buffer: &mut Buffer, editor: &mut Editor) {
+    let state = undo_state();
+    if state.applied >= state.count {
+        state.merge = false;
+        editor.set_status(b"Nothing to redo");
+        return;
+    }
+
+    let idx = state.at(state.applied);
+    let entry = state.entries[idx];
+    state.applied += 1;
+    state.merge = false;
+
+    if !apply_forward(buffer, &entry) {
+        state.applied -= 1;
+        editor.set_status(b"Redo unavailable: edit is too large");
+        return;
+    }
+
+    editor.cursor = entry.cursor_after.min(buffer.len);
+    editor.dirty = true;
+    editor.set_status(b"Redo");
+}
+
+fn undo_break() {
+    undo_state().merge = false;
+}
+
+fn find_at(editor: &Editor, data: &[u8], from: usize) -> Option<usize> {
+    let needle = &editor.find[..editor.find_len];
+    if needle.is_empty() || needle.len() > data.len() {
+        return None;
+    }
+
+    let last = data.len() - needle.len();
+    let mut index = from.min(last);
+
+    loop {
+        if &data[index..index + needle.len()] == needle {
+            return Some(index);
+        }
+        if index == last {
+            return None;
+        }
+        index += 1;
+    }
+}
+
+fn search_from(editor: &Editor, data: &[u8], from: usize) -> (Option<usize>, bool) {
+    if let Some(pos) = find_at(editor, data, from) {
+        return (Some(pos), false);
+    }
+
+    if from > 0 {
+        if let Some(pos) = find_at(editor, data, 0) {
+            if pos < from {
+                return (Some(pos), true);
+            }
+        }
+    }
+
+    (None, false)
+}
+
+fn replace_at(buffer: &mut Buffer, editor: &mut Editor, pos: usize) -> bool {
+    let old_len = editor.find_len;
+    let new_len = editor.replace_len;
+
+    if old_len + new_len > UNDO_DATA || pos + old_len > buffer.len {
+        editor.set_status(b"Replacement is too long");
+        return false;
+    }
+
+    let mut entry = UndoEntry::empty();
+    entry.kind = UNDO_REPLACE;
+    entry.pos = pos;
+    entry.old_len = old_len;
+    entry.new_len = new_len;
+    entry.cursor_before = editor.cursor;
+    entry.data[..old_len].copy_from_slice(&buffer.data[pos..pos + old_len]);
+    entry.data[old_len..old_len + new_len]
+        .copy_from_slice(&editor.replace[..new_len]);
+
+    buffer.delete(pos, old_len);
+    buffer.insert(pos, &editor.replace[..new_len]);
+    editor.cursor = pos + new_len;
+    entry.cursor_after = editor.cursor;
+    editor.dirty = true;
+    undo_state().push(entry, false);
+    true
+}
+
+fn handle_find_key(buffer: &mut Buffer, editor: &mut Editor, key: Key) {
+    match editor.mode {
+        Mode::Search => match key {
+            Key::Character(ch) if ch >= 0x20 => {
+                if editor.prompt_len < QUERY_CAPACITY {
+                    editor.prompt[editor.prompt_len] = ch;
+                    editor.prompt_len += 1;
+                }
+            }
+            Key::Backspace => {
+                editor.prompt_len = editor.prompt_len.saturating_sub(1);
+            }
+            Key::Enter => commit_search(buffer, editor),
+            Key::Escape | Key::Control(b'c') => {
+                editor.mode = Mode::Edit;
+                editor.clear_status();
+            }
+            Key::None => pause(),
+            _ => {}
+        },
+        Mode::ReplaceSearch => match key {
+            Key::Character(ch) if ch >= 0x20 => {
+                if editor.prompt_len < QUERY_CAPACITY {
+                    editor.prompt[editor.prompt_len] = ch;
+                    editor.prompt_len += 1;
+                }
+            }
+            Key::Backspace => {
+                editor.prompt_len = editor.prompt_len.saturating_sub(1);
+            }
+            Key::Enter => {
+                if editor.prompt_len == 0 {
+                    editor.set_status(b"Empty search string");
+                    return;
+                }
+                editor.find_len = editor.prompt_len;
+                editor.find[..editor.find_len]
+                    .copy_from_slice(&editor.prompt[..editor.find_len]);
+                editor.prompt_len = 0;
+                editor.mode = Mode::ReplaceWith;
+                editor.clear_status();
+            }
+            Key::Escape | Key::Control(b'c') => {
+                editor.mode = Mode::Edit;
+                editor.clear_status();
+            }
+            Key::None => pause(),
+            _ => {}
+        },
+        Mode::ReplaceWith => match key {
+            Key::Character(ch) if ch >= 0x20 => {
+                if editor.prompt_len < QUERY_CAPACITY {
+                    editor.prompt[editor.prompt_len] = ch;
+                    editor.prompt_len += 1;
+                }
+            }
+            Key::Backspace => {
+                editor.prompt_len = editor.prompt_len.saturating_sub(1);
+            }
+            Key::Enter => {
+                editor.replace_len = editor.prompt_len;
+                editor.replace[..editor.replace_len]
+                    .copy_from_slice(&editor.prompt[..editor.replace_len]);
+                editor.prompt_len = 0;
+                editor.replaced = 0;
+                let from = editor.cursor.min(buffer.len);
+                let (found, wrapped) = search_from(editor, &buffer.data[..buffer.len], from);
+                match found {
+                    Some(pos) => {
+                        editor.match_pos = pos;
+                        editor.cursor = pos;
+                        editor.mode = Mode::ReplaceConfirm;
+                        if wrapped {
+                            editor.set_status(b"Search wrapped");
+                        } else {
+                            editor.clear_status();
+                        }
+                    }
+                    None => {
+                        editor.mode = Mode::Edit;
+                        editor.set_status(b"Not found");
+                    }
+                }
+            }
+            Key::Escape | Key::Control(b'c') => {
+                editor.mode = Mode::Edit;
+                editor.clear_status();
+            }
+            Key::None => pause(),
+            _ => {}
+        },
+        Mode::ReplaceConfirm => match key {
+            Key::Character(b'y') | Key::Character(b'Y') => replace_and_next(buffer, editor),
+            Key::Character(b'n') | Key::Character(b'N') => skip_and_next(buffer, editor),
+            Key::Character(b'a') | Key::Character(b'A') => replace_all(buffer, editor),
+            Key::Escape | Key::Control(b'c') => {
+                editor.mode = Mode::Edit;
+                editor.clear_status();
+            }
+            Key::None => pause(),
+            _ => {}
+        },
+        _ => {}
+    }
+}
+
+fn commit_search(buffer: &Buffer, editor: &mut Editor) {
+    if editor.prompt_len == 0 {
+        editor.set_status(b"Empty search string");
+        return;
+    }
+
+    editor.find_len = editor.prompt_len;
+    editor.find[..editor.find_len].copy_from_slice(&editor.prompt[..editor.find_len]);
+    let from = editor.cursor.min(buffer.len);
+    let (found, wrapped) = search_from(editor, &buffer.data[..buffer.len], from);
+
+    match found {
+        Some(pos) => {
+            editor.cursor = pos;
+            editor.mode = Mode::Edit;
+            if wrapped {
+                editor.set_status(b"Search wrapped");
+            } else {
+                editor.clear_status();
+            }
+        }
+        None => {
+            editor.mode = Mode::Edit;
+            editor.set_status(b"Not found");
+        }
+    }
+}
+
+fn replace_and_next(buffer: &mut Buffer, editor: &mut Editor) {
+    let pos = editor.match_pos;
+    if pos + editor.find_len > buffer.len {
+        editor.mode = Mode::Edit;
+        editor.set_status(b"Not found");
+        return;
+    }
+
+    if replace_at(buffer, editor, pos) {
+        editor.replaced += 1;
+    }
+
+    let from = (pos + editor.replace_len).min(buffer.len);
+    let (found, _) = search_from(editor, &buffer.data[..buffer.len], from);
+    match found {
+        Some(next) => {
+            editor.match_pos = next;
+            editor.cursor = next;
+        }
+        None => {
+            editor.mode = Mode::Edit;
+            editor.cursor = from.min(buffer.len);
+            report_replaced(editor);
+        }
+    }
+}
+
+fn skip_and_next(buffer: &Buffer, editor: &mut Editor) {
+    let from = (editor.match_pos + editor.find_len).min(buffer.len);
+    let (found, _) = search_from(editor, &buffer.data[..buffer.len], from);
+    match found {
+        Some(next) => {
+            editor.match_pos = next;
+            editor.cursor = next;
+        }
+        None => {
+            editor.mode = Mode::Edit;
+            report_replaced(editor);
+        }
+    }
+}
+
+fn replace_all(buffer: &mut Buffer, editor: &mut Editor) {
+    let mut pos = 0usize;
+    let mut count = 0usize;
+
+    loop {
+        let (found, _) = search_from(editor, &buffer.data[..buffer.len], pos);
+        let Some(index) = found else {
+            break;
+        };
+
+        if index + editor.find_len > buffer.len {
+            break;
+        }
+
+        if !replace_at(buffer, editor, index) {
+            break;
+        }
+
+        count += 1;
+        pos = index + editor.replace_len;
+        if pos > buffer.len {
+            break;
+        }
+    }
+
+    editor.replaced += count;
+    editor.mode = Mode::Edit;
+    editor.cursor = pos.min(buffer.len);
+    report_replaced(editor);
+}
+
+fn report_replaced(editor: &mut Editor) {
+    let mut message = [0u8; MAX_WIDTH];
+    let mut len = 0usize;
+    push(&mut message, &mut len, b"Replaced: ");
+    push_dec(&mut message, &mut len, editor.replaced);
+    editor.set_status(&message[..len]);
+    editor.replaced = 0;
+}
+
+
+fn insert_bytes(buffer: &mut Buffer, editor: &mut Editor, bytes: &[u8], mergeable: bool) {
     if bytes.is_empty() {
         return;
     }
 
+    let before = editor.cursor;
     if buffer.insert(editor.cursor, bytes) {
         editor.cursor += bytes.len();
         editor.dirty = true;
+        let after = editor.cursor;
+        record_insert(before, bytes, before, after, mergeable);
     } else {
         editor.set_status(b"Buffer full: file is too large");
     }
@@ -560,16 +1174,24 @@ fn insert_bytes(buffer: &mut Buffer, editor: &mut Editor, bytes: &[u8]) {
 
 fn delete_before(buffer: &mut Buffer, editor: &mut Editor) {
     if editor.cursor > 0 {
-        buffer.delete(editor.cursor - 1, 1);
-        editor.cursor -= 1;
+        let pos = editor.cursor - 1;
+        let byte = buffer.data[pos];
+        let before = editor.cursor;
+        buffer.delete(pos, 1);
+        editor.cursor = pos;
         editor.dirty = true;
+        record_delete(pos, &[byte], before, editor.cursor, true);
     }
 }
 
 fn delete_at(buffer: &mut Buffer, editor: &mut Editor) {
     if editor.cursor < buffer.len {
-        buffer.delete(editor.cursor, 1);
+        let pos = editor.cursor;
+        let byte = buffer.data[pos];
+        let before = editor.cursor;
+        buffer.delete(pos, 1);
         editor.dirty = true;
+        record_delete(pos, &[byte], before, editor.cursor, true);
     }
 }
 
@@ -655,9 +1277,11 @@ fn cut_line(buffer: &mut Buffer, editor: &mut Editor) {
         return;
     }
 
+    let before = editor.cursor;
     buffer.delete(start, cut_len);
     editor.cursor = start.min(buffer.len);
     editor.dirty = true;
+    record_delete(start, &editor.cut[..editor.cut_len], before, editor.cursor, false);
     editor.set_status(b"Cut current line  (^U to paste)");
 }
 
@@ -667,9 +1291,12 @@ fn paste(buffer: &mut Buffer, editor: &mut Editor) {
         return;
     }
 
+    let before = editor.cursor;
     if buffer.insert(editor.cursor, &editor.cut[..editor.cut_len]) {
         editor.cursor += editor.cut_len;
         editor.dirty = true;
+        let after = editor.cursor;
+        record_insert(before, &editor.cut[..editor.cut_len], before, after, false);
     } else {
         editor.set_status(b"Buffer full: cannot paste");
     }
@@ -1031,7 +1658,30 @@ fn render(buffer: &Buffer, editor: &mut Editor) {
     let mut status = [b' '; MAX_WIDTH];
     let mut status_len = 0usize;
 
-    if editor.status_len > 0 {
+    if matches!(
+        editor.mode,
+        Mode::Search | Mode::ReplaceSearch | Mode::ReplaceWith | Mode::ReplaceConfirm
+    ) {
+        if editor.mode == Mode::ReplaceConfirm {
+            push(
+                &mut status,
+                &mut status_len,
+                b"Replace? Y=yes N=no A=all Esc=cancel",
+            );
+        } else {
+            let label: &[u8] = match editor.mode {
+                Mode::Search => b"Find: ",
+                Mode::ReplaceSearch => b"Replace - find: ",
+                _ => b"Replace with: ",
+            };
+            push(&mut status, &mut status_len, label);
+            push(
+                &mut status,
+                &mut status_len,
+                &editor.prompt[..editor.prompt_len],
+            );
+        }
+    } else if editor.status_len > 0 {
         push(
             &mut status,
             &mut status_len,
@@ -1079,12 +1729,41 @@ fn render(buffer: &Buffer, editor: &mut Editor) {
     // Подсказка по клавишам.
     let mut help = [b' '; MAX_WIDTH];
     let mut help_len = 0usize;
-    push(&mut help, &mut help_len, b"^O Save   ^X Exit   ^K Cut   ^U Paste   ^G Help");
+
+    if matches!(
+        editor.mode,
+        Mode::Search | Mode::ReplaceSearch | Mode::ReplaceWith | Mode::ReplaceConfirm
+    ) {
+        let text: &[u8] = if editor.mode == Mode::ReplaceConfirm {
+            b"Y=yes  N=no  A=all  Esc=cancel"
+        } else {
+            b"Enter=accept  Esc=cancel  Backspace=erase"
+        };
+        push(&mut help, &mut help_len, text);
+    } else {
+        push(
+            &mut help,
+            &mut help_len,
+            b"^O Save  ^X Exit  ^K Cut  ^U Paste  ^Z Undo  ^Y Redo  ^F Find  ^R Replace  ^G Help",
+        );
+    }
     vga::write_row(help_row(), &help, vga::COLOR_INVERSE);
 
     // Аппаратный курсор.
-    let (cursor_row, cursor_col) = cursor_screen(data, editor);
-    vga::set_cursor(TEXT_TOP + cursor_row.min(text_rows() - 1), cursor_col);
+    if matches!(
+        editor.mode,
+        Mode::Search | Mode::ReplaceSearch | Mode::ReplaceWith
+    ) {
+        let label_len = match editor.mode {
+            Mode::Search => 6,
+            Mode::ReplaceSearch => 16,
+            _ => 14,
+        };
+        vga::set_cursor(status_row(), (label_len + editor.prompt_len).min(width() - 1));
+    } else {
+        let (cursor_row, cursor_col) = cursor_screen(data, editor);
+        vga::set_cursor(TEXT_TOP + cursor_row.min(text_rows() - 1), cursor_col);
+    }
 }
 
 

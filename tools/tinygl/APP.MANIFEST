@@ -1,0 +1,8 @@
+AppName: Gears
+AppID: tinygl.gears
+Version: 1.0.0
+Executable: /apps/gears/Gears.elf
+Icon: /apps/gears/icon.bmp
+Category: Graphics
+ShowInDock: true
+ShowInPerforator: true

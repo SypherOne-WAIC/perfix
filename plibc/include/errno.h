@@ -29,6 +29,7 @@ extern int errno;
 #define ENOTDIR 20
 #define EISDIR  21
 #define EINVAL  22
+#define ENOSYS  38
 #define ENFILE  23
 #define EMFILE  24
 #define ENOTTY  25

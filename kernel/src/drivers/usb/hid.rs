@@ -701,6 +701,7 @@ fn usage_to_scancode(usage: u8) -> Option<(bool, u8)> {
         0x43 => (false, 0x44), // F10
         0x44 => (false, 0x57), // F11
         0x45 => (false, 0x58), // F12
+        0x46 => (true, 0x37),  // Print Screen
 
         0x49 => (true, 0x52),  // Insert
         0x4a => (true, 0x47),  // Home

@@ -278,6 +278,7 @@ fn class_name(class: u8, subclass: u8) -> &'static str {
 fn device_name(vendor: u16, device: u16) -> &'static str {
     match (vendor, device) {
         (0x8086, 0x100E) | (0x8086, 0x100F) | (0x8086, 0x10D3) | (0x8086, 0x153A) => "e1000",
+        (0x8086, 0x2415) | (0x8086, 0x2425) => "AC'97",
         (0x10EC, 0x8139) => "RTL8139",
         (0x10EC, 0x8136) => "RTL810x",
         _ => "",
