@@ -24,11 +24,16 @@ const STATE_CLOSED_BY_PEER: u8 = 4;
 
 const RX_CAPACITY: usize = 32 * 1024;
 const MAX_SEGMENT: usize = 1400;
+/// Интервал повторной передачи неподтверждённого сегмента.
+const RTO_SECONDS: u32 = 1;
+/// Сколько секунд ждать подтверждения перед отказом от отправки.
+const SEND_TIMEOUT_SECONDS: u32 = 6;
 
 static mut LOCAL_PORT: u16 = 0;
 static mut REMOTE_IP: [u8; 4] = [0; 4];
 static mut REMOTE_PORT: u16 = 0;
 static mut SND_NXT: u32 = 0;
+static mut SND_UNA: u32 = 0;
 static mut RCV_NXT: u32 = 0;
 static mut STATE: u8 = STATE_CLOSED;
 static mut PEER_CLOSED: bool = false;
@@ -36,6 +41,31 @@ static mut NEXT_PORT: u16 = 49152;
 
 static mut RX_BUFFER: [u8; RX_CAPACITY] = [0; RX_CAPACITY];
 static mut RX_LENGTH: usize = 0;
+
+/// Сравнение номеров последовательности с учётом переполнения.
+fn seq_at_least(a: u32, b: u32) -> bool {
+    (a.wrapping_sub(b) as i32) >= 0
+}
+
+fn seq_after(a: u32, b: u32) -> bool {
+    (a.wrapping_sub(b) as i32) > 0
+}
+
+/// Обновляет SND_UNA по подтверждению из входящего сегмента.
+fn acknowledge(acknowledgement: u32) {
+    unsafe {
+        let unacknowledged = SND_UNA;
+        let sent = SND_NXT;
+
+        if seq_at_least(acknowledgement, unacknowledged)
+            && seq_at_least(sent, acknowledgement)
+            && seq_after(acknowledgement, unacknowledged)
+        {
+            SND_UNA = acknowledgement;
+        }
+    }
+}
+
 
 fn get_u32(buffer: &[u8], offset: usize) -> u32 {
     ((buffer[offset] as u32) << 24)
@@ -79,7 +109,7 @@ fn checksum(source: [u8; 4], destination: [u8; 4], segment: &[u8]) -> u16 {
     !(sum as u16)
 }
 
-fn send_segment(flags: u8, payload: &[u8]) -> bool {
+fn send_segment_at(sequence: u32, flags: u8, payload: &[u8]) -> bool {
     let local_port = unsafe { LOCAL_PORT };
 
     if local_port == 0 || payload.len() > MAX_SEGMENT {
@@ -91,7 +121,7 @@ fn send_segment(flags: u8, payload: &[u8]) -> bool {
 
     put_u16(&mut segment, 0, local_port);
     put_u16(&mut segment, 2, unsafe { REMOTE_PORT });
-    put_u32(&mut segment, 4, unsafe { SND_NXT });
+    put_u32(&mut segment, 4, sequence);
     put_u32(&mut segment, 8, unsafe { RCV_NXT });
     segment[12] = 5 << 4;
     segment[13] = flags;
@@ -109,6 +139,10 @@ fn send_segment(flags: u8, payload: &[u8]) -> bool {
     put_u16(&mut segment, 16, sum);
 
     send_ipv4(unsafe { REMOTE_IP }, IP_PROTO_TCP, &segment[..length])
+}
+
+fn send_segment(flags: u8, payload: &[u8]) -> bool {
+    send_segment_at(unsafe { SND_NXT }, flags, payload)
 }
 
 fn send_ack() {
@@ -177,6 +211,7 @@ pub fn handle(payload: &[u8], source_ip: [u8; 4]) {
 
         unsafe {
             RCV_NXT = sequence.wrapping_add(1);
+            SND_UNA = SND_NXT;
             STATE = STATE_ESTABLISHED;
         }
 
@@ -186,6 +221,10 @@ pub fn handle(payload: &[u8], source_ip: [u8; 4]) {
 
     if state != STATE_ESTABLISHED && state != STATE_FIN_WAIT && state != STATE_CLOSED_BY_PEER {
         return;
+    }
+
+    if flags & FLAG_ACK != 0 {
+        acknowledge(acknowledgement);
     }
 
     let expected = unsafe { RCV_NXT };
@@ -241,13 +280,14 @@ pub fn connect(destination: [u8; 4], port: u16) -> bool {
         REMOTE_IP = destination;
         REMOTE_PORT = port;
         SND_NXT = initial;
+        SND_UNA = initial;
         RCV_NXT = 0;
         STATE = STATE_SYN_SENT;
         PEER_CLOSED = false;
         RX_LENGTH = 0;
     }
 
-    if !send_segment(FLAG_SYN, &[]) {
+    if !send_segment_at(initial, FLAG_SYN, &[]) {
         unsafe {
             STATE = STATE_CLOSED;
             LOCAL_PORT = 0;
@@ -256,11 +296,12 @@ pub fn connect(destination: [u8; 4], port: u16) -> bool {
     }
 
     unsafe {
-        SND_NXT = SND_NXT.wrapping_add(1);
+        SND_NXT = initial.wrapping_add(1);
     }
 
     let mut last_second = rtc::second();
     let mut elapsed = 0u32;
+    let mut last_retransmit = 0u32;
 
     loop {
         super::poll();
@@ -287,6 +328,55 @@ pub fn connect(destination: [u8; 4], port: u16) -> bool {
             return false;
         }
 
+        // SYN тоже может потеряться: повторяем его раз в секунду.
+        if elapsed > last_retransmit && elapsed % RTO_SECONDS == 0 {
+            last_retransmit = elapsed;
+            send_segment_at(initial, FLAG_SYN, &[]);
+        }
+
+        for _ in 0..2000 {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+/// Ждёт подтверждения отправленного диапазона и повторяет сегмент.
+fn wait_for_ack(sequence: u32, target: u32, payload: &[u8]) -> bool {
+    let mut last_second = rtc::second();
+    let mut elapsed = 0u32;
+    let mut last_retransmit = 0u32;
+
+    loop {
+        super::poll();
+
+        if seq_at_least(unsafe { SND_UNA }, target) {
+            return true;
+        }
+
+        let state = unsafe { STATE };
+        if state == STATE_CLOSED || state == STATE_CLOSED_BY_PEER {
+            return false;
+        }
+
+        let now = rtc::second();
+
+        if now != last_second {
+            elapsed += 1;
+            last_second = now;
+        }
+
+        if elapsed >= SEND_TIMEOUT_SECONDS {
+            return false;
+        }
+
+        if elapsed > last_retransmit && elapsed % RTO_SECONDS == 0 {
+            last_retransmit = elapsed;
+
+            if !send_segment_at(sequence, FLAG_PSH | FLAG_ACK, payload) {
+                return false;
+            }
+        }
+
         for _ in 0..2000 {
             core::hint::spin_loop();
         }
@@ -304,13 +394,18 @@ pub fn send(data: &[u8]) -> bool {
     while offset < data.len() {
         let end = (offset + MAX_SEGMENT).min(data.len());
         let chunk = &data[offset..end];
+        let sequence = unsafe { SND_NXT };
 
-        if !send_segment(FLAG_PSH | FLAG_ACK, chunk) {
+        if !send_segment_at(sequence, FLAG_PSH | FLAG_ACK, chunk) {
             return false;
         }
 
         unsafe {
             SND_NXT = SND_NXT.wrapping_add(chunk.len() as u32);
+        }
+
+        if !wait_for_ack(sequence, unsafe { SND_NXT }, chunk) {
+            return false;
         }
 
         offset = end;

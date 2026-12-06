@@ -437,24 +437,32 @@ fn transfer_command(argument: &[u8], row: usize, moving: bool) -> usize {
         }
     }
 
-    // Буфер нужен только на время копирования. При нехватке памяти
-    // сообщаем об этом, не трогая файлы.
-    let mark = crate::arena::mark();
-    let buffer = match crate::arena::allocate(COPY_BUFFER_SIZE, 16) {
-        Some(buffer) => buffer,
-        None => {
-            vga::print_at(row, 0, b"cp: not enough memory");
-            return 1;
-        }
-    };
-
-    let result = if moving {
-        fs::move_file(&source, &destination, buffer)
+    // Буфер нужен только на время копирования файла. Каталоги
+    // обрабатываются рекурсивно через fileops и сами управляют памятью.
+    let source_is_directory =
+        crate::fileops::is_directory(&source).unwrap_or(false);
+    let result: Result<u64, &'static [u8]> = if source_is_directory {
+        crate::fileops::copy(&source, &destination, moving)
     } else {
-        fs::copy_file(&source, &destination, buffer)
-    };
+        let mark = crate::arena::mark();
+        let buffer = match crate::arena::allocate(COPY_BUFFER_SIZE, 16) {
+            Some(buffer) => buffer,
+            None => {
+                crate::arena::release(mark);
+                vga::print_at(row, 0, b"cp: not enough memory");
+                return 1;
+            }
+        };
 
-    crate::arena::release(mark);
+        let result = if moving {
+            fs::move_file(&source, &destination, buffer)
+        } else {
+            fs::copy_file(&source, &destination, buffer)
+        };
+
+        crate::arena::release(mark);
+        result.map_err(|error| error.message())
+    };
 
     let mut message = [b' '; 80];
     let mut len = 0usize;
@@ -475,7 +483,7 @@ fn transfer_command(argument: &[u8], row: usize, moving: bool) -> usize {
                 &mut len,
                 if moving { b"mv: " } else { b"cp: " },
             );
-            push_message(&mut message, &mut len, error.message());
+            push_message(&mut message, &mut len, error);
         }
     }
 

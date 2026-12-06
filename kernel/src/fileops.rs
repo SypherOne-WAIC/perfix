@@ -308,7 +308,254 @@ fn copy_buffer() -> Result<&'static mut [u8], &'static [u8]> {
         .ok_or(b"not enough memory for copy" as &'static [u8])
 }
 
-/// Копирует или перемещает файл. Каталоги не поддерживаются.
+/// Максимальная глубина вложенности при рекурсивных операциях.
+const MAX_TREE_DEPTH: usize = 32;
+
+/// Присоединяет имя к пути. Возвращает длину результата.
+fn join_child(
+    parent: &[u8],
+    name: &[u8],
+    out: &mut [u8; crate::fs::FS_PATH_MAX],
+) -> Option<usize> {
+    let mut length = parent.len();
+
+    if length == 0 || length > out.len() {
+        return None;
+    }
+
+    out[..length].copy_from_slice(parent);
+
+    if out[length - 1] != b'/' {
+        if length + 1 > out.len() {
+            return None;
+        }
+        out[length] = b'/';
+        length += 1;
+    }
+
+    if length + name.len() > out.len() {
+        return None;
+    }
+
+    out[length..length + name.len()].copy_from_slice(name);
+    Some(length + name.len())
+}
+
+/// Лежит ли `path` внутри каталога `parent` (а не совпадает с ним).
+fn path_within(path: &[u8], parent: &[u8]) -> bool {
+    if parent == b"/" {
+        return path.len() > 1 && path[0] == b'/';
+    }
+
+    let parent = if parent.ends_with(b"/") {
+        &parent[..parent.len() - 1]
+    } else {
+        parent
+    };
+
+    path.len() > parent.len()
+        && path.starts_with(parent)
+        && path[parent.len()] == b'/'
+}
+
+/// Перечисляет дочерние элементы каталога с полными именами (до 255 байт).
+fn for_each_child<F>(
+    location: &FileLocation,
+    mut callback: F,
+) -> Result<(), &'static [u8]>
+where
+    F: FnMut(&[u8], bool) -> Result<(), &'static [u8]>,
+{
+    match location.kind {
+        crate::disk::FsKind::Exfat => {
+            let device = exfat::AtaDevice::new(location.device);
+            let volume = exfat::fs::mount_at(&device, location.start_lba)
+                .map_err(|error| error.message())?;
+            let directory = exfat::fs::resolve(&device, &volume, location.path())
+                .map_err(|error| error.message())?;
+
+            if !directory.is_directory() {
+                return Err(b"not a directory");
+            }
+
+            let mut cursor = exfat::fs::DirCursor::new(
+                &volume,
+                &device,
+                directory.first_cluster,
+                directory.contiguous,
+                directory.data_length,
+            );
+
+            while let Some(entry) = cursor.next_entry().map_err(|error| error.message())? {
+                let name = entry.name();
+
+                if name == b"." || name == b".." {
+                    continue;
+                }
+
+                callback(name, entry.is_directory())?;
+            }
+
+            Ok(())
+        }
+        crate::disk::FsKind::Ext4 => {
+            let device = ext4::AtaDevice::new(location.device);
+            let filesystem = ext4::Ext4::mount(&device, location.start_lba, location.sectors)
+                .map_err(|error| ext4_message(error))?;
+            let inode_number = filesystem
+                .find_inode_path(location.path())
+                .map_err(|error| ext4_message(error))?
+                .ok_or(b"path not found" as &'static [u8])?;
+            let directory = filesystem
+                .read_inode(inode_number)
+                .map_err(|error| ext4_message(error))?;
+
+            if !directory.is_directory {
+                return Err(b"not a directory");
+            }
+
+            let mut failure: Option<&'static [u8]> = None;
+
+            filesystem
+                .for_each_directory_entry(inode_number, |child, name, _file_type| {
+                    if name == b"." || name == b".." {
+                        return true;
+                    }
+
+                    let is_dir = filesystem
+                        .read_inode(child)
+                        .map(|inode| inode.is_directory)
+                        .unwrap_or(false);
+
+                    match callback(name, is_dir) {
+                        Ok(()) => true,
+                        Err(error) => {
+                            failure = Some(error);
+                            false
+                        }
+                    }
+                })
+                .map_err(|error| ext4_message(error))?;
+
+            match failure {
+                Some(error) => Err(error),
+                None => Ok(()),
+            }
+        }
+        crate::disk::FsKind::Other => Err(b"unsupported filesystem"),
+    }
+}
+
+fn copy_tree(
+    source: &FileLocation,
+    destination: &FileLocation,
+    moving: bool,
+    buffer: &mut [u8],
+    depth: usize,
+) -> Result<u64, &'static [u8]> {
+    if depth > MAX_TREE_DEPTH {
+        return Err(b"directory nesting is too deep");
+    }
+
+    if !is_directory(source)? {
+        let result = if moving {
+            fs::move_file(source, destination, buffer)
+        } else {
+            fs::copy_file(source, destination, buffer)
+        };
+        return result.map_err(error_message);
+    }
+
+    // Копирование каталога в собственный подкаталог зациклилось бы.
+    if path_within(destination.path(), source.path()) {
+        return Err(b"cannot copy a directory into itself");
+    }
+
+    create_directory(destination)?;
+
+    let mut total = 0u64;
+    let result = for_each_child(source, |name, _is_dir| {
+        let mut source_path = [0u8; crate::fs::FS_PATH_MAX];
+        let mut destination_path = [0u8; crate::fs::FS_PATH_MAX];
+
+        let source_length = join_child(source.path(), name, &mut source_path)
+            .ok_or(b"path is too long" as &'static [u8])?;
+        let destination_length =
+            join_child(destination.path(), name, &mut destination_path)
+                .ok_or(b"path is too long" as &'static [u8])?;
+
+        let child_source = FileLocation::new(
+            source.kind,
+            source.device,
+            source.start_lba,
+            source.sectors,
+            &source_path[..source_length],
+        )
+        .ok_or(b"invalid path" as &'static [u8])?;
+        let child_destination = FileLocation::new(
+            destination.kind,
+            destination.device,
+            destination.start_lba,
+            destination.sectors,
+            &destination_path[..destination_length],
+        )
+        .ok_or(b"invalid path" as &'static [u8])?;
+
+        total += copy_tree(
+            &child_source,
+            &child_destination,
+            moving,
+            &mut *buffer,
+            depth + 1,
+        )?;
+
+        Ok(())
+    });
+
+    match result {
+        Ok(()) => {
+            if moving {
+                delete(source)?;
+            }
+            Ok(total)
+        }
+        Err(error) => {
+            // Не оставляем недокопированный каталог.
+            let _ = remove_tree(destination, depth + 1);
+            Err(error)
+        }
+    }
+}
+
+fn remove_tree(location: &FileLocation, depth: usize) -> Result<(), &'static [u8]> {
+    if depth > MAX_TREE_DEPTH {
+        return Err(b"directory nesting is too deep");
+    }
+
+    if !is_directory(location)? {
+        return delete(location);
+    }
+
+    for_each_child(location, |name, _is_dir| {
+        let mut path = [0u8; crate::fs::FS_PATH_MAX];
+        let length = join_child(location.path(), name, &mut path)
+            .ok_or(b"path is too long" as &'static [u8])?;
+        let child = FileLocation::new(
+            location.kind,
+            location.device,
+            location.start_lba,
+            location.sectors,
+            &path[..length],
+        )
+        .ok_or(b"invalid path" as &'static [u8])?;
+
+        remove_tree(&child, depth + 1)
+    })?;
+
+    delete(location)
+}
+
+/// Копирует или перемещает файл либо каталог со всем содержимым.
 pub fn copy(
     source: &FileLocation,
     destination: &FileLocation,
@@ -322,10 +569,6 @@ pub fn copy(
         return Err(b"destination already exists");
     }
 
-    if is_directory(source)? {
-        return Err(b"directory copying is not supported");
-    }
-
     let mark = crate::arena::mark();
     let buffer = match copy_buffer() {
         Ok(buffer) => buffer,
@@ -334,21 +577,17 @@ pub fn copy(
             return Err(error);
         }
     };
-    let result = if moving {
-        fs::move_file(source, destination, buffer)
-    } else {
-        fs::copy_file(source, destination, buffer)
-    };
+    let result = copy_tree(source, destination, moving, buffer, 0);
     crate::arena::release(mark);
 
-    result.map_err(|error| error_message(error))
+    result
 }
 
 fn error_message(error: TransferError) -> &'static [u8] {
     error.message()
 }
 
-/// Переименовывает файл или пустой каталог.
+/// Переименовывает файл или каталог со всем содержимым.
 pub fn rename(
     source: &FileLocation,
     destination: &FileLocation,
@@ -361,21 +600,7 @@ pub fn rename(
         return Err(b"destination already exists");
     }
 
-    if !is_directory(source)? {
-        return copy(source, destination, true).map(|_| ());
-    }
-
-    // Каталог переименовывается только если он пуст: создаём новый и
-    // удаляем старый. Для непустого каталога операция отклоняется.
-    create_directory(destination)?;
-
-    match delete(source) {
-        Ok(()) => Ok(()),
-        Err(error) => {
-            let _ = delete(destination);
-            Err(error)
-        }
-    }
+    copy(source, destination, true).map(|_| ())
 }
 
 /// Заполняет `out` списком разделов для боковой панели.

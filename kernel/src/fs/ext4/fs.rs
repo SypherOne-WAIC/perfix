@@ -78,6 +78,14 @@ const INODE_SIZE_MAX: usize = 1024;
 const MAX_EXTENTS: usize = 128;
 const MAX_INDEX_NODES: usize = 32;
 
+/// Смещения структур htree (индексированного каталога).
+const DX_INFO_OFFSET: usize = 24;
+const DX_INFO_LENGTH: usize = 8;
+const DX_INDIRECT_LEVELS: usize = DX_INFO_OFFSET + 6;
+const DX_ROOT_ENTRIES: usize = 32;
+const DX_NODE_ENTRIES: usize = 8;
+const MAX_HTREE_LEVELS: u8 = 8;
+
 // Смещения полей inode.
 const INODE_MODE: usize = 0x00;
 const INODE_SIZE_LO: usize = 0x04;
@@ -539,6 +547,13 @@ if filesystem_bytes > partition_bytes {
         feature_incompat: u32,
         feature_ro_compat: u32,
     ) -> Result<(), Ext4Error> {
+        // Без EXTENTS файловая система использует классическую карту
+        // блоков ext2/ext3: читать её можно, но запись потребовала бы
+        // отдельной реализации освобождения косвенных блоков.
+        if feature_incompat & 0x40 == 0 {
+            return Err(Ext4Error::ReadOnly);
+        }
+
         // Незавершённое восстановление journal означает, что на диске
         // есть не применённые транзакции. Писать в таком состоянии нельзя.
         if feature_incompat & FEATURE_INCOMPAT_RECOVER != 0 {
@@ -1759,6 +1774,10 @@ pub fn read_inode(&self, inode_number: u32) -> Result<InodeInfo, Ext4Error> {
             let start_lo = Self::read_u32(entry, 8)? as u64;
             first_extent_block = (start_hi << 32) | start_lo;
         }
+    } else if let Ok(ExtentMap::Data(block)) = self.inode_extent_map(inode, 0) {
+        // Классическая карта блоков: показываем первый прямой блок.
+        first_extent_block = block;
+        first_extent_length = 1;
     }
 
     Ok(InodeInfo {
@@ -1901,11 +1920,123 @@ fn inode_extent_map(
 ) -> Result<ExtentMap, Ext4Error> {
     let flags = Self::read_u32(inode, INODE_FLAGS)?;
     if flags & EXT4_EXTENTS_FL == 0 {
-        return Err(Ext4Error::UnsupportedFeature);
+        // ext2/ext3 и старые ext4-файлы адресуют данные классическими
+        // прямыми и косвенными указателями.
+        return self.inode_block_map(inode, logical);
     }
 
     let root = &inode[INODE_BLOCK..INODE_BLOCK + 60];
     self.map_extent_node(root, logical, 0)
+}
+
+/// Читает указатель на блок из блока косвенной адресации.
+fn indirect_pointer(&self, block: u32, slot: u64) -> Result<u32, Ext4Error> {
+    if block == 0 {
+        return Ok(0);
+    }
+
+    let per_block = (self.block_size() as u64) / 4;
+    if slot >= per_block {
+        return Err(Ext4Error::InvalidGeometry);
+    }
+
+    let mut buffer = [0u8; 4096];
+    self.read_block(block as u64, &mut buffer)?;
+    let offset = slot as usize * 4;
+    Ok(u32::from_le_bytes([
+        buffer[offset],
+        buffer[offset + 1],
+        buffer[offset + 2],
+        buffer[offset + 3],
+    ]))
+}
+
+/// Проходит цепочку косвенных блоков и возвращает физический блок.
+fn map_indirect_block(
+    &self,
+    mut block: u32,
+    mut level: u32,
+    mut index: u64,
+) -> Result<u64, Ext4Error> {
+    let per_block = (self.block_size() as u64) / 4;
+
+    while level > 0 {
+        if block == 0 {
+            return Ok(0);
+        }
+
+        let mut step = 1u64;
+        for _ in 1..level {
+            step = step.saturating_mul(per_block);
+        }
+
+        let slot = index / step;
+        block = self.indirect_pointer(block, slot)?;
+        index %= step;
+        level -= 1;
+    }
+
+    Ok(block as u64)
+}
+
+/// Классическая карта блоков inode: 12 прямых и три уровня косвенных.
+fn inode_block_map(
+    &self,
+    inode: &[u8],
+    logical: u32,
+) -> Result<ExtentMap, Ext4Error> {
+    let pointer = |index: usize| -> u32 {
+        let at = INODE_BLOCK + index * 4;
+        u32::from_le_bytes([
+            inode[at],
+            inode[at + 1],
+            inode[at + 2],
+            inode[at + 3],
+        ])
+    };
+
+    let per_block = (self.block_size() as u64) / 4;
+    let mut remaining = logical as u64;
+
+    if remaining < 12 {
+        let block = pointer(remaining as usize);
+        return Ok(if block == 0 {
+            ExtentMap::Zero
+        } else {
+            ExtentMap::Data(block as u64)
+        });
+    }
+
+    remaining -= 12;
+
+    if remaining < per_block {
+        let block = self.map_indirect_block(pointer(12), 1, remaining)?;
+        return Ok(if block == 0 {
+            ExtentMap::Zero
+        } else {
+            ExtentMap::Data(block)
+        });
+    }
+
+    remaining -= per_block;
+
+    if remaining < per_block * per_block {
+        let block = self.map_indirect_block(pointer(13), 2, remaining)?;
+        return Ok(if block == 0 {
+            ExtentMap::Zero
+        } else {
+            ExtentMap::Data(block)
+        });
+    }
+
+    remaining -= per_block * per_block;
+    let block = self.map_indirect_block(pointer(14), 3, remaining)?;
+
+    Ok(if block == 0 {
+        ExtentMap::Zero
+    } else {
+        ExtentMap::Data(block)
+    })
 }
 
 fn collect_extent_node(
@@ -2376,6 +2507,19 @@ where
         return Ok(());
     }
 
+    let flags = Self::read_u32(&directory, INODE_FLAGS)?;
+
+    if flags & EXT4_INDEX_FL != 0 {
+        self.for_each_htree_block(
+            &directory[..inode_size],
+            0,
+            true,
+            0,
+            &mut callback,
+        )?;
+        return Ok(());
+    }
+
     let block_size = self.block_size() as usize;
     let limit = self.dir_data_limit();
     let blocks = ((size + block_size as u64 - 1) / block_size as u64)
@@ -2393,43 +2537,165 @@ where
         let mut block = [0u8; 4096];
         self.read_block(physical, &mut block)?;
 
-        let mut offset = 0usize;
-        while offset + 8 <= limit {
-            let inode = u32::from_le_bytes([
-                block[offset],
-                block[offset + 1],
-                block[offset + 2],
-                block[offset + 3],
-            ]);
-
-            let rec_len = u16::from_le_bytes([
-                block[offset + 4],
-                block[offset + 5],
-            ]) as usize;
-
-            let name_len = block[offset + 6] as usize;
-            let file_type = block[offset + 7];
-
-            if rec_len < 8 || offset + rec_len > limit {
-                return Err(Ext4Error::InvalidGeometry);
-            }
-
-            if name_len > rec_len - 8 {
-                return Err(Ext4Error::InvalidGeometry);
-            }
-
-            if inode != 0 {
-                let name = &block[offset + 8..offset + 8 + name_len];
-                if !callback(inode, name, file_type) {
-                    return Ok(());
-                }
-            }
-
-            offset += rec_len;
+        if !self.for_each_block_entry(&block, limit, &mut callback)? {
+            return Ok(());
         }
     }
 
     Ok(())
+}
+
+/// Разбирает обычный блок каталога (записи `ext4_dir_entry_2`).
+fn for_each_block_entry<F>(
+    &self,
+    block: &[u8],
+    limit: usize,
+    callback: &mut F,
+) -> Result<bool, Ext4Error>
+where
+    F: FnMut(u32, &[u8], u8) -> bool,
+{
+    let mut offset = 0usize;
+
+    while offset + 8 <= limit {
+        let inode = u32::from_le_bytes([
+            block[offset],
+            block[offset + 1],
+            block[offset + 2],
+            block[offset + 3],
+        ]);
+
+        let rec_len = u16::from_le_bytes([
+            block[offset + 4],
+            block[offset + 5],
+        ]) as usize;
+
+        let name_len = block[offset + 6] as usize;
+        let file_type = block[offset + 7];
+
+        if rec_len < 8 || offset + rec_len > limit {
+            return Err(Ext4Error::InvalidGeometry);
+        }
+
+        if name_len > rec_len - 8 {
+            return Err(Ext4Error::InvalidGeometry);
+        }
+
+        if inode != 0 {
+            let name = &block[offset + 8..offset + 8 + name_len];
+            if !callback(inode, name, file_type) {
+                return Ok(false);
+            }
+        }
+
+        offset += rec_len;
+    }
+
+    Ok(true)
+}
+
+/// Читает один блок htree: корень или внутренний узел.
+fn for_each_htree_block<F>(
+    &self,
+    inode: &[u8],
+    logical: u32,
+    root: bool,
+    level: u8,
+    callback: &mut F,
+) -> Result<bool, Ext4Error>
+where
+    F: FnMut(u32, &[u8], u8) -> bool,
+{
+    if level > MAX_HTREE_LEVELS {
+        return Err(Ext4Error::UnsupportedFeature);
+    }
+
+    let physical = match self.inode_extent_map(inode, logical)? {
+        ExtentMap::Data(block) => block,
+        ExtentMap::Zero => return Ok(true),
+    };
+
+    let mut block = [0u8; 4096];
+    self.read_block(physical, &mut block)?;
+
+    let data_limit = self.dir_data_limit();
+
+    let (entries_offset, child_level) = if root {
+        // Корень начинается с записей "." и "..", а за ними идёт
+        // dx_root_info. Служебные записи не нужны вызывающей стороне,
+        // поэтому разбор сразу начинается с таблицы индексов.
+        if block[DX_INFO_OFFSET + 5] as usize != DX_INFO_LENGTH {
+            return Err(Ext4Error::UnsupportedFeature);
+        }
+
+        let levels = block[DX_INDIRECT_LEVELS];
+        if levels > MAX_HTREE_LEVELS {
+            return Err(Ext4Error::UnsupportedFeature);
+        }
+
+        (DX_ROOT_ENTRIES, levels)
+    } else {
+        (DX_NODE_ENTRIES, level)
+    };
+
+    if entries_offset + 8 > data_limit {
+        return Err(Ext4Error::InvalidGeometry);
+    }
+
+    // Первая запись таблицы — countlimit: limit (u16) и count (u16).
+    let limit = u16::from_le_bytes([
+        block[entries_offset],
+        block[entries_offset + 1],
+    ]) as usize;
+    let count = u16::from_le_bytes([
+        block[entries_offset + 2],
+        block[entries_offset + 3],
+    ]) as usize;
+
+    if count == 0
+        || count > limit
+        || entries_offset + count * 8 > data_limit
+        || entries_offset + count * 8 > self.block_size() as usize
+    {
+        return Err(Ext4Error::InvalidGeometry);
+    }
+
+    for index in 1..count {
+        let at = entries_offset + index * 8;
+        let child = u32::from_le_bytes([
+            block[at + 4],
+            block[at + 5],
+            block[at + 6],
+            block[at + 7],
+        ]);
+
+        if child == 0 {
+            continue;
+        }
+
+        if child_level == 0 {
+            let physical = match self.inode_extent_map(inode, child)? {
+                ExtentMap::Data(block) => block,
+                ExtentMap::Zero => continue,
+            };
+            let mut leaf = [0u8; 4096];
+            self.read_block(physical, &mut leaf)?;
+
+            if !self.for_each_block_entry(&leaf, data_limit, callback)? {
+                return Ok(false);
+            }
+        } else if !self.for_each_htree_block(
+            inode,
+            child,
+            false,
+            child_level - 1,
+            callback,
+        )? {
+            return Ok(false);
+        }
+    }
+
+    Ok(true)
 }
 
 pub fn find_directory_entry(
@@ -2567,6 +2833,59 @@ fn insert_dirent(
     Ok(false)
 }
 
+/// Переводит htree-каталог в линейный вид.
+///
+/// Корневой блок перестраивается как обычный каталог с "." и "..";
+/// листовые блоки остаются на своих местах и становятся обычными
+/// блоками записей. Внутренние узлы (очень большие каталоги) пока
+/// не поддерживаются.
+fn linearize_directory(
+    &self,
+    directory_inode: u32,
+    directory: &mut [u8],
+    _size: u64,
+) -> Result<(), Ext4Error> {
+    let inode_size = self.superblock.inode_size as usize;
+
+    let root_physical = match self.inode_extent_map(&directory[..inode_size], 0)? {
+        ExtentMap::Data(block) => block,
+        ExtentMap::Zero => return Err(Ext4Error::InvalidGeometry),
+    };
+
+    let mut root = [0u8; 4096];
+    self.read_block(root_physical, &mut root)?;
+
+    if root[DX_INFO_OFFSET + 5] as usize != DX_INFO_LENGTH
+        || root[DX_INDIRECT_LEVELS] != 0
+    {
+        return Err(Ext4Error::UnsupportedFeature);
+    }
+
+    let dotdot = u32::from_le_bytes([root[12], root[13], root[14], root[15]]);
+    if dotdot == 0 {
+        return Err(Ext4Error::InvalidGeometry);
+    }
+
+    let generation = Self::read_u32(directory, INODE_GENERATION)?;
+    let mut block = [0u8; 4096];
+    self.init_empty_dir_block(&mut block);
+
+    if !self.insert_dirent(&mut block, b".", directory_inode, 2)?
+        || !self.insert_dirent(&mut block, b"..", dotdot, 2)?
+    {
+        return Err(Ext4Error::NoSpace);
+    }
+
+    self.set_dir_tail_checksum(directory_inode, generation, &mut block);
+    self.write_block(root_physical, &block)?;
+
+    let flags = Self::read_u32(directory, INODE_FLAGS)?;
+    Self::write_u32(directory, INODE_FLAGS, flags & !EXT4_INDEX_FL);
+    self.write_inode_raw(directory_inode, directory)?;
+
+    Ok(())
+}
+
 fn add_directory_entry(
     &self,
     directory_inode: u32,
@@ -2590,13 +2909,17 @@ fn add_directory_entry(
     }
 
     let flags = Self::read_u32(&directory, INODE_FLAGS)?;
-    if flags & EXT4_INDEX_FL != 0 {
-        return Err(Ext4Error::UnsupportedFeature);
-    }
-
     let generation = Self::read_u32(&directory, INODE_GENERATION)?;
     let block_size = self.block_size() as usize;
     let size = Self::read_u32(&directory, INODE_SIZE_LO)? as u64;
+
+    // В индексированный каталог нельзя просто вставить запись: htree
+    // должен знать её хеш. Переводим каталог в линейный вид, сохраняя
+    // уже существующие листовые блоки.
+    if flags & EXT4_INDEX_FL != 0 {
+        self.linearize_directory(directory_inode, &mut directory, size)?;
+    }
+
     let blocks = ((size + block_size as u64 - 1) / block_size as u64)
         as usize;
 

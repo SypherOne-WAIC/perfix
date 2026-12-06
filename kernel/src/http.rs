@@ -186,7 +186,7 @@ fn build_request(url: &Url, body: Option<&[u8]>) -> ([u8; 2048], usize) {
     push(
         &mut request,
         &mut length,
-        b"\r\nUser-Agent: Perfix/0.3.6\r\nConnection: close\r\n",
+        b"\r\nUser-Agent: Perfix/0.3.7\r\nConnection: close\r\n",
     );
 
     if let Some(body) = body {
@@ -367,7 +367,200 @@ pub fn fetch_post(
     fetch_request(argument, Some(body), out, allow_truncate, timeout_seconds)
 }
 
+/// Сколько перенаправлений разрешено пройти автоматически.
+const MAX_REDIRECTS: usize = 5;
+
+fn is_redirect(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+fn header_value<'a>(headers: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
+    let mut start = headers.iter().position(|&byte| byte == b'\n')? + 1;
+
+    while start < headers.len() {
+        let end = headers[start..]
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .map(|offset| start + offset)
+            .unwrap_or(headers.len());
+        let line = &headers[start..end];
+        let line = if line.ends_with(b"\r") {
+            &line[..line.len() - 1]
+        } else {
+            line
+        };
+
+        if line.len() > name.len()
+            && line[..name.len()].eq_ignore_ascii_case(name)
+            && line[name.len()] == b':'
+        {
+            let mut value = &line[name.len() + 1..];
+
+            while value.first() == Some(&b' ') || value.first() == Some(&b'\t') {
+                value = &value[1..];
+            }
+
+            while value.last() == Some(&b' ') || value.last() == Some(&b'\t') {
+                value = &value[..value.len() - 1];
+            }
+
+            return Some(value);
+        }
+
+        start = end + 1;
+    }
+
+    None
+}
+
+fn append(out: &mut [u8], length: &mut usize, bytes: &[u8]) -> bool {
+    if *length + bytes.len() > out.len() {
+        return false;
+    }
+
+    out[*length..*length + bytes.len()].copy_from_slice(bytes);
+    *length += bytes.len();
+    true
+}
+
+/// Превращает заголовок Location (абсолютный или относительный) в URL.
+fn resolve_location(base: &[u8], location: &[u8], out: &mut [u8]) -> Option<usize> {
+    if location.is_empty()
+        || location
+            .iter()
+            .any(|&byte| byte <= b' ' || byte == 0x7F)
+    {
+        return None;
+    }
+
+    for scheme in [b"https://".as_slice(), b"http://".as_slice()] {
+        if location.len() >= scheme.len()
+            && location[..scheme.len()].eq_ignore_ascii_case(scheme)
+        {
+            if location.len() > out.len() {
+                return None;
+            }
+
+            out[..location.len()].copy_from_slice(location);
+            return Some(location.len());
+        }
+    }
+
+    let url = parse_url(base)?;
+    let mut length = 0usize;
+
+    if !append(out, &mut length, if url.secure { b"https://" } else { b"http://" }) {
+        return None;
+    }
+
+    if !append(out, &mut length, &url.host[..url.host_len]) {
+        return None;
+    }
+
+    if url.port != url.default_port() {
+        if !append(out, &mut length, b":") {
+            return None;
+        }
+
+        let mut digits = [0u8; 5];
+        let mut count = 0usize;
+        let mut value = url.port as u32;
+
+        while value > 0 {
+            digits[count] = b'0' + (value % 10) as u8;
+            value /= 10;
+            count += 1;
+        }
+
+        while count > 0 {
+            count -= 1;
+            if !append(out, &mut length, &[digits[count]]) {
+                return None;
+            }
+        }
+    }
+
+    if location[0] == b'/' {
+        if !append(out, &mut length, location) {
+            return None;
+        }
+    } else {
+        let path = &url.path[..url.path_len];
+        let slash = path.iter().rposition(|&byte| byte == b'/')?;
+
+        if !append(out, &mut length, &path[..=slash]) {
+            return None;
+        }
+
+        if !append(out, &mut length, location) {
+            return None;
+        }
+    }
+
+    Some(length)
+}
+
 fn fetch_request(
+    argument: &[u8],
+    body: Option<&[u8]>,
+    out: &mut [u8],
+    allow_truncate: bool,
+    timeout_seconds: u32,
+) -> Result<Response, &'static [u8]> {
+    let mut current = [0u8; 512];
+
+    if argument.len() > current.len() {
+        return Err(b"URL is too long");
+    }
+
+    current[..argument.len()].copy_from_slice(argument);
+    let mut current_length = argument.len();
+    let mut current_body = body;
+
+    for hop in 0..=MAX_REDIRECTS {
+        let response = fetch_once(
+            &current[..current_length],
+            current_body,
+            out,
+            allow_truncate,
+            timeout_seconds,
+        )?;
+
+        if !is_redirect(response.status) {
+            return Ok(response);
+        }
+
+        if hop == MAX_REDIRECTS {
+            return Err(b"too many redirects");
+        }
+
+        let header_end = find_header_end(&out[..response.body_end])
+            .ok_or(b"malformed HTTP response" as &'static [u8])?;
+        let location = header_value(&out[..header_end], b"location")
+            .ok_or(b"redirect without Location" as &'static [u8])?;
+        let mut next = [0u8; 512];
+        let next_length = resolve_location(
+            &current[..current_length],
+            location,
+            &mut next,
+        )
+        .ok_or(b"invalid redirect URL" as &'static [u8])?;
+
+        // 303 всегда переводит запрос в GET; 301/302 делают это для POST.
+        if response.status == 303
+            || (current_body.is_some() && (response.status == 301 || response.status == 302))
+        {
+            current_body = None;
+        }
+
+        current[..next_length].copy_from_slice(&next[..next_length]);
+        current_length = next_length;
+    }
+
+    Err(b"too many redirects")
+}
+
+fn fetch_once(
     argument: &[u8],
     body: Option<&[u8]>,
     out: &mut [u8],
