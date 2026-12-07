@@ -621,7 +621,7 @@ messages! {
     ImgBmpDepth { en: "unsupported BMP color depth", ru: "неподдерживаемая глубина цвета BMP", be: "непадтрымліваемая глыбіня колеру BMP" },
     ImgBmpCompressed { en: "unsupported compressed BMP", ru: "неподдерживаемый сжатый BMP", be: "непадтрымліваемы сціснуты BMP" },
     ImgBmpBitfields { en: "unsupported BMP bitfields", ru: "неподдерживаемые битовые поля BMP", be: "непадтрымліваемыя бітавыя поля BMP" },
-    ImgFormat { en: "unsupported image format (need PNG or BMP)", ru: "неподдерживаемый формат изображения (нужен PNG или BMP)", be: "непадтрымліваемы фармат выявы (патрэбен PNG або BMP)" },
+    ImgFormat { en: "unsupported image format (need PNG, BMP or GIF)", ru: "неподдерживаемый формат изображения (нужен PNG, BMP или GIF)", be: "непадтрымліваемы фармат выявы (патрэбен PNG, BMP або GIF)" },
 
     // Настройки.
     PrefLookAndFeel { en: "Look and Feel", ru: "Внешний вид", be: "Знешні выгляд" },

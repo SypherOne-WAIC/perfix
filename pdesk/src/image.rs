@@ -1,13 +1,14 @@
-//! Декодирование PNG и BMP для pview и фона рабочего стола.
+//! Декодирование PNG, BMP и GIF для pview, браузера и фона рабочего стола.
 //!
 //! Декодер читает файл кусками через [`Platform::read_file_range`] и
 //! сразу уменьшает изображение до целевого размера. Поэтому даже
 //! большая фотография не требует буфера на весь файл.
 //!
 //! Поддерживаются PNG (8/16 бит, RGB, RGBA, grayscale, palette,
-//! прозрачность alpha/tRNS, interlace Adam7) и BMP (1/4/8-битная
+//! прозрачность alpha/tRNS, interlace Adam7), BMP (1/4/8-битная
 //! палитра, 16-битный RGB555 и BI_BITFIELDS/RGB565, 24/32 бита;
-//! без RLE-сжатия).
+//! без RLE-сжатия) и GIF (первый кадр, глобальная и локальная палитры,
+//! LZW, прозрачность, interlaced).
 
 use crate::locale::{tr, Text};
 use crate::Platform;
@@ -147,6 +148,13 @@ pub fn dimensions(
         return Ok((header.width, header.height));
     }
 
+    if &signature[..4] == b"GIF8" {
+        let mut input = FileInput::new(platform, name)?;
+        let (width, height, _) = read_gif_header(&mut input)?;
+        validate_size(width, height, width as usize * 3)?;
+        return Ok((width, height));
+    }
+
     Err(tr(Text::ImgFormat))
 }
 
@@ -168,6 +176,9 @@ pub fn decode(
     } else if signature[..2] == *b"BM" {
         let mut input = FileInput::new(platform, name)?;
         decode_bmp(&mut input, surface, scale)
+    } else if &signature[..4] == b"GIF8" {
+        let mut input = FileInput::new(platform, name)?;
+        decode_gif(&mut input, surface, scale)
     } else {
         Err(tr(Text::ImgFormat))
     }
@@ -189,6 +200,9 @@ pub fn decode_memory(
     } else if data.starts_with(b"BM") {
         let mut input = MemoryInput::new(data);
         decode_bmp(&mut input, surface, scale)
+    } else if data.starts_with(b"GIF8") {
+        let mut input = MemoryInput::with_platform(data, platform);
+        decode_gif(&mut input, surface, scale)
     } else {
         Err(tr(Text::ImgFormat))
     }
@@ -212,6 +226,13 @@ pub fn dimensions_memory(data: &[u8]) -> Result<(u32, u32), &'static [u8]> {
         let header = read_bmp_header_from(&mut input)?;
         validate_size(header.width, header.height, header.row_bytes)?;
         return Ok((header.width, header.height));
+    }
+
+    if &signature[..4] == b"GIF8" {
+        let mut input = MemoryInput::new(data);
+        let (width, height, _) = read_gif_header(&mut input)?;
+        validate_size(width, height, width as usize * 3)?;
+        return Ok((width, height));
     }
 
     Err(tr(Text::ImgFormat))
@@ -731,6 +752,12 @@ fn read_u32_le(input: &mut dyn Input) -> Result<u32, &'static [u8]> {
     let mut bytes = [0u8; 4];
     input.read_exact(&mut bytes)?;
     Ok(u32::from_le_bytes(bytes))
+}
+
+fn read_u16_le(input: &mut dyn Input) -> Result<u16, &'static [u8]> {
+    let mut bytes = [0u8; 2];
+    input.read_exact(&mut bytes)?;
+    Ok(u16::from_le_bytes(bytes))
 }
 
 // ---------------------------------------------------------------------------
@@ -1395,6 +1422,426 @@ fn paeth(left: u8, up: u8, up_left: u8) -> u8 {
         up as u8
     } else {
         up_left as u8
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GIF
+// ---------------------------------------------------------------------------
+
+/// MAC-адрес палитры GIF: до 256 цветов RGB.
+struct GifPalette {
+    colors: [[u8; 3]; 256],
+    len: usize,
+}
+
+impl GifPalette {
+    const EMPTY: Self = Self {
+        colors: [[0; 3]; 256],
+        len: 0,
+    };
+}
+
+fn read_gif_palette(input: &mut dyn Input, count: usize) -> Result<GifPalette, &'static [u8]> {
+    let mut palette = GifPalette::EMPTY;
+    palette.len = count.min(256);
+
+    for entry in palette.colors.iter_mut().take(palette.len) {
+        let mut rgb = [0u8; 3];
+        input.read_exact(&mut rgb)?;
+        *entry = rgb;
+    }
+
+    Ok(palette)
+}
+
+/// Пропускает цепочку под-блоков GIF до нулевого размера.
+fn skip_gif_sub_blocks(input: &mut dyn Input) -> Result<(), &'static [u8]> {
+    loop {
+        let length = input.read_byte()?;
+        if length == 0 {
+            return Ok(());
+        }
+        input.skip(length as u64)?;
+    }
+}
+
+/// Читает биты LZW из цепочки под-блоков GIF (младший бит первым).
+struct GifBits<'a> {
+    input: &'a mut dyn Input,
+    remaining: u8,
+    finished: bool,
+    buffer: u32,
+    bits: u8,
+}
+
+impl<'a> GifBits<'a> {
+    fn new(input: &'a mut dyn Input) -> Self {
+        Self {
+            input,
+            remaining: 0,
+            finished: false,
+            buffer: 0,
+            bits: 0,
+        }
+    }
+
+    fn next_byte(&mut self) -> Result<u8, &'static [u8]> {
+        loop {
+            if self.remaining > 0 {
+                self.remaining -= 1;
+                return self.input.read_byte();
+            }
+
+            if self.finished {
+                return Err(tr(Text::ImgUnexpectedFileEnd));
+            }
+
+            let length = self.input.read_byte()?;
+
+            if length == 0 {
+                self.finished = true;
+                return Err(tr(Text::ImgUnexpectedFileEnd));
+            }
+
+            self.remaining = length;
+        }
+    }
+
+    fn read(&mut self, count: u8) -> Result<u16, &'static [u8]> {
+        while self.bits < count {
+            self.buffer |= (self.next_byte()? as u32) << self.bits;
+            self.bits += 8;
+        }
+
+        let value = (self.buffer & ((1u32 << count) - 1)) as u16;
+        self.buffer >>= count;
+        self.bits -= count;
+        Ok(value)
+    }
+}
+
+/// Выдаёт первый символ строки LZW-кода.
+fn gif_first(code: u16, clear: u16, prefix: &[u16; 4096]) -> u8 {
+    let mut current = code;
+
+    while current >= clear {
+        current = prefix[current as usize];
+    }
+
+    current as u8
+}
+
+/// Декодирует LZW-данные одного кадра GIF в `source`.
+#[allow(clippy::too_many_arguments)]
+fn decode_gif_lzw(
+    input: &mut dyn Input,
+    image_width: u32,
+    image_height: u32,
+    interlaced: bool,
+    palette: &GifPalette,
+    transparent: Option<u8>,
+    source: &mut Surface,
+    left: u32,
+    top: u32,
+) -> Result<(), &'static [u8]> {
+    let minimum = input.read_byte()?;
+
+    if !(1..=11).contains(&minimum) {
+        return Err(tr(Text::ImgFormat));
+    }
+
+    let clear = 1u16 << minimum;
+    let end = clear + 1;
+    let mut prefix = [0u16; 4096];
+    let mut suffix = [0u8; 4096];
+    let mut next = end + 1;
+    let mut code_size = minimum + 1;
+    let mut previous: Option<u16> = None;
+    let mut bits = GifBits::new(input);
+    let total = image_width as usize * image_height as usize;
+    let mut emitted = 0usize;
+    let mut stack = [0u8; 4096];
+
+    while emitted < total {
+        let code = bits.read(code_size)?;
+
+        if code == clear {
+            next = end + 1;
+            code_size = minimum + 1;
+            previous = None;
+            continue;
+        }
+
+        if code == end {
+            break;
+        }
+
+        let (first, length) = if (code as usize) < next as usize {
+            // Известный код: разворачиваем строку через prefix.
+            let mut current = code;
+            let mut length = 0usize;
+
+            while current >= clear {
+                if length >= stack.len() {
+                    return Err(tr(Text::ImgFormat));
+                }
+                stack[length] = suffix[current as usize];
+                length += 1;
+                current = prefix[current as usize];
+            }
+
+            if length >= stack.len() {
+                return Err(tr(Text::ImgFormat));
+            }
+            stack[length] = current as u8;
+            length += 1;
+            (current as u8, length)
+        } else if code as usize == next as usize && previous.is_some() {
+            // Случай KwKwK: последняя строка плюс её первый символ.
+            let previous = previous.unwrap();
+            let first = gif_first(previous, clear, &prefix);
+            let mut current = previous;
+            let mut length = 0usize;
+
+            while current >= clear {
+                if length >= stack.len() {
+                    return Err(tr(Text::ImgFormat));
+                }
+                stack[length] = suffix[current as usize];
+                length += 1;
+                current = prefix[current as usize];
+            }
+
+            if length + 1 >= stack.len() {
+                return Err(tr(Text::ImgFormat));
+            }
+            stack[length] = current as u8;
+            length += 1;
+            stack[length] = first;
+            length += 1;
+            (first, length)
+        } else {
+            return Err(tr(Text::ImgFormat));
+        };
+
+        // Выводим строку в обратном порядке (stack хранит её с конца).
+        for index in (0..length).rev() {
+            if emitted >= total {
+                break;
+            }
+
+            let column = (emitted % image_width as usize) as u32;
+            let row_index = (emitted / image_width as usize) as u32;
+            let row = if interlaced {
+                gif_interlaced_row(row_index, image_height)
+            } else {
+                row_index
+            };
+            let index = stack[index];
+
+            if transparent != Some(index) && (index as usize) < palette.len {
+                let rgb = palette.colors[index as usize];
+                let color = rgb565(rgb[0], rgb[1], rgb[2]);
+                source.set_pixel(left + column, top + row, color);
+            }
+
+            emitted += 1;
+        }
+
+        if previous.is_some() && (next as usize) < prefix.len() {
+            prefix[next as usize] = previous.unwrap();
+            suffix[next as usize] = first;
+            next += 1;
+
+            if next as u32 == (1u32 << code_size) && code_size < 12 {
+                code_size += 1;
+            }
+        }
+
+        previous = Some(code);
+    }
+
+    Ok(())
+}
+
+/// Переводит номер строки в потоке интерлейсного GIF в номер строки кадра.
+fn gif_interlaced_row(index: u32, height: u32) -> u32 {
+    const STARTS: [u32; 4] = [0, 4, 2, 1];
+    const STEPS: [u32; 4] = [8, 8, 4, 2];
+    let mut remaining = index;
+
+    for pass in 0..4 {
+        let start = STARTS[pass];
+        if height <= start {
+            continue;
+        }
+
+        let count = (height - start).div_ceil(STEPS[pass]);
+        if remaining < count {
+            return start + remaining * STEPS[pass];
+        }
+        remaining -= count;
+    }
+
+    height.saturating_sub(1)
+}
+
+/// Читает заголовок GIF и глобальную палитру.
+fn read_gif_header(
+    input: &mut dyn Input,
+) -> Result<(u32, u32, GifPalette), &'static [u8]> {
+    let mut signature = [0u8; 6];
+    input.read_exact(&mut signature)?;
+
+    if &signature[..4] != b"GIF8" {
+        return Err(tr(Text::ImgFormat));
+    }
+
+    let width = read_u16_le(input)? as u32;
+    let height = read_u16_le(input)? as u32;
+    let packed = input.read_byte()?;
+    let _background = input.read_byte()?;
+    let _aspect = input.read_byte()?;
+
+    let palette = if packed & 0x80 != 0 {
+        let count = 1usize << ((packed & 0x07) as usize + 1);
+        read_gif_palette(input, count)?
+    } else {
+        GifPalette::EMPTY
+    };
+
+    Ok((width, height, palette))
+}
+
+/// Декодирует первый кадр GIF в `surface`.
+fn decode_gif(
+    input: &mut dyn Input,
+    surface: &mut Surface,
+    scale: Scale,
+) -> Result<(), &'static [u8]> {
+    let (screen_width, screen_height, global_palette) = read_gif_header(input)?;
+    validate_size(screen_width, screen_height, screen_width as usize * 3)?;
+
+    let mut transparent = None;
+
+    loop {
+        let introducer = input.read_byte()?;
+
+        match introducer {
+            // Расширение: графическое управление, комментарий, приложение.
+            0x21 => {
+                let label = input.read_byte()?;
+
+                if label == 0xF9 {
+                    let length = input.read_byte()?;
+
+                    if length >= 4 {
+                        let mut data = [0u8; 4];
+                        input.read_exact(&mut data)?;
+                        if length > 4 {
+                            input.skip((length - 4) as u64)?;
+                        }
+                        transparent = if data[0] & 0x01 != 0 {
+                            Some(data[3])
+                        } else {
+                            None
+                        };
+                        let terminator = input.read_byte()?;
+                        if terminator != 0 {
+                            return Err(tr(Text::ImgFormat));
+                        }
+                    } else {
+                        input.skip(length as u64)?;
+                        skip_gif_sub_blocks(input)?;
+                    }
+                } else {
+                    skip_gif_sub_blocks(input)?;
+                }
+            }
+            // Описание изображения.
+            0x2C => {
+                let left = read_u16_le(input)? as u32;
+                let top = read_u16_le(input)? as u32;
+                let image_width = read_u16_le(input)? as u32;
+                let image_height = read_u16_le(input)? as u32;
+                let packed = input.read_byte()?;
+
+                if image_width == 0 || image_height == 0 {
+                    return Err(tr(Text::ImgTooLarge));
+                }
+
+                let palette = if packed & 0x80 != 0 {
+                    let count = 1usize << ((packed & 0x07) as usize + 1);
+                    read_gif_palette(input, count)?
+                } else {
+                    if global_palette.len == 0 {
+                        return Err(tr(Text::ImgFormat));
+                    }
+                    GifPalette {
+                        colors: global_palette.colors,
+                        len: global_palette.len,
+                    }
+                };
+
+                let platform = input
+                    .platform()
+                    .ok_or(&tr(Text::ImgInterlacedMemory)[..])?;
+                let mut source = Surface::allocate(platform, screen_width, screen_height)
+                    .ok_or(&tr(Text::ImgTooLarge)[..])?;
+                source.pixels_mut().fill(0);
+
+                decode_gif_lzw(
+                    input,
+                    image_width,
+                    image_height,
+                    packed & 0x40 != 0,
+                    &palette,
+                    transparent,
+                    &mut source,
+                    left,
+                    top,
+                )?;
+
+                // Вписываем логический экран в целевую поверхность.
+                let (crop_x, crop_y, crop_width, crop_height) = crop_rect(
+                    source.width,
+                    source.height,
+                    surface.width,
+                    surface.height,
+                    scale,
+                );
+                let source_width = source.width as usize;
+                let source_pixels = source.pixels();
+                let target_width = surface.width;
+                let target_height = surface.height;
+                let target_pixels = surface.pixels_mut();
+
+                for y in 0..target_height {
+                    let source_y = crop_y
+                        + (y as u64 * crop_height as u64 / target_height as u64) as u32;
+                    let target_row = y as usize * target_width as usize;
+
+                    for x in 0..target_width {
+                        let source_x = crop_x
+                            + (x as u64 * crop_width as u64 / target_width as u64) as u32;
+                        let color = source_pixels
+                            .get(source_y as usize * source_width + source_x as usize)
+                            .copied()
+                            .unwrap_or(0);
+
+                        if let Some(pixel) = target_pixels.get_mut(target_row + x as usize) {
+                            *pixel = color;
+                        }
+                    }
+                }
+
+                return Ok(());
+            }
+            // Конец файла без изображения.
+            0x3B => return Err(tr(Text::ImgFormat)),
+            _ => return Err(tr(Text::ImgFormat)),
+        }
     }
 }
 

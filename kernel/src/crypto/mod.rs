@@ -7,8 +7,10 @@ pub mod aes;
 pub mod bignum;
 pub mod gcm;
 pub mod p256;
+pub mod p384;
 pub mod rsa;
 pub mod sha256;
+pub mod sha384;
 pub mod x25519;
 
 pub use gcm::Aes128Gcm;

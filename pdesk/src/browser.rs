@@ -2,7 +2,9 @@
 //!
 //! Ядро загружает ресурсы через [`Platform::fetch_resource`], а окно само
 //! разбирает HTML, раскладывает текст с переносом по словам, показывает
-//! картинки PNG/BMP и делает ссылки выбираемыми.
+//! картинки PNG/BMP и делает ссылки выбираемыми. Поддерживаются формы,
+//! скачивание файлов, таблицы в виде выровненных столбцов и подмножество
+//! CSS (цвет текста и фона, жирность, простые селекторы).
 //!
 //! Сеть, DNS, HTTP и TLS остаются в ядре; pdesk по-прежнему не знает
 //! внутренностей Perfix. Адреса `https://` загружаются по TLS 1.3 с
@@ -92,12 +94,30 @@ const IMAGE_TODO: u8 = 0;
 const IMAGE_OK: u8 = 1;
 const IMAGE_FAILED: u8 = 2;
 
+/// Цвета для глифа: `0xFFFFFFFF` означает «взять цвет по умолчанию».
+const COLOR_INHERIT: u32 = 0xFFFF_FFFF;
+const GLYPH_BOLD: u8 = 1;
+
+const MAX_CSS_RULES: usize = 64;
+const CSS_SELECTOR_CAPACITY: usize = 64;
+const MAX_STYLE_DEPTH: usize = 64;
+
+const TABLE_MAX_ROWS: usize = 16;
+const TABLE_MAX_COLS: usize = 6;
+const TABLE_CELL_CAPACITY: usize = 48;
+const TABLE_TOTAL_WIDTH: usize = 84;
+
 /// Сырой HTML текущей страницы.
 static mut HTML: [u8; PAGE_CAPACITY] = [0; PAGE_CAPACITY];
 /// Символы страницы после разбора HTML.
 static mut GLYPHS: [u8; PAGE_CAPACITY] = [0; PAGE_CAPACITY];
 /// Для каждого символа: номер ссылки или [`NO_LINK`].
 static mut META: [u8; PAGE_CAPACITY] = [0; PAGE_CAPACITY];
+/// Цвет переднего плана и фона для каждого символа.
+static mut GLYPH_FG: [u32; PAGE_CAPACITY] = [COLOR_INHERIT; PAGE_CAPACITY];
+static mut GLYPH_BG: [u32; PAGE_CAPACITY] = [COLOR_INHERIT; PAGE_CAPACITY];
+/// Дополнительные атрибуты глифа (например, [`GLYPH_BOLD`]).
+static mut GLYPH_FLAGS: [u8; PAGE_CAPACITY] = [0; PAGE_CAPACITY];
 static mut LINK_URLS: [[u8; LINK_URL_CAPACITY]; MAX_LINKS] =
     [[0; LINK_URL_CAPACITY]; MAX_LINKS];
 static mut LINK_URL_LENS: [u16; MAX_LINKS] = [0; MAX_LINKS];
@@ -147,6 +167,67 @@ fn document() -> (&'static [u8], &'static [u8]) {
             core::slice::from_raw_parts(core::ptr::addr_of!(GLYPHS) as *const u8, PAGE_CAPACITY),
             core::slice::from_raw_parts(core::ptr::addr_of!(META) as *const u8, PAGE_CAPACITY),
         )
+    }
+}
+
+fn document_styles() -> (&'static [u32], &'static [u32], &'static [u8]) {
+    unsafe {
+        (
+            core::slice::from_raw_parts(
+                core::ptr::addr_of!(GLYPH_FG) as *const u32,
+                PAGE_CAPACITY,
+            ),
+            core::slice::from_raw_parts(
+                core::ptr::addr_of!(GLYPH_BG) as *const u32,
+                PAGE_CAPACITY,
+            ),
+            core::slice::from_raw_parts(
+                core::ptr::addr_of!(GLYPH_FLAGS) as *const u8,
+                PAGE_CAPACITY,
+            ),
+        )
+    }
+}
+
+/// Наследуемые свойства текста, собранные из CSS.
+#[derive(Clone, Copy)]
+struct Style {
+    fg: u32,
+    bg: u32,
+    flags: u8,
+}
+
+impl Style {
+    const EMPTY: Self = Self {
+        fg: COLOR_INHERIT,
+        bg: COLOR_INHERIT,
+        flags: 0,
+    };
+}
+
+/// Одно правило CSS.
+#[derive(Clone, Copy)]
+struct CssRule {
+    selector: [u8; CSS_SELECTOR_CAPACITY],
+    selector_len: u8,
+    fg: u32,
+    bg: u32,
+    flags: u8,
+    specificity: u16,
+}
+
+impl CssRule {
+    const EMPTY: Self = Self {
+        selector: [0; CSS_SELECTOR_CAPACITY],
+        selector_len: 0,
+        fg: COLOR_INHERIT,
+        bg: COLOR_INHERIT,
+        flags: 0,
+        specificity: 0,
+    };
+
+    fn selector(&self) -> &[u8] {
+        &self.selector[..self.selector_len as usize]
     }
 }
 
@@ -1111,6 +1192,7 @@ impl Browser {
 
         let columns = columns_for_width(area.width);
         let (glyphs, meta) = document();
+        let (fg_colors, bg_colors, flags) = document_styles();
         let glyphs = &glyphs[..self.doc_len.min(glyphs.len())];
         let meta = &meta[..glyphs.len()];
         let mut position = 0usize;
@@ -1118,10 +1200,25 @@ impl Browser {
         let mut line_y = top;
         let mut line = [b' '; MAX_LINE];
         let mut line_meta = [NO_LINK; MAX_LINE];
+        let mut line_fg = [COLOR_INHERIT; MAX_LINE];
+        let mut line_bg = [COLOR_INHERIT; MAX_LINE];
+        let mut line_flags = [0u8; MAX_LINE];
 
         while position < glyphs.len() && line_y < bottom {
-            let (length, picture) =
-                next_line(glyphs, meta, &mut position, columns, &mut line, &mut line_meta);
+            let (length, picture) = next_line(
+                glyphs,
+                meta,
+                fg_colors,
+                bg_colors,
+                flags,
+                &mut position,
+                columns,
+                &mut line,
+                &mut line_meta,
+                &mut line_fg,
+                &mut line_bg,
+                &mut line_flags,
+            );
 
             if let Some(index) = picture {
                 let rows = image_rows(&self.images[index as usize], self.image_state[index as usize]);
@@ -1273,6 +1370,7 @@ impl Browser {
         }
 
         let (glyphs, meta) = document();
+        let (fg_colors, bg_colors, flags) = document_styles();
         let glyphs = &glyphs[..self.doc_len.min(glyphs.len())];
         let meta = &meta[..glyphs.len()];
         let mut position = 0usize;
@@ -1280,10 +1378,25 @@ impl Browser {
         let mut line_y = top;
         let mut line = [b' '; MAX_LINE];
         let mut line_meta = [NO_LINK; MAX_LINE];
+        let mut line_fg = [COLOR_INHERIT; MAX_LINE];
+        let mut line_bg = [COLOR_INHERIT; MAX_LINE];
+        let mut line_flags = [0u8; MAX_LINE];
 
         while position < glyphs.len() && line_y < bottom {
-            let (length, picture) =
-                next_line(glyphs, meta, &mut position, columns, &mut line, &mut line_meta);
+            let (length, picture) = next_line(
+                glyphs,
+                meta,
+                fg_colors,
+                bg_colors,
+                flags,
+                &mut position,
+                columns,
+                &mut line,
+                &mut line_meta,
+                &mut line_fg,
+                &mut line_bg,
+                &mut line_flags,
+            );
 
             if let Some(index) = picture {
                 let index = index as usize;
@@ -1348,6 +1461,9 @@ impl Browser {
                 line_y,
                 &line[..length],
                 &line_meta[..length],
+                &line_fg[..length],
+                &line_bg[..length],
+                &line_flags[..length],
                 self.selected,
                 &self.fields,
             );
@@ -1391,6 +1507,9 @@ fn draw_line(
     y: i32,
     text: &[u8],
     meta: &[u8],
+    fg_colors: &[u32],
+    bg_colors: &[u32],
+    flags: &[u8],
     selected: u8,
     fields: &[Field; MAX_FIELDS],
 ) {
@@ -1418,17 +1537,40 @@ fn draw_line(
         }
 
         let (foreground, background) = if link == NO_LINK {
-            (TEXT_COLOR, WINDOW_COLOR)
+            let fg = fg_colors.get(start).copied().unwrap_or(COLOR_INHERIT);
+            let bg = bg_colors.get(start).copied().unwrap_or(COLOR_INHERIT);
+            (
+                if fg == COLOR_INHERIT { TEXT_COLOR } else { fg },
+                if bg == COLOR_INHERIT { WINDOW_COLOR } else { bg },
+            )
         } else if link == selected {
             (LINK_SELECTED_COLOR, LINK_SELECTED_BG)
         } else {
-            (LINK_COLOR, WINDOW_COLOR)
+            let bg = bg_colors.get(start).copied().unwrap_or(COLOR_INHERIT);
+            (
+                LINK_COLOR,
+                if bg == COLOR_INHERIT { WINDOW_COLOR } else { bg },
+            )
         };
 
         let left = x + start as i32 * CHAR_WIDTH;
         let width = (column - start) as i32 * CHAR_WIDTH;
 
+        if background != WINDOW_COLOR {
+            platform.fill_rect(left, y, width, CHAR_HEIGHT, background);
+        }
+
         platform.draw_text(left, y, &text[start..column], foreground, background);
+
+        if flags.get(start).copied().unwrap_or(0) & GLYPH_BOLD != 0 {
+            platform.draw_text(
+                left + 1,
+                y,
+                &text[start..column],
+                foreground,
+                background,
+            );
+        }
 
         if link != NO_LINK {
             platform.fill_rect(left, y + CHAR_HEIGHT - 2, width, 1, foreground);
@@ -1530,10 +1672,16 @@ fn draw_field(
 fn next_line(
     glyphs: &[u8],
     meta: &[u8],
+    fg_colors: &[u32],
+    bg_colors: &[u32],
+    flags: &[u8],
     position: &mut usize,
     width: usize,
     out: &mut [u8],
     out_meta: &mut [u8],
+    out_fg: &mut [u32],
+    out_bg: &mut [u32],
+    out_flags: &mut [u8],
 ) -> (usize, Option<u8>) {
     let width = width.min(out.len());
     let mut length = 0usize;
@@ -1616,6 +1764,9 @@ fn next_line(
             let take = width.min(word_length);
             out[..take].copy_from_slice(&glyphs[start..start + take]);
             out_meta[..take].copy_from_slice(&meta[start..start + take]);
+            out_fg[..take].copy_from_slice(&fg_colors[start..start + take]);
+            out_bg[..take].copy_from_slice(&bg_colors[start..start + take]);
+            out_flags[..take].copy_from_slice(&flags[start..start + take]);
             *position = start + take;
             return (take, None);
         }
@@ -1628,6 +1779,9 @@ fn next_line(
         if length > 0 {
             out[length] = b' ';
             out_meta[length] = NO_LINK;
+            out_fg[length] = COLOR_INHERIT;
+            out_bg[length] = COLOR_INHERIT;
+            out_flags[length] = 0;
             length += 1;
         }
 
@@ -1635,6 +1789,12 @@ fn next_line(
             .copy_from_slice(&glyphs[start..start + word_length]);
         out_meta[length..length + word_length]
             .copy_from_slice(&meta[start..start + word_length]);
+        out_fg[length..length + word_length]
+            .copy_from_slice(&fg_colors[start..start + word_length]);
+        out_bg[length..length + word_length]
+            .copy_from_slice(&bg_colors[start..start + word_length]);
+        out_flags[length..length + word_length]
+            .copy_from_slice(&flags[start..start + word_length]);
         length += word_length;
 
         if *position < glyphs.len() && glyphs[*position] == b'\n' {
@@ -1658,16 +1818,32 @@ fn count_rows(
     states: &[u8; MAX_IMAGES],
 ) -> usize {
     let (glyphs, meta) = document();
+    let (fg_colors, bg_colors, flags) = document_styles();
     let glyphs = &glyphs[..doc_len.min(glyphs.len())];
     let meta = &meta[..glyphs.len()];
     let mut position = 0usize;
     let mut rows = 0usize;
     let mut line = [b' '; MAX_LINE];
     let mut line_meta = [NO_LINK; MAX_LINE];
+    let mut line_fg = [COLOR_INHERIT; MAX_LINE];
+    let mut line_bg = [COLOR_INHERIT; MAX_LINE];
+    let mut line_flags = [0u8; MAX_LINE];
 
     while position < glyphs.len() {
-        let (_, picture) =
-            next_line(glyphs, meta, &mut position, columns, &mut line, &mut line_meta);
+        let (_, picture) = next_line(
+            glyphs,
+            meta,
+            fg_colors,
+            bg_colors,
+            flags,
+            &mut position,
+            columns,
+            &mut line,
+            &mut line_meta,
+            &mut line_fg,
+            &mut line_bg,
+            &mut line_flags,
+        );
 
         rows += match picture {
             Some(index) => image_rows(&images[index as usize], states[index as usize]),
@@ -1936,6 +2112,7 @@ struct Builder<'a> {
     pending_space: bool,
     charset: Charset,
     decoder: Utf8Decoder,
+    style: Style,
 }
 
 impl Builder<'_> {
@@ -1943,6 +2120,11 @@ impl Builder<'_> {
         if self.length < self.out.len() {
             self.out[self.length] = byte;
             self.meta[self.length] = link;
+            unsafe {
+                (*core::ptr::addr_of_mut!(GLYPH_FG))[self.length] = self.style.fg;
+                (*core::ptr::addr_of_mut!(GLYPH_BG))[self.length] = self.style.bg;
+                (*core::ptr::addr_of_mut!(GLYPH_FLAGS))[self.length] = self.style.flags;
+            }
             self.length += 1;
         }
     }
@@ -2055,6 +2237,554 @@ impl Builder<'_> {
         self.push_raw(b'\n', NO_LINK);
         self.pending_space = false;
     }
+
+    /// Раскладывает простую таблицу в выровненные текстовые столбцы.
+    fn table(&mut self, source: &[u8]) {
+        let mut cells = [[[0u8; TABLE_CELL_CAPACITY]; TABLE_MAX_COLS]; TABLE_MAX_ROWS];
+        let mut lens = [[0u8; TABLE_MAX_COLS]; TABLE_MAX_ROWS];
+        let mut header = [false; TABLE_MAX_ROWS];
+        let mut row_count = 0usize;
+        let mut column_count = 0usize;
+        let mut index = 0usize;
+
+        while index < source.len() && row_count < TABLE_MAX_ROWS {
+            let Some(row_start) = find_tag_start(source, index, b"tr") else {
+                break;
+            };
+            let Some(row_open_end) = find_tag_end(source, row_start) else {
+                break;
+            };
+
+            let next_row = find_tag_start(source, row_open_end + 1, b"tr")
+                .unwrap_or(source.len());
+            let row_end = find_ignore_case(source, row_open_end + 1, b"</tr")
+                .map(|position| position.min(next_row))
+                .unwrap_or(next_row);
+
+            let mut cell_index = 0usize;
+            let mut position = row_open_end + 1;
+
+            while position < row_end && cell_index < TABLE_MAX_COLS {
+                let td = find_tag_start(source, position, b"td");
+                let th = find_tag_start(source, position, b"th");
+                let next_cell = match (td, th) {
+                    (Some(left), Some(right)) => Some(left.min(right)),
+                    (Some(position), None) | (None, Some(position)) => Some(position),
+                    (None, None) => None,
+                };
+                let Some(cell_start) = next_cell.filter(|&start| start < row_end) else {
+                    break;
+                };
+                let Some(cell_open_end) = find_tag_end(source, cell_start) else {
+                    break;
+                };
+
+                let tag = &source[cell_start + 1..cell_open_end];
+                if tag.first().map(|&byte| byte.to_ascii_lowercase()) == Some(b't')
+                    && tag.get(1).map(|&byte| byte.to_ascii_lowercase()) == Some(b'h')
+                {
+                    header[row_count] = true;
+                }
+
+                let next_td = find_tag_start(source, cell_open_end + 1, b"td")
+                    .unwrap_or(row_end);
+                let next_th = find_tag_start(source, cell_open_end + 1, b"th")
+                    .unwrap_or(row_end);
+                let content_end = next_td.min(next_th).min(row_end);
+
+                let length = plain_text_copy(
+                    &source[cell_open_end + 1..content_end],
+                    &mut cells[row_count][cell_index],
+                );
+                lens[row_count][cell_index] =
+                    length.min(TABLE_CELL_CAPACITY) as u8;
+                if length > 0 {
+                    column_count = column_count.max(cell_index + 1);
+                }
+                cell_index += 1;
+                position = content_end;
+            }
+
+            row_count += 1;
+            index = row_end.saturating_add(1);
+        }
+
+        if row_count == 0 || column_count == 0 {
+            return;
+        }
+
+        let mut widths = [0usize; TABLE_MAX_COLS];
+
+        for row in 0..row_count {
+            for column in 0..column_count {
+                widths[column] =
+                    widths[column].max(lens[row][column] as usize);
+            }
+        }
+
+        for width in widths.iter_mut().take(column_count) {
+            *width = (*width).max(3);
+        }
+
+        let mut total: usize =
+            widths[..column_count].iter().sum::<usize>() + 3 * (column_count - 1);
+
+        while total > TABLE_TOTAL_WIDTH {
+            let mut widest = 0usize;
+            for column in 1..column_count {
+                if widths[column] > widths[widest] {
+                    widest = column;
+                }
+            }
+            if widths[widest] <= 3 {
+                break;
+            }
+            widths[widest] -= 1;
+            total -= 1;
+        }
+
+        for row in 0..row_count {
+            self.newline();
+
+            for column in 0..column_count {
+                let length = lens[row][column] as usize;
+                let shown = length.min(widths[column]);
+
+                for &byte in &cells[row][column][..shown] {
+                    self.push_raw(byte, NO_LINK);
+                }
+                for _ in shown..widths[column] {
+                    self.push_raw(b' ', NO_LINK);
+                }
+
+                if column + 1 < column_count {
+                    self.push_raw(b' ', NO_LINK);
+                    self.push_raw(b'|', NO_LINK);
+                    self.push_raw(b' ', NO_LINK);
+                }
+            }
+
+            if row == 0 && header[0] {
+                self.newline();
+                for column in 0..column_count {
+                    for _ in 0..widths[column] {
+                        self.push_raw(b'-', NO_LINK);
+                    }
+                    if column + 1 < column_count {
+                        self.push_raw(b'-', NO_LINK);
+                        self.push_raw(b'+', NO_LINK);
+                        self.push_raw(b'-', NO_LINK);
+                    }
+                }
+            }
+        }
+
+        self.newline();
+        self.pending_space = false;
+    }
+}
+
+/// Обрезает пробелы и переводы строк по краям.
+fn trim_ascii(mut value: &[u8]) -> &[u8] {
+    while let [first, rest @ ..] = value {
+        if matches!(first, b' ' | b'\t' | b'\r' | b'\n') {
+            value = rest;
+        } else {
+            break;
+        }
+    }
+
+    while let [rest @ .., last] = value {
+        if matches!(last, b' ' | b'\t' | b'\r' | b'\n') {
+            value = rest;
+        } else {
+            break;
+        }
+    }
+
+    value
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn named_color(name: &[u8]) -> Option<u32> {
+    const COLORS: &[(&[u8], u32)] = &[
+        (b"black", 0x000000),
+        (b"white", 0xFFFFFF),
+        (b"red", 0xFF0000),
+        (b"green", 0x008000),
+        (b"lime", 0x00FF00),
+        (b"blue", 0x0000FF),
+        (b"yellow", 0xFFFF00),
+        (b"orange", 0xFFA500),
+        (b"purple", 0x800080),
+        (b"gray", 0x808080),
+        (b"grey", 0x808080),
+        (b"silver", 0xC0C0C0),
+        (b"maroon", 0x800000),
+        (b"navy", 0x000080),
+        (b"teal", 0x008080),
+        (b"olive", 0x808000),
+        (b"aqua", 0x00FFFF),
+        (b"cyan", 0x00FFFF),
+        (b"fuchsia", 0xFF00FF),
+        (b"magenta", 0xFF00FF),
+    ];
+
+    COLORS
+        .iter()
+        .find(|(candidate, _)| eq_ignore_case(candidate, name))
+        .map(|(_, value)| *value)
+}
+
+/// Разбирает значение CSS-цвета: `#rgb`, `#rrggbb`, `rgb(...)` или имя.
+fn parse_css_color(value: &[u8]) -> Option<u32> {
+    let value = trim_ascii(value);
+
+    if let Some(hex) = value.strip_prefix(b"#") {
+        return match hex.len() {
+            3 => {
+                let r = hex_value(hex[0])? as u32;
+                let g = hex_value(hex[1])? as u32;
+                let b = hex_value(hex[2])? as u32;
+                Some(((r * 17) << 16) | ((g * 17) << 8) | (b * 17))
+            }
+            6 => {
+                let mut result = 0u32;
+                for &byte in hex {
+                    result = (result << 4) | hex_value(byte)? as u32;
+                }
+                Some(result)
+            }
+            _ => None,
+        };
+    }
+
+    if value.len() > 4 && eq_ignore_case(&value[..3], b"rgb") {
+        let open = value.iter().position(|&byte| byte == b'(')?;
+        let close = value.iter().rposition(|&byte| byte == b')')?;
+        let inner = &value[open + 1..close];
+        let mut parts = [0u32; 3];
+        let mut count = 0usize;
+        for part in inner.split(|&byte| byte == b',') {
+            if count >= 3 {
+                return None;
+            }
+            let part = trim_ascii(part);
+            let mut number = 0u32;
+            let mut digits = 0usize;
+            for &byte in part {
+                if !byte.is_ascii_digit() {
+                    break;
+                }
+                number = number.saturating_mul(10).saturating_add((byte - b'0') as u32);
+                digits += 1;
+            }
+            if digits == 0 {
+                return None;
+            }
+            parts[count] = number.min(255);
+            count += 1;
+        }
+        if count == 3 {
+            return Some((parts[0] << 16) | (parts[1] << 8) | parts[2]);
+        }
+        return None;
+    }
+
+    named_color(value)
+}
+
+/// Применяет одно CSS-объявление к стилю, если оно поддерживается.
+fn apply_css_declaration(style: &mut Style, name: &[u8], value: &[u8]) {
+    let value = trim_ascii(value);
+
+    if eq_ignore_case(name, b"color") {
+        if let Some(color) = parse_css_color(value) {
+            style.fg = color;
+        }
+    } else if eq_ignore_case(name, b"background")
+        || eq_ignore_case(name, b"background-color")
+    {
+        if let Some(color) = parse_css_color(value) {
+            style.bg = color;
+        }
+    } else if eq_ignore_case(name, b"font-weight") {
+        if eq_ignore_case(value, b"bold")
+            || value == b"600"
+            || value == b"700"
+            || value == b"800"
+            || value == b"900"
+        {
+            style.flags |= GLYPH_BOLD;
+        }
+    }
+}
+
+/// Разбирает строку объявлений `color: red; background: #fff`.
+fn parse_css_declarations(style: &mut Style, declarations: &[u8]) {
+    for declaration in declarations.split(|&byte| byte == b';') {
+        let Some(colon) = declaration.iter().position(|&byte| byte == b':') else {
+            continue;
+        };
+        let name = trim_ascii(&declaration[..colon]);
+        let value = trim_ascii(&declaration[colon + 1..]);
+        apply_css_declaration(style, name, value);
+    }
+}
+
+/// Считает специфичность простого селектора.
+fn selector_specificity(selector: &[u8]) -> u16 {
+    let mut specificity = 0u16;
+
+    for &byte in selector {
+        match byte {
+            b'#' => specificity = specificity.saturating_add(100),
+            b'.' => specificity = specificity.saturating_add(10),
+            _ => {}
+        }
+    }
+
+    if selector
+        .first()
+        .map(|&byte| byte != b'.' && byte != b'#' && byte != b'*')
+        .unwrap_or(false)
+    {
+        specificity = specificity.saturating_add(1);
+    }
+
+    specificity
+}
+
+/// Разбирает содержимое тега `<style>` в таблицу правил.
+fn parse_stylesheet(css: &[u8], rules: &mut [CssRule; MAX_CSS_RULES]) -> usize {
+    let mut count = 0usize;
+    let mut index = 0usize;
+
+    while index < css.len() && count < rules.len() {
+        // Пропускаем комментарии и пробелы между правилами.
+        if css[index..].starts_with(b"/*") {
+            if let Some(end) = find_ignore_case(css, index + 2, b"*/") {
+                index = end + 2;
+            } else {
+                break;
+            }
+            continue;
+        }
+
+        if matches!(css[index], b' ' | b'\t' | b'\r' | b'\n' | b';') {
+            index += 1;
+            continue;
+        }
+
+        let Some(open) = css[index..].iter().position(|&byte| byte == b'{') else {
+            break;
+        };
+        let open = index + open;
+        let Some(close) = css[open + 1..].iter().position(|&byte| byte == b'}') else {
+            break;
+        };
+        let close = open + 1 + close;
+
+        let selectors = trim_ascii(&css[index..open]);
+        let declarations = &css[open + 1..close];
+
+        for selector in selectors.split(|&byte| byte == b',') {
+            if count >= rules.len() {
+                break;
+            }
+
+            let selector = trim_ascii(selector);
+
+            // Вложенные at-правила и сложные селекторы пропускаем.
+            if selector.is_empty() || selector.contains(&b' ') || selector.contains(&b'>') {
+                continue;
+            }
+
+            let mut rule = CssRule::EMPTY;
+            let length = selector.len().min(CSS_SELECTOR_CAPACITY);
+            rule.selector[..length].copy_from_slice(&selector[..length]);
+            rule.selector_len = length as u8;
+            rule.specificity = selector_specificity(selector);
+
+            let mut style = Style::EMPTY;
+            parse_css_declarations(&mut style, declarations);
+            rule.fg = style.fg;
+            rule.bg = style.bg;
+            rule.flags = style.flags;
+
+            rules[count] = rule;
+            count += 1;
+        }
+
+        index = close + 1;
+    }
+
+    count
+}
+
+/// Проверяет, входит ли класс в атрибут `class`.
+fn class_contains(classes: &[u8], name: &[u8]) -> bool {
+    classes
+        .split(|&byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
+        .any(|candidate| !candidate.is_empty() && candidate == name)
+}
+
+/// Сопоставляет простой селектор с тегом. Возвращает специфичность.
+fn selector_matches(selector: &[u8], tag: &[u8], attributes: &[u8]) -> Option<u16> {
+    let mut index = 0usize;
+    let mut specificity = 0u16;
+
+    if index < selector.len() && selector[index] != b'.' && selector[index] != b'#' {
+        let start = index;
+        while index < selector.len()
+            && selector[index] != b'.'
+            && selector[index] != b'#'
+        {
+            index += 1;
+        }
+        let name = &selector[start..index];
+        if name != b"*" && !eq_ignore_case(name, tag) {
+            return None;
+        }
+        if name != b"*" {
+            specificity += 1;
+        }
+    }
+
+    let classes = attribute(attributes, b"class").unwrap_or(b"");
+    let id = attribute(attributes, b"id").unwrap_or(b"");
+
+    while index < selector.len() {
+        let marker = selector[index];
+        if marker != b'.' && marker != b'#' {
+            return None;
+        }
+        index += 1;
+        let start = index;
+        while index < selector.len()
+            && selector[index] != b'.'
+            && selector[index] != b'#'
+        {
+            index += 1;
+        }
+        let name = &selector[start..index];
+        if name.is_empty() {
+            return None;
+        }
+
+        if marker == b'.' {
+            if !class_contains(classes, name) {
+                return None;
+            }
+            specificity += 10;
+        } else {
+            if id != name {
+                return None;
+            }
+            specificity += 100;
+        }
+    }
+
+    Some(specificity)
+}
+
+/// Вычисляет стиль элемента с учётом наследования, CSS-правил и
+/// inline-атрибута `style`.
+fn style_for_element(
+    parent: Style,
+    tag: &[u8],
+    attributes: &[u8],
+    rules: &[CssRule],
+    rule_count: usize,
+) -> Style {
+    let mut style = parent;
+    let mut best_fg = 0u16;
+    let mut best_bg = 0u16;
+    let mut best_flags = 0u16;
+
+    for rule in &rules[..rule_count] {
+        let Some(specificity) = selector_matches(rule.selector(), tag, attributes) else {
+            continue;
+        };
+        let specificity = specificity.max(rule.specificity);
+
+        if rule.fg != COLOR_INHERIT && specificity >= best_fg {
+            style.fg = rule.fg;
+            best_fg = specificity;
+        }
+        if rule.bg != COLOR_INHERIT && specificity >= best_bg {
+            style.bg = rule.bg;
+            best_bg = specificity;
+        }
+        if rule.flags != 0 && specificity >= best_flags {
+            style.flags |= rule.flags;
+            best_flags = specificity;
+        }
+    }
+
+    // Стандартные стили для тегов, которые встречаются почти на каждой
+    // странице даже без собственного CSS.
+    if eq_ignore_case(tag, b"body") || eq_ignore_case(tag, b"html") {
+        if style.fg == COLOR_INHERIT {
+            style.fg = TEXT_COLOR;
+        }
+        if style.bg == COLOR_INHERIT {
+            style.bg = WINDOW_COLOR;
+        }
+    }
+
+    if matches!(
+        tag,
+        b"b" | b"strong" | b"th" | b"h1" | b"h2" | b"h3" | b"h4" | b"h5" | b"h6"
+    ) {
+        style.flags |= GLYPH_BOLD;
+    }
+
+    if let Some(value) = attribute(attributes, b"style") {
+        let mut inline = Style::EMPTY;
+        parse_css_declarations(&mut inline, value);
+
+        if inline.fg != COLOR_INHERIT {
+            style.fg = inline.fg;
+        }
+        if inline.bg != COLOR_INHERIT {
+            style.bg = inline.bg;
+        }
+        if inline.flags != 0 {
+            style.flags |= inline.flags;
+        }
+    }
+
+    style
+}
+
+/// Теги, которые не имеют закрывающей пары и не должны попадать в
+/// стек стилей.
+fn void_tag(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"br" | b"hr"
+            | b"img"
+            | b"input"
+            | b"meta"
+            | b"link"
+            | b"area"
+            | b"base"
+            | b"col"
+            | b"embed"
+            | b"param"
+            | b"source"
+            | b"track"
+            | b"wbr"
+    )
 }
 
 /// Разбирает положительное число из атрибута.
@@ -2178,6 +2908,10 @@ fn parse_document(
     let mut field_count = 0usize;
     let mut form_count = 0usize;
     let mut current_form = NO_FORM;
+    let mut rules = [CssRule::EMPTY; MAX_CSS_RULES];
+    let mut rule_count = 0usize;
+    let mut style_stack = [Style::EMPTY; MAX_STYLE_DEPTH];
+    let mut style_depth = 0usize;
 
     let mut builder = Builder {
         out,
@@ -2196,6 +2930,7 @@ fn parse_document(
         pending_space: false,
         charset: detect_charset(html),
         decoder: Utf8Decoder::new(),
+        style: Style::EMPTY,
     };
 
     // BOM не является текстом страницы: пропускаем его, иначе он
@@ -2224,14 +2959,26 @@ fn parse_document(
             let name = &body[..name_end];
             let attributes = &body[name_end..];
 
-            if !closing && (eq_ignore_case(name, b"script") || eq_ignore_case(name, b"style")) {
-                let closing_tag = if eq_ignore_case(name, b"script") {
-                    b"</script".as_slice()
+            if !closing && eq_ignore_case(name, b"style") {
+                if let Some(found) = find_ignore_case(html, end + 1, b"</style") {
+                    let after = html[found..]
+                        .iter()
+                        .position(|&b| b == b'>')
+                        .map(|offset| found + offset + 1)
+                        .unwrap_or(html.len());
+                    rule_count = parse_stylesheet(
+                        &html[end + 1..found],
+                        &mut rules,
+                    );
+                    index = after;
                 } else {
-                    b"</style".as_slice()
-                };
+                    break;
+                }
+                continue;
+            }
 
-                if let Some(found) = find_ignore_case(html, end + 1, closing_tag) {
+            if !closing && eq_ignore_case(name, b"script") {
+                if let Some(found) = find_ignore_case(html, end + 1, b"</script") {
                     index = html[found..]
                         .iter()
                         .position(|&b| b == b'>')
@@ -2242,6 +2989,49 @@ fn parse_document(
                 }
 
                 continue;
+            }
+
+            if !closing && eq_ignore_case(name, b"table") {
+                if let Some(found) = find_ignore_case(html, end + 1, b"</table") {
+                    let after = html[found..]
+                        .iter()
+                        .position(|&b| b == b'>')
+                        .map(|offset| found + offset + 1)
+                        .unwrap_or(html.len());
+                    builder.table(&html[end + 1..found]);
+                    index = after;
+                } else {
+                    break;
+                }
+                continue;
+            }
+
+            let previous_style = builder.style;
+            let restore_style = !closing && void_tag(name);
+
+            if closing {
+                if !void_tag(name) && style_depth > 0 {
+                    style_depth -= 1;
+                    builder.style = style_stack[style_depth];
+                }
+            } else {
+                let style = style_for_element(
+                    builder.style,
+                    name,
+                    attributes,
+                    &rules,
+                    rule_count,
+                );
+
+                if !void_tag(name) {
+                    if style_depth < MAX_STYLE_DEPTH {
+                        style_stack[style_depth] = builder.style;
+                        style_depth += 1;
+                    }
+                    builder.style = style;
+                } else {
+                    builder.style = style;
+                }
             }
 
             if eq_ignore_case(name, b"a") {
@@ -2444,6 +3234,10 @@ fn parse_document(
                 builder.newline();
             }
 
+            if restore_style {
+                builder.style = previous_style;
+            }
+
             index = end + 1;
             continue;
         }
@@ -2525,6 +3319,40 @@ fn find_tag_end(html: &[u8], start: usize) -> Option<usize> {
         }
 
         index += 1;
+    }
+
+    None
+}
+
+/// Ищет начало открывающего тега `<name ...>` начиная с `from`,
+/// пропуская закрывающие теги. Граница имени проверяется, чтобы `<tr`
+/// не совпал с `<track>`.
+fn find_tag_start(html: &[u8], from: usize, name: &[u8]) -> Option<usize> {
+    let mut index = from;
+
+    while index + 1 + name.len() < html.len() {
+        let found = find_ignore_case(html, index, b"<")?;
+
+        if html[found + 1..].starts_with(b"/") {
+            index = found + 2;
+            continue;
+        }
+
+        if found + 1 + name.len() > html.len() {
+            return None;
+        }
+
+        if eq_ignore_case(&html[found + 1..found + 1 + name.len()], name) {
+            let next = html.get(found + 1 + name.len()).copied();
+            if matches!(
+                next,
+                Some(b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/')
+            ) {
+                return Some(found);
+            }
+        }
+
+        index = found + 1;
     }
 
     None

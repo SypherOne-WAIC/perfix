@@ -11,8 +11,12 @@ mod bignum;
 mod gcm;
 #[path = "../../../kernel/src/crypto/p256.rs"]
 mod p256;
+#[path = "../../../kernel/src/crypto/p384.rs"]
+mod p384;
 #[path = "../../../kernel/src/crypto/sha256.rs"]
 mod sha256;
+#[path = "../../../kernel/src/crypto/sha384.rs"]
+mod sha384;
 #[path = "../../../kernel/src/crypto/x25519.rs"]
 mod x25519;
 
@@ -20,6 +24,7 @@ use aes::Aes128;
 use bignum::{to_be_bytes, Montgomery};
 use gcm::Aes128Gcm;
 use sha256::{hkdf_expand, hkdf_extract, hmac_sha256, sha256};
+use sha384::sha384;
 use x25519::x25519;
 
 fn hex(text: &str) -> Vec<u8> {
@@ -77,6 +82,18 @@ fn main() {
         "sha256(long)",
         &sha256(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
         "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+    ) as usize;
+
+    // SHA-384 (FIPS 180-4).
+    failed += !check(
+        "sha384(\"\")",
+        &sha384(b""),
+        "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b",
+    ) as usize;
+    failed += !check(
+        "sha384(\"abc\")",
+        &sha384(b"abc"),
+        "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7",
     ) as usize;
 
     // HMAC-SHA256 (RFC 4231, тесты 1 и 2).
@@ -252,6 +269,21 @@ fn main() {
         &shared,
         "980dac10065f083694b796c9f07fb759e9bb008151776926778f64f30bc0f53f",
     ) as usize;
+
+    // ECDSA P-384/SHA-384: подпись, сгенерированная openssl.
+    let public = hex("04df0714d9346416b24aada3786826beedcbba06e6d356950638f55ababdac4ae7feb50671a8140ee8d510a5a5d15e18cd4d4a16faa1153c20224929687a4810bbad06db8a1c80d3710cd1b72199b01d5e30920b8c94fb16bcb71ef0201714da0a");
+    let signature = hex("3065023049339799870cc5d10142e1d14ff1de985303915a4c24b64676c1ddddb3c79648553a4fe8c9424b99d7a305df0efe8a0a023100a58acc60c9d3ccf2b5a7c52787d38177653861b42144e0113465cec71e5dcc9c1b4fad6a422a23492127d924831b82bc");
+    let message = b"perfix ecdsa p384 test vector";
+
+    let verified = p384::verify_sha384(&public, &signature, message);
+    failed += !verified as usize;
+    println!("ok   ecdsa p384 verify: {}", verified);
+
+    let mut tampered = *message;
+    tampered[0] ^= 1;
+    let rejected = !p384::verify_sha384(&public, &signature, &tampered);
+    failed += !rejected as usize;
+    println!("ok   ecdsa p384 rejects tampered message: {}", rejected);
 
 
     if failed == 0 {

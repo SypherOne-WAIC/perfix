@@ -13,8 +13,10 @@
 //! SHA-384/SHA-512 и подписанные сертификаты с SHA-1.
 
 use crate::crypto::p256;
+use crate::crypto::p384;
 use crate::crypto::rsa;
 use crate::crypto::sha256::Sha256;
+use crate::crypto::sha384::Sha384;
 use crate::rtc;
 
 use super::roots::ROOTS;
@@ -22,14 +24,23 @@ use super::roots::ROOTS;
 /// DER-значение OID sha256WithRSAEncryption (1.2.840.113549.1.1.11).
 const OID_SHA256_RSA: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b];
 
+/// DER-значение OID sha384WithRSAEncryption (1.2.840.113549.1.1.12).
+const OID_SHA384_RSA: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0c];
+
 /// DER-значение OID ecdsa-with-SHA256 (1.2.840.10045.4.3.2).
 const OID_ECDSA_SHA256: [u8; 8] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
+
+/// DER-значение OID ecdsa-with-SHA384 (1.2.840.10045.4.3.3).
+const OID_ECDSA_SHA384: [u8; 8] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03];
 
 /// DER-значение OID id-ecPublicKey (1.2.840.10045.2.1).
 const OID_EC_PUBLIC_KEY: [u8; 7] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
 
 /// DER-значение OID prime256v1 (1.2.840.10045.3.1.7).
 const OID_PRIME256V1: [u8; 8] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+
+/// DER-значение OID secp384r1 (1.3.132.0.34).
+const OID_SECP384R1: [u8; 5] = [0x2b, 0x81, 0x04, 0x00, 0x22];
 
 /// DER-значение OID subjectAltName (2.5.29.17).
 const OID_SUBJECT_ALT_NAME: [u8; 3] = [0x55, 0x1d, 0x11];
@@ -41,6 +52,7 @@ const MAX_CHAIN: usize = 8;
 const KEY_NONE: u8 = 0;
 const KEY_RSA: u8 = 1;
 const KEY_EC: u8 = 2;
+const KEY_EC384: u8 = 3;
 
 /// Ключ листа, нужный для проверки CertificateVerify.
 static mut LEAF_KIND: u8 = KEY_NONE;
@@ -48,7 +60,7 @@ static mut LEAF_MODULUS: [u8; 512] = [0; 512];
 static mut LEAF_MODULUS_LEN: usize = 0;
 static mut LEAF_EXPONENT: [u8; 8] = [0; 8];
 static mut LEAF_EXPONENT_LEN: usize = 0;
-static mut LEAF_POINT: [u8; 65] = [0; 65];
+static mut LEAF_POINT: [u8; 97] = [0; 97];
 static mut LEAF_POINT_LEN: usize = 0;
 
 fn get_u16(buffer: &[u8], offset: usize) -> u16 {
@@ -210,6 +222,8 @@ enum PublicKey<'a> {
     },
     /// Несжатая точка P-256: `0x04 || X || Y`.
     Ec(&'a [u8]),
+    /// Несжатая точка P-384: `0x04 || X || Y`.
+    Ec384(&'a [u8]),
 }
 
 /// Разобранный сертификат: всё, что нужно для проверки цепочки.
@@ -268,15 +282,27 @@ fn parse_spki(spki: Element<'_>) -> Option<PublicKey<'_>> {
     if oid.value == OID_EC_PUBLIC_KEY {
         let parameters = element(algorithm.value, &mut algorithm_position)?;
 
-        if parameters.tag != 0x06 || parameters.value != OID_PRIME256V1 {
+        if parameters.tag != 0x06 {
             return None;
         }
 
-        if key.len() != 65 || key[0] != 0x04 {
-            return None;
+        if parameters.value == OID_PRIME256V1 {
+            if key.len() != 65 || key[0] != 0x04 {
+                return None;
+            }
+
+            return Some(PublicKey::Ec(key));
         }
 
-        return Some(PublicKey::Ec(key));
+        if parameters.value == OID_SECP384R1 {
+            if key.len() != 97 || key[0] != 0x04 {
+                return None;
+            }
+
+            return Some(PublicKey::Ec384(key));
+        }
+
+        return None;
     }
 
     None
@@ -467,14 +493,42 @@ const EXTRA_ROOTS: &[&[u8]] = &[];
 /// Проверяет подпись сертификата ключом издателя.
 fn signed_by(child: &Certificate<'_>, issuer_key: PublicKey<'_>) -> bool {
     match issuer_key {
-        PublicKey::Rsa { modulus, exponent } => {
-            child.signature_oid == OID_SHA256_RSA
-                && rsa::verify_sha256(modulus, exponent, child.signature, child.tbs)
-        }
+        PublicKey::Rsa { modulus, exponent } => match child.signature_oid {
+            oid if oid == OID_SHA256_RSA => {
+                rsa::verify_sha256(modulus, exponent, child.signature, child.tbs)
+            }
+            oid if oid == OID_SHA384_RSA => {
+                rsa::verify_sha384(modulus, exponent, child.signature, child.tbs)
+            }
+            _ => false,
+        },
         PublicKey::Ec(point) => {
             child.signature_oid == OID_ECDSA_SHA256
                 && p256::verify_sha256(point, child.signature, child.tbs)
         }
+        PublicKey::Ec384(point) => {
+            child.signature_oid == OID_ECDSA_SHA384
+                && p384::verify_sha384(point, child.signature, child.tbs)
+        }
+    }
+}
+
+/// Сравнивает открытые ключи двух сертификатов.
+fn keys_equal(left: PublicKey<'_>, right: PublicKey<'_>) -> bool {
+    match (left, right) {
+        (
+            PublicKey::Rsa {
+                modulus: left_modulus,
+                exponent: left_exponent,
+            },
+            PublicKey::Rsa {
+                modulus: right_modulus,
+                exponent: right_exponent,
+            },
+        ) => left_modulus == right_modulus && left_exponent == right_exponent,
+        (PublicKey::Ec(left), PublicKey::Ec(right)) => left == right,
+        (PublicKey::Ec384(left), PublicKey::Ec384(right)) => left == right,
+        _ => false,
     }
 }
 
@@ -610,6 +664,15 @@ pub fn verify_with_policy(
                 LEAF_KIND = KEY_EC;
             }
         }
+        PublicKey::Ec384(point) => {
+            unsafe {
+                let buffer = &mut *core::ptr::addr_of_mut!(LEAF_POINT);
+                buffer[..point.len()].copy_from_slice(point);
+                LEAF_POINT_LEN = point.len();
+
+                LEAF_KIND = KEY_EC384;
+            }
+        }
     }
 
     // Промежуточные звенья: каждый сертификат подписан следующим за ним.
@@ -639,6 +702,16 @@ pub fn verify_with_policy(
         index += 1;
     }
 
+    // Если сервер прислал сам доверенный корень, его самоподпись можно не
+    // проверять: DER совпадает с встроенным сертификатом байт в байт.
+    let last_der = chain[count - 1];
+
+    if ROOTS.iter().any(|root| root.der() == last_der)
+        || EXTRA_ROOTS.iter().any(|root| *root == last_der)
+    {
+        return Ok(());
+    }
+
     // Последний сертификат должен быть подписан доверенным корнем.
     let Some(last) = parse_certificate(chain[count - 1]) else {
         return Err(b"tls: cert: cannot parse last");
@@ -652,6 +725,13 @@ pub fn verify_with_policy(
         // Сначала дешёвая проверка имени: полная RSA-проверка каждого из
         // десятков корней была бы слишком медленной.
         if candidate.subject != last.issuer {
+            // Сервер мог прислать кросс-подписанную версию доверенного
+            // корня (тот же ключ и subject, но подпись другого УЦ).
+            // Так приходит, например, GTS Root R4 от Google.
+            if candidate.subject == last.subject && keys_equal(last.key, candidate.key) {
+                return Ok(());
+            }
+
             continue;
         }
 
@@ -666,6 +746,10 @@ pub fn verify_with_policy(
         };
 
         if candidate.subject != last.issuer {
+            if candidate.subject == last.subject && keys_equal(last.key, candidate.key) {
+                return Ok(());
+            }
+
             continue;
         }
 
@@ -714,7 +798,7 @@ pub fn verify_certificate_verify(message: &[u8], transcript: &[u8; 32]) -> Resul
 
     let mut modulus = [0u8; 512];
     let mut exponent = [0u8; 8];
-    let mut point = [0u8; 65];
+    let mut point = [0u8; 97];
 
     unsafe {
         let source = &*core::ptr::addr_of!(LEAF_MODULUS);
@@ -742,6 +826,16 @@ pub fn verify_certificate_verify(message: &[u8], transcript: &[u8; 32]) -> Resul
         }
         // ecdsa_secp256r1_sha256
         0x0403 if kind == KEY_EC => p256::verify(point, signature, &digest),
+        // ecdsa_secp384r1_sha384
+        0x0503 if kind == KEY_EC384 => {
+            let mut hash = Sha384::new();
+            hash.update(&[0x20u8; 64]);
+            hash.update(b"TLS 1.3, server CertificateVerify");
+            hash.update(&[0u8]);
+            hash.update(transcript);
+            let digest = hash.finish();
+            p384::verify(point, signature, &digest)
+        }
         _ => false,
     };
 

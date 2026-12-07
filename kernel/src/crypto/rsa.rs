@@ -13,6 +13,12 @@ const DIGEST_INFO_SHA256: [u8; 19] = [
     0x00, 0x04, 0x20,
 ];
 
+/// DER-префикс DigestInfo для SHA-384 (RFC 8017, 9.2).
+const DIGEST_INFO_SHA384: [u8; 19] = [
+    0x30, 0x41, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02, 0x05,
+    0x00, 0x04, 0x30,
+];
+
 /// Восстанавливает `signature^exponent mod modulus` в виде EM.
 ///
 /// Возвращает буфер и длину модуля: поддерживаются ключи 2048, 3072 и
@@ -75,6 +81,26 @@ pub fn verify_pkcs1_sha256(
     signature: &[u8],
     digest: &[u8; 32],
 ) -> bool {
+    verify_pkcs1(modulus, exponent, signature, &DIGEST_INFO_SHA256, digest)
+}
+
+/// Проверяет подпись RSASSA-PKCS1-v1_5 с SHA-384.
+pub fn verify_pkcs1_sha384(
+    modulus: &[u8],
+    exponent: &[u8],
+    signature: &[u8],
+    digest: &[u8; 48],
+) -> bool {
+    verify_pkcs1(modulus, exponent, signature, &DIGEST_INFO_SHA384, digest)
+}
+
+fn verify_pkcs1(
+    modulus: &[u8],
+    exponent: &[u8],
+    signature: &[u8],
+    digest_info: &[u8],
+    digest: &[u8],
+) -> bool {
     let Some((em, length)) = recover(modulus, exponent, signature) else {
         return false;
     };
@@ -98,9 +124,9 @@ pub fn verify_pkcs1_sha256(
 
     let rest = &em[position + 1..];
 
-    rest.len() == DIGEST_INFO_SHA256.len() + 32
-        && equal(&rest[..DIGEST_INFO_SHA256.len()], &DIGEST_INFO_SHA256)
-        && equal(&rest[DIGEST_INFO_SHA256.len()..], digest)
+    rest.len() == digest_info.len() + digest.len()
+        && equal(&rest[..digest_info.len()], digest_info)
+        && equal(&rest[digest_info.len()..], digest)
 }
 
 /// MGF1 на SHA-256 (RFC 8017, B.2.1).
@@ -180,4 +206,15 @@ pub fn verify_sha256(
 ) -> bool {
     let digest = sha256(message);
     verify_pkcs1_sha256(modulus, exponent, signature, &digest)
+}
+
+/// Проверяет подпись сертификата по алгоритму `sha384WithRSAEncryption`.
+pub fn verify_sha384(
+    modulus: &[u8],
+    exponent: &[u8],
+    signature: &[u8],
+    message: &[u8],
+) -> bool {
+    let digest = super::sha384::sha384(message);
+    verify_pkcs1_sha384(modulus, exponent, signature, &digest)
 }

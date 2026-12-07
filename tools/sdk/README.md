@@ -81,13 +81,31 @@ ShowInPerforator: true
 после перезагрузки PDesk. Повторная регистрация того же `AppID`
 дубликатов не создаёт.
 
-## 4. Сборка демонстрационного приложения
+## 4. Создание, сборка и упаковка приложения
+
+### 4.1. Заготовка
 
 ```bash
-bash tools/sdk/build-example.sh
+bash tools/sdk/new-app.sh myapp
 ```
 
-Результат:
+Скрипт создаёт `tools/sdk/apps/myapp` с `APP.MANIFEST`, `main.c` и
+`icon.bmp`. Имя должно состоять из строчных латинских букв, цифр и
+дефиса. Готовый пример — `tools/sdk/apps/example`.
+
+### 4.2. Сборка
+
+```bash
+bash tools/sdk/build-example.sh                      # пример
+bash tools/sdk/build-example.sh tools/sdk/apps/myapp # своё приложение
+```
+
+Второй аргумент задаёт каталог вывода (по умолчанию
+`build/sdk-example/<имя>`). Скрипт компилирует все `.c` каталога с
+`-m32 -ffreestanding -nostdlib`, линкует с `libplibc.a`, забирает имя
+ELF из поля `Executable` манифеста, иконку — из поля `Icon`, и готовит
+каталог, который нужно скопировать на диск Perfix в `/apps/<имя>`.
+Результат для примера:
 
 ```
 build/sdk-example/example/ExampleApp.elf
@@ -95,9 +113,33 @@ build/sdk-example/example/APP.MANIFEST
 build/sdk-example/example/icon.bmp
 ```
 
-Скрипт компилирует `ExampleApp.c` с `-m32 -ffreestanding -nostdlib`,
-линкует с `libplibc.a` и готовит каталог, который нужно скопировать на
-диск Perfix в `/apps/example`.
+### 4.3. Пакет pfpak
+
+```bash
+bash tools/sdk/package-app.sh tools/sdk/apps/myapp
+```
+
+Пакет появится в `build/sdk-packages/myapp/`: `<имя>-<версия>.tar.gz` и
+`MANIFEST` с полями `name`, `version`, `maintainer`, `description`,
+`size`, `depends` и списком файлов `/apps/...`. Версия и название
+берутся из `APP.MANIFEST`, их можно переопределить опциями
+`--name`, `--version`, `--maintainer`, `--description`, `--depends`.
+
+С флагом `--publish` пакет копируется в
+`$PFPAK_REPO/pfpak/fatcat/<имя>/`, а в `INDEX` добавляется или
+обновляется строка `<имя> <версия>` (репозиторий по умолчанию —
+`~/pfpak-repo`). Пример:
+
+```bash
+bash tools/sdk/package-app.sh tools/sdk/apps/myapp --publish \
+    --description "My app for Perfix" --depends tinygl
+```
+
+После публикации пакет устанавливается как любой другой:
+
+```
+pfpak install myapp
+```
 
 ## 5. Установка на диск Perfix
 
@@ -166,12 +208,23 @@ GUI-приложения SDK запускаются из Dock, меню перф
 | `pdesk_draw_text(x, y, fg, bg, text)` | строка шрифтом 8×16 (CP866) |
 | `pdesk_draw_rect(x, y, w, h, color)` | залитый прямоугольник |
 | `pdesk_draw_rect_outline(x, y, w, h, color)` | рамка 1 px |
-| `pdesk_draw_image(x, y, w, h, path)` | BMP/PNG из файла |
+| `pdesk_draw_image(x, y, w, h, path)` | BMP/PNG/GIF из файла |
+| `pdesk_draw_pixels(x, y, w, h, pixels, format)` | пиксельный буфер (RGB565/RGB888/XRGB8888) |
+| `pdesk_draw_pixels_ex(x, y, w, h, pixels, stride, format)` | то же с шагом строки в байтах |
 
 Рисование отложенное: команды применяются при следующем
 `pdesk_event_poll` и перерисовке. Вызывайте `pdesk_begin_frame()` в
 начале каждого кадра, иначе команды будут накапливаться (не более 192
 команд за кадр).
+
+`pdesk_draw_image` читает первый кадр PNG, BMP или GIF и масштабирует его
+в заданный прямоугольник. Формат пиксельного буфера задаётся константой
+`PDESK_PIXELS_RGB565` (2 байта), `PDESK_PIXELS_RGB888` (3 байта, порядок
+R, G, B) или `PDESK_PIXELS_XRGB8888` (4 байта, младшие 24 бита — цвет).
+`pdesk_draw_pixels` считает шаг равным `width * bytes_per_pixel`;
+`pdesk_draw_pixels_ex` позволяет передать собственный `stride`, если
+строки буфера выровнены или в них есть поля. Буфер должен оставаться
+доступным до следующего `pdesk_event_poll`.
 
 ### События
 
@@ -266,7 +319,7 @@ int main(void) {
 - Приложение выполняется в ring 0 без изоляции памяти. Ошибка в
   указателе может повредить систему — это свойство текущего `exec`.
 - `pdesk_draw_image` держит одно изображение на кадр; повторный вызов
-  заменяет предыдущее.
+  заменяет предыдущее. Поддерживаются PNG, BMP и GIF (первый кадр).
 - `ShowInDock`/`ShowInPerforator` разбираются и проверяются API; списки
   дока и меню строятся из всех зарегистрированных манифестов.
 

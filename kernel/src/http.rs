@@ -186,7 +186,7 @@ fn build_request(url: &Url, body: Option<&[u8]>) -> ([u8; 2048], usize) {
     push(
         &mut request,
         &mut length,
-        b"\r\nUser-Agent: Perfix/0.3.7\r\nConnection: close\r\n",
+        b"\r\nUser-Agent: Perfix/0.3.8\r\nConnection: close\r\n",
     );
 
     if let Some(body) = body {
@@ -289,11 +289,23 @@ fn hex_value(byte: u8) -> Option<usize> {
 }
 
 /// Декодирует `Transfer-Encoding: chunked` прямо в буфере ответа.
-fn decode_chunked(body: &mut [u8], start: usize, end: usize) -> Option<usize> {
+///
+/// Если `allow_truncate` включён, неполный последний чанк (ответ не поместился
+/// в буфер) отдаётся как есть, а не считается ошибкой.
+fn decode_chunked(
+    body: &mut [u8],
+    start: usize,
+    end: usize,
+    allow_truncate: bool,
+) -> Option<usize> {
     let mut source = start;
     let mut destination = start;
 
     loop {
+        if source >= end {
+            return if allow_truncate { Some(destination) } else { None };
+        }
+
         let mut size = 0usize;
         let mut digits = 0usize;
 
@@ -313,7 +325,7 @@ fn decode_chunked(body: &mut [u8], start: usize, end: usize) -> Option<usize> {
         }
 
         if digits == 0 {
-            return None;
+            return if allow_truncate { Some(destination) } else { None };
         }
 
         while source < end && body[source] != b'\n' {
@@ -329,6 +341,12 @@ fn decode_chunked(body: &mut [u8], start: usize, end: usize) -> Option<usize> {
         }
 
         if source + size > end {
+            if allow_truncate {
+                let available = end - source;
+                body.copy_within(source..end, destination);
+                return Some(destination + available);
+            }
+
             return None;
         }
 
@@ -704,7 +722,7 @@ fn fetch_once(
     }
 
     if has_chunked(&out[..header_end]) {
-        response.body_end = decode_chunked(out, response.body_start, body_length)
+        response.body_end = decode_chunked(out, response.body_start, body_length, allow_truncate)
             .ok_or(b"malformed chunked response" as &'static [u8])?;
     }
 
