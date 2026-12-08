@@ -19,6 +19,12 @@
 const MAX_REPOS: usize = 8;
 const URL_MAX: usize = 256;
 const RELEASE_MAX: usize = 64;
+const ARCH_MAX: usize = 8;
+
+/// Файл с выбранной архитектурой для релизов нового образца.
+pub const ARCH_PATH: &[u8] = b"/etc/pfpak/arch";
+/// Архитектура по умолчанию: текущие сборки Perfix — i686.
+pub const DEFAULT_ARCH: &[u8] = b"i386";
 
 #[derive(Clone, Copy)]
 pub struct Repo {
@@ -26,6 +32,8 @@ pub struct Repo {
     url_len: usize,
     release: [u8; RELEASE_MAX],
     release_len: usize,
+    arch: [u8; ARCH_MAX],
+    arch_len: usize,
 }
 
 impl Repo {
@@ -34,13 +42,16 @@ impl Repo {
         url_len: 0,
         release: [0; RELEASE_MAX],
         release_len: 0,
+        arch: [0; ARCH_MAX],
+        arch_len: 0,
     };
 }
 
 /// Разбирает содержимое `repo.list`.
-pub fn parse(data: &[u8], repos: &mut [Repo; MAX_REPOS]) -> usize {
+pub fn parse(data: &[u8], arch: &[u8], repos: &mut [Repo; MAX_REPOS]) -> usize {
     let mut count = 0usize;
     let mut position = 0usize;
+    let arch = canonical_arch(arch).unwrap_or(DEFAULT_ARCH);
 
     for repo in repos.iter_mut() {
         *repo = Repo::EMPTY;
@@ -83,7 +94,7 @@ pub fn parse(data: &[u8], repos: &mut [Repo; MAX_REPOS]) -> usize {
 
         // Второе поле имеет вид `RELEASE:<name>`. Для совместимости со
         // старыми записями принимаем и просто имя релиза без префикса.
-        let release = line.strip_prefix(b"RELEASE:").unwrap_or(line);
+        let release = strip_release_prefix(line);
 
         if release.len() > RELEASE_MAX || !valid_release(release) {
             continue;
@@ -93,6 +104,8 @@ pub fn parse(data: &[u8], repos: &mut [Repo; MAX_REPOS]) -> usize {
         repos[count].url_len = url.len();
         repos[count].release[..release.len()].copy_from_slice(release);
         repos[count].release_len = release.len();
+        repos[count].arch[..arch.len()].copy_from_slice(arch);
+        repos[count].arch_len = arch.len();
         count += 1;
     }
 
@@ -163,12 +176,7 @@ pub fn build_url(
     let mut length = 0usize;
 
     push(out, &mut length, &repo.url[..repo.url_len])?;
-
-    if repo.release_len > 0 {
-        push_separator(out, &mut length)?;
-        push(out, &mut length, &repo.release[..repo.release_len])?;
-    }
-
+    push_release_path(repo, out, &mut length)?;
     push_separator(out, &mut length)?;
     push(out, &mut length, package)?;
     push_separator(out, &mut length)?;
@@ -182,15 +190,34 @@ pub fn build_index_url(repo: &Repo, out: &mut [u8; 512]) -> Option<usize> {
     let mut length = 0usize;
 
     push(out, &mut length, &repo.url[..repo.url_len])?;
+    push_release_path(repo, out, &mut length)?;
     push_separator(out, &mut length)?;
-
-    if repo.release_len > 0 {
-        push(out, &mut length, &repo.release[..repo.release_len])?;
-        push_separator(out, &mut length)?;
-    }
-
     push(out, &mut length, b"INDEX")?;
     Some(length)
+}
+
+/// Добавляет каталог релиза.
+///
+/// `fatcat` (и пустой релиз) сохраняет старую раскладку: пакеты лежат
+/// прямо в каталоге релиза. Любой другой релиз использует дерево
+/// архитектур: `archupd/<arch>/`. Так `switch-release archupd` вместе с
+/// `mvarch amd64` переключает pfpak на пакеты для x86_64.
+fn push_release_path(repo: &Repo, out: &mut [u8; 512], length: &mut usize) -> Option<()> {
+    if repo.release_len == 0 {
+        return Some(());
+    }
+
+    push_separator(out, length)?;
+
+    if is_legacy_release(&repo.release[..repo.release_len]) {
+        push(out, length, &repo.release[..repo.release_len])?;
+    } else {
+        push(out, length, b"archupd")?;
+        push_separator(out, length)?;
+        push(out, length, &repo.arch[..repo.arch_len])?;
+    }
+
+    Some(())
 }
 
 fn push_separator(out: &mut [u8; 512], length: &mut usize) -> Option<()> {
@@ -216,7 +243,8 @@ fn push(out: &mut [u8; 512], length: &mut usize, data: &[u8]) -> Option<()> {
     Some(())
 }
 
-fn valid_release(release: &[u8]) -> bool {
+/// Допустимо ли имя релиза (без пробелов и служебных символов).
+pub fn valid_release(release: &[u8]) -> bool {
     release.iter().all(|&byte| {
         byte > b' '
             && byte != b'#'
@@ -226,6 +254,171 @@ fn valid_release(release: &[u8]) -> bool {
     })
 }
 
+/// Старый релиз `fatcat`: пакеты лежат прямо в его каталоге.
+pub fn is_legacy_release(release: &[u8]) -> bool {
+    release.eq_ignore_ascii_case(b"fatcat")
+}
+
+/// Приводит название архитектуры к каноническому виду.
+pub fn canonical_arch(arch: &[u8]) -> Option<&'static [u8]> {
+    let arch = trim(arch);
+
+    if arch.eq_ignore_ascii_case(b"amd64") {
+        Some(b"amd64")
+    } else if arch.eq_ignore_ascii_case(b"i386") {
+        Some(b"i386")
+    } else if arch.eq_ignore_ascii_case(b"aarch64") {
+        Some(b"aarch64")
+    } else {
+        None
+    }
+}
+
+/// Разбирает `/etc/pfpak/arch`; неизвестное значение даёт `i386`.
+pub fn parse_arch(data: &[u8]) -> &[u8] {
+    canonical_arch(data).unwrap_or(DEFAULT_ARCH)
+}
+
+/// Переписывает поле релиза во всех записях `repo.list`.
+///
+/// Возвращает длину результата и число изменённых репозиториев.
+pub fn rewrite_release(
+    data: &[u8],
+    out: &mut [u8],
+    release: &[u8],
+) -> Result<(usize, usize), &'static [u8]> {
+    if !valid_release(release) {
+        return Err(b"invalid release name");
+    }
+
+    rewrite_lines(data, out, |_url, _old, out, length| {
+        append(out, length, b" RELEASE:") && append(out, length, release)
+    }, true)
+}
+
+/// Заменяет только релизы `fatcat` (например, на `archupd`).
+///
+/// Записи с другим релизом копируются без изменений.
+pub fn rewrite_legacy_release(
+    data: &[u8],
+    out: &mut [u8],
+    release: &[u8],
+) -> Result<(usize, usize), &'static [u8]> {
+    if !valid_release(release) {
+        return Err(b"invalid release name");
+    }
+
+    rewrite_lines(data, out, |_url, old, out, length| {
+        if !is_legacy_release(old) {
+            return true;
+        }
+
+        append(out, length, b" RELEASE:") && append(out, length, release)
+    }, false)
+}
+
+/// Общий обход строк `repo.list` с заменой второго поля.
+///
+/// `rewrite_suffix` получает URL и старый релиз и дописывает новое поле.
+/// При `all = false` строки с не-`fatcat` релизом копируются как есть.
+fn rewrite_lines<F>(
+    data: &[u8],
+    out: &mut [u8],
+    mut rewrite_suffix: F,
+    all: bool,
+) -> Result<(usize, usize), &'static [u8]>
+where
+    F: FnMut(&[u8], &[u8], &mut [u8], &mut usize) -> bool,
+{
+    let mut position = 0usize;
+    let mut length = 0usize;
+    let mut changed = 0usize;
+
+    while position < data.len() {
+        let end = data[position..]
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .map(|offset| position + offset)
+            .unwrap_or(data.len());
+        let line = &data[position..end];
+        let has_newline = end < data.len();
+
+        if let Some((url, release)) = repo_line_parts(line) {
+            let replace = all || is_legacy_release(release);
+
+            if replace {
+                if !append(out, &mut length, url)
+                    || !rewrite_suffix(url, release, out, &mut length)
+                    || !append(out, &mut length, b"\n")
+                {
+                    return Err(b"repo.list is too large");
+                }
+                changed += 1;
+            } else {
+                if !append_line(out, &mut length, line, has_newline) {
+                    return Err(b"repo.list is too large");
+                }
+            }
+        } else if !append_line(out, &mut length, line, has_newline) {
+            return Err(b"repo.list is too large");
+        }
+
+        position = if has_newline { end + 1 } else { end };
+    }
+
+    Ok((length, changed))
+}
+
+fn append_line(out: &mut [u8], length: &mut usize, line: &[u8], newline: bool) -> bool {
+    append(out, length, line) && (!newline || append(out, length, b"\n"))
+}
+
+fn append(out: &mut [u8], length: &mut usize, data: &[u8]) -> bool {
+    if *length + data.len() > out.len() {
+        return false;
+    }
+
+    out[*length..*length + data.len()].copy_from_slice(data);
+    *length += data.len();
+    true
+}
+
+/// Разбирает строку `repo.list` на URL и имя релиза.
+fn repo_line_parts(line: &[u8]) -> Option<(&[u8], &[u8])> {
+    let line = trim(line);
+
+    if line.is_empty() || line[0] == b'#' {
+        return None;
+    }
+
+    let split = line
+        .iter()
+        .position(|&byte| byte == b' ' || byte == b'\t')
+        .unwrap_or(line.len());
+    let url = &line[..split];
+
+    if !starts_with_ignore_case(url, b"http://")
+        && !starts_with_ignore_case(url, b"https://")
+    {
+        return None;
+    }
+
+    let release = trim(&line[split..]);
+    let release = strip_release_prefix(release);
+    Some((url, trim(release)))
+}
+
+/// Убирает необязательный префикс `RELEASE:` без учёта регистра.
+pub fn strip_release_prefix(data: &[u8]) -> &[u8] {
+    const PREFIX: &[u8] = b"RELEASE:";
+
+    if data.len() >= PREFIX.len() && data[..PREFIX.len()].eq_ignore_ascii_case(PREFIX) {
+        &data[PREFIX.len()..]
+    } else {
+        data
+    }
+}
+
 /// Начинается ли строка с префикса без учёта регистра.
 fn starts_with_ignore_case(data: &[u8], prefix: &[u8]) -> bool {
     data.len() >= prefix.len() && data[..prefix.len()].eq_ignore_ascii_case(prefix)
@@ -233,7 +426,7 @@ fn starts_with_ignore_case(data: &[u8], prefix: &[u8]) -> bool {
 
 fn trim(mut data: &[u8]) -> &[u8] {
     while let Some((&first, rest)) = data.split_first() {
-        if first == b' ' || first == b'\t' || first == b'\r' {
+        if first == b' ' || first == b'\t' || first == b'\r' || first == b'\n' {
             data = rest;
         } else {
             break;
@@ -241,7 +434,7 @@ fn trim(mut data: &[u8]) -> &[u8] {
     }
 
     while let Some((&last, rest)) = data.split_last() {
-        if last == b' ' || last == b'\t' || last == b'\r' {
+        if last == b' ' || last == b'\t' || last == b'\r' || last == b'\n' {
             data = rest;
         } else {
             break;

@@ -152,6 +152,84 @@ pub fn read_u8(bus: u8, slot: u8, func: u8, offset: u8) -> u8 {
     (read_u32(bus, slot, func, offset) >> shift) as u8
 }
 
+/// Переводит функцию PCI в состояние питания D0, если у неё есть
+/// capability Power Management (ID 0x01). Возвращает `true`, если
+/// capability найдена.
+///
+/// Нужно для контроллеров USB на Apple/NVIDIA: BIOS может оставить
+/// неиспользуемые OHCI-функции в D3, и тогда обращения к root hub
+/// игнорируются (порты не получают питание).
+pub fn set_power_d0(bus: u8, slot: u8, func: u8) -> bool {
+    let status = read_u16(bus, slot, func, 0x06);
+
+    // Бит 4 регистра Status — наличие списка capability.
+    if status & 0x0010 == 0 {
+        return false;
+    }
+
+    let mut pointer = read_u8(bus, slot, func, 0x34) & 0xfc;
+    let mut guard = 0usize;
+
+    while pointer >= 0x40 && guard < 48 {
+        let id = read_u8(bus, slot, func, pointer);
+
+        if id == 0x01 {
+            // PMCSR находится по смещению +4 от начала capability.
+            let pmcsr = read_u16(bus, slot, func, pointer + 4);
+
+            // Биты 0..1 — PowerState. 0 = D0.
+            if pmcsr & 0x0003 != 0 {
+                write_u16(bus, slot, func, pointer + 4, pmcsr & !0x0003);
+            }
+
+            return true;
+        }
+
+        let next = read_u8(bus, slot, func, pointer + 1) & 0xfc;
+
+        if next == 0 || next == pointer {
+            break;
+        }
+
+        pointer = next;
+        guard += 1;
+    }
+
+    false
+}
+
+/// Возвращает текущее PCI PowerState (0 = D0) или `None`, если
+/// capability Power Management отсутствует.
+pub fn power_state(bus: u8, slot: u8, func: u8) -> Option<u8> {
+    let status = read_u16(bus, slot, func, 0x06);
+
+    if status & 0x0010 == 0 {
+        return None;
+    }
+
+    let mut pointer = read_u8(bus, slot, func, 0x34) & 0xfc;
+    let mut guard = 0usize;
+
+    while pointer >= 0x40 && guard < 48 {
+        let id = read_u8(bus, slot, func, pointer);
+
+        if id == 0x01 {
+            return Some((read_u16(bus, slot, func, pointer + 4) & 0x0003) as u8);
+        }
+
+        let next = read_u8(bus, slot, func, pointer + 1) & 0xfc;
+
+        if next == 0 || next == pointer {
+            break;
+        }
+
+        pointer = next;
+        guard += 1;
+    }
+
+    None
+}
+
 fn push(device: Device) {
     unsafe {
         if COUNT < MAX_DEVICES {

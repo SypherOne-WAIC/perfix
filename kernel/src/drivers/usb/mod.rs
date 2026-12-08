@@ -24,6 +24,7 @@ mod ehci;
 mod hid;
 mod ohci;
 mod uhci;
+mod xhci;
 
 /// Сведения об одном подключённом USB-устройстве.
 ///
@@ -70,8 +71,9 @@ pub fn init() -> bool {
     let uhci_ready = uhci::init();
     let ehci_ready = ehci::init();
     let ohci_ready = ohci::init();
+    let xhci_ready = xhci::init();
 
-    uhci_ready || ehci_ready || ohci_ready
+    uhci_ready || ehci_ready || ohci_ready || xhci_ready
 }
 
 /// Опрашивает контроллер и подключённые устройства.
@@ -81,11 +83,15 @@ pub fn poll() {
     uhci::poll();
     ehci::poll();
     ohci::poll();
+    xhci::poll();
 }
 
-/// Число подключённых USB-устройств (UHCI и EHCI вместе).
+/// Число подключённых USB-устройств (UHCI, EHCI, OHCI и xHCI вместе).
 pub(crate) fn device_count() -> usize {
-    uhci::device_count() + ehci::device_count() + ohci::device_count()
+    uhci::device_count()
+        + ehci::device_count()
+        + ohci::device_count()
+        + xhci::device_count()
 }
 
 /// Сведения об устройстве по порядковому номеру.
@@ -100,9 +106,16 @@ pub(crate) fn device(index: usize) -> Option<DeviceInfo> {
     let ehci_count = ehci::device_count();
 
     if index < ehci_count {
-        ehci::device(index)
+        return ehci::device(index);
+    }
+
+    let index = index - ehci_count;
+    let ohci_count = ohci::device_count();
+
+    if index < ohci_count {
+        ohci::device(index)
     } else {
-        ohci::device(index - ehci_count)
+        xhci::device(index - ohci_count)
     }
 }
 
@@ -133,9 +146,16 @@ pub(crate) fn bulk_read(index: usize, buffer: &mut [u8]) -> Option<usize> {
     let ehci_count = ehci::device_count();
 
     if index < ehci_count {
-        ehci::bulk(index, true, buffer)
+        return ehci::bulk(index, true, buffer);
+    }
+
+    let index = index - ehci_count;
+    let ohci_count = ohci::device_count();
+
+    if index < ohci_count {
+        ohci::bulk(index, true, buffer)
     } else {
-        ohci::bulk(index - ehci_count, true, buffer)
+        xhci::bulk(index - ohci_count, true, buffer)
     }
 }
 
@@ -152,9 +172,16 @@ pub(crate) fn bulk_write(index: usize, buffer: &mut [u8]) -> Option<usize> {
     let ehci_count = ehci::device_count();
 
     if index < ehci_count {
-        ehci::bulk(index, false, buffer)
+        return ehci::bulk(index, false, buffer);
+    }
+
+    let index = index - ehci_count;
+    let ohci_count = ohci::device_count();
+
+    if index < ohci_count {
+        ohci::bulk(index, false, buffer)
     } else {
-        ohci::bulk(index - ehci_count, false, buffer)
+        xhci::bulk(index - ohci_count, false, buffer)
     }
 }
 
@@ -188,8 +215,13 @@ pub fn print_info(start_row: usize) -> usize {
         any = true;
     }
 
+    if xhci::found() {
+        row += xhci::print_info(row);
+        any = true;
+    }
+
     if !any {
-        crate::vga::print_at(row, 0, b"USB: no UHCI/EHCI/OHCI controller found");
+        crate::vga::print_at(row, 0, b"USB: no UHCI/EHCI/OHCI/xHCI controller found");
         row += 1;
         return row - start_row;
     }

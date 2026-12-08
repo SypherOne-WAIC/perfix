@@ -39,6 +39,8 @@ const HC_FM_INTERVAL: u32 = 0x34;
 const HC_PERIODIC_START: u32 = 0x40;
 const HC_LS_THRESHOLD: u32 = 0x44;
 const HC_RH_DESCRIPTOR_A: u32 = 0x48;
+const HC_RH_DESCRIPTOR_B: u32 = 0x4c;
+const HC_RH_STATUS: u32 = 0x50;
 const HC_RH_PORT_STATUS: u32 = 0x54;
 
 // HcControl.
@@ -68,9 +70,18 @@ const RH_PS_PRSC: u32 = 0x0010_0000;
 const RH_CHANGE_BITS: u32 =
     RH_PS_CSC | RH_PS_PESC | RH_PS_PSSC | RH_PS_OCIC | RH_PS_PRSC;
 
-const RH_A_NDP: u32 = 0x7f;
-const RH_A_NPS: u32 = 1 << 8;
+// HcRhDescriptorA: NDP — биты 0..7, PSM — бит 8, NPS — бит 9,
+// POTPGT — биты 24..31. Раньше NPS читался из бита 8 (это PSM), из-за
+// чего на контроллерах с PSM=1 питание портов не включалось.
+const RH_A_NDP: u32 = 0xff;
+const RH_A_NPS: u32 = 1 << 9;
+const RH_A_OCPM: u32 = 1 << 11;
+const RH_A_NOCP: u32 = 1 << 12;
 const RH_A_POTPGT_SHIFT: u32 = 24;
+
+// HcRhStatus. Глобальное питание включается записью 1 в LPSC (бит 16),
+// а LPS (бит 0) только отражает состояние.
+const RH_STATUS_LPSC: u32 = 1 << 16;
 
 // TD control/status.
 /// Начальное значение CC — «не обработан».
@@ -185,6 +196,10 @@ struct HidInterface {
     layout: hid::Layout,
     /// Сколько байт запрашивать у endpoint'а за один отчёт.
     report_len: usize,
+    /// Счётчики для команды `usb`: сбросы halt, ошибки передач, отчёты.
+    halts: u32,
+    errors: u32,
+    reports: u32,
 }
 
 impl HidInterface {
@@ -198,6 +213,9 @@ impl HidInterface {
         previous_keys: [0; 6],
         layout: hid::Layout::EMPTY,
         report_len: 8,
+        halts: 0,
+        errors: 0,
+        reports: 0,
     };
 }
 
@@ -263,7 +281,10 @@ static mut CHILD_RETRY: [[u64; MAX_HUB_PORTS + 1]; MAX_DEVICES] =
     [[0; MAX_HUB_PORTS + 1]; MAX_DEVICES];
 
 static mut MMIO_BASES: [u32; MAX_CONTROLLERS] = [0; MAX_CONTROLLERS];
+static mut PCI_ADDRS: [(u8, u8, u8); MAX_CONTROLLERS] =
+    [(0, 0, 0); MAX_CONTROLLERS];
 static mut PORTS: [usize; MAX_CONTROLLERS] = [0; MAX_CONTROLLERS];
+
 static mut CONTROLLER_COUNT: usize = 0;
 static mut READY: bool = false;
 static mut NEXT_SCAN: u64 = 0;
@@ -452,6 +473,16 @@ fn set_lists(controller: usize, control: bool, bulk: bool) {
 /// Сбрасывает контроллер и создаёт пустое расписание.
 fn reset_controller(controller: usize) {
     unsafe {
+        // Linux читает HcFmInterval до HCR: BIOS уже мог выставить
+        // корректный интервал кадра. После сброса эти значения
+        // сбрасываются, а без валидного FSMP контроллер на реальном
+        // железе не начинает передавать SOF и пакеты.
+        let fi_raw = read_reg(controller, HC_FM_INTERVAL);
+        let current_fi = fi_raw & 0x3fff;
+        let fi = if current_fi == 0 { 0x2edf } else { current_fi };
+        let fsmp = (6 * fi.saturating_sub(210) / 7) & 0x7fff;
+        let fit = fi_raw & (1 << 31);
+
         write_reg(controller, HC_INTERRUPT_DISABLE, 0x7fff_ffff);
         write_reg(controller, HC_COMMAND_STATUS, CMD_HCR);
 
@@ -471,8 +502,8 @@ fn reset_controller(controller: usize) {
             HC_HCCA,
             core::ptr::addr_of_mut!(HCCA[controller]) as u32,
         );
-        write_reg(controller, HC_FM_INTERVAL, 0x277f);
-        write_reg(controller, HC_PERIODIC_START, 0x2380);
+        write_reg(controller, HC_FM_INTERVAL, (fit ^ (1 << 31)) | (fsmp << 16) | fi);
+        write_reg(controller, HC_PERIODIC_START, (9 * fi / 10) & 0x3fff);
         write_reg(controller, HC_LS_THRESHOLD, 0x0628);
         write_reg(controller, HC_CONTROL_HEAD_ED, 0);
         write_reg(controller, HC_CONTROL_CURRENT_ED, 0);
@@ -504,11 +535,47 @@ fn reset_controller(controller: usize) {
         PORTS[controller] = port_count.min(MAX_PORTS_PER_CONTROLLER);
 
         let power_on = ((descriptor >> RH_A_POTPGT_SHIFT) & 0xff) * 2;
-        let no_power_switching = descriptor & RH_A_NPS != 0;
 
-        for local in 0..PORTS[controller] {
-            if !no_power_switching {
+        // Как Linux ohci_run: настраиваем over-current и включаем общее
+        // питание записью LPSC. Без LPSC ganged-контроллеры (Mac/NVIDIA)
+        // вообще не подают питание на порты.
+        let rh_a = (descriptor & !RH_A_NOCP) | RH_A_OCPM;
+        write_reg(controller, HC_RH_DESCRIPTOR_A, rh_a);
+
+        // RhDescriptorB.PPCM: Linux выставляет маску питания портов,
+        // как и ohci_run. Для ganged-режима (NPS=0) она не действует,
+        // но некоторые контроллеры требуют запись явно.
+        let ppcm = if descriptor & RH_A_NPS != 0 { 0 } else { 0xffff };
+        write_reg(controller, HC_RH_DESCRIPTOR_B, ppcm);
+
+        // Сначала переводим контроллер в operational и ждём завершения
+        // перехода (TRSMRCY ~10 мс).
+        write_reg(controller, HC_CONTROL, CTRL_HCFS_OPERATIONAL | CTRL_PLE);
+        let _ = read_reg(controller, HC_CONTROL);
+        delay_millis(10);
+
+        // Включаем питание: LPSC (глобально) + PPS на все порты.
+        // Повторяем несколько раз, пока PPS не подтвердится.
+        for _ in 0..4 {
+            write_reg(controller, HC_RH_STATUS, RH_STATUS_LPSC);
+
+            for local in 0..PORTS[controller] {
                 write32(port_register(controller, local), RH_PS_PPS);
+            }
+
+            delay_millis(10);
+
+            let mut powered = true;
+
+            for local in 0..PORTS[controller] {
+                if read32(port_register(controller, local)) & RH_PS_PPS == 0 {
+                    powered = false;
+                    break;
+                }
+            }
+
+            if powered {
+                break;
             }
         }
 
@@ -518,8 +585,6 @@ fn reset_controller(controller: usize) {
             delay_millis(20);
         }
 
-        // Periodic schedule пуст, но PLE уже можно включить.
-        write_reg(controller, HC_CONTROL, CTRL_HCFS_OPERATIONAL | CTRL_PLE);
         write_reg(controller, HC_INTERRUPT_ENABLE, INTR_WDH);
 
         fence(Ordering::SeqCst);
@@ -545,6 +610,21 @@ pub fn init() -> bool {
             continue;
         }
 
+        // Memory space и bus mastering.
+        let command = pci::read_u16(device.bus, device.slot, device.func, 0x04);
+        pci::write_u16(
+            device.bus,
+            device.slot,
+            device.func,
+            0x04,
+            command | 0x0006,
+        );
+
+        // BIOS может оставить OHCI-функции в D3. Возвращаем в D0 до
+        // любых обращений к MMIO, иначе питание портов не включается.
+        pci::set_power_d0(device.bus, device.slot, device.func);
+        delay_millis(10);
+
         let bar = device.bar[0];
 
         if bar & 1 != 0 || bar == 0 {
@@ -561,18 +641,9 @@ pub fn init() -> bool {
             continue;
         }
 
-        // Memory space и bus mastering.
-        let command = pci::read_u16(device.bus, device.slot, device.func, 0x04);
-        pci::write_u16(
-            device.bus,
-            device.slot,
-            device.func,
-            0x04,
-            command | 0x0006,
-        );
-
         unsafe {
             MMIO_BASES[count] = base;
+            PCI_ADDRS[count] = device.address();
         }
 
         count += 1;
@@ -1093,6 +1164,12 @@ fn arm_interface(resource: usize, device: &Device, hid: &HidInterface) {
         );
         DEVICE_DUMMY[resource] = Td::EMPTY;
 
+        // `init_ed` обнуляет NextED, а он связывает этот ED с остальными
+        // в periodic-списке. Без сохранения ссылки первая же завершённая
+        // передача (например, от клавиатуры) выкидывает из расписания все
+        // ED, идущие после неё — так отваливалась мышь после набора текста.
+        let next = (*ed).next;
+
         init_ed(
             ed,
             device.address,
@@ -1101,6 +1178,7 @@ fn arm_interface(resource: usize, device: &Device, hid: &HidInterface) {
             device.low_speed,
             hid.max_packet,
         );
+        (*ed).next = next;
         (*ed).tail = dummy;
         (*ed).head = device_td_address(resource);
 
@@ -1338,7 +1416,8 @@ fn enumerate(
         max_packet,
     )?;
 
-    delay_millis(2);
+    // USB 2.0: после SetAddress устройству нужно время на восстановление.
+    delay_millis(10);
 
     let mut device_descriptor = [0u8; 18];
 
@@ -1427,6 +1506,9 @@ fn enumerate(
             previous_keys: [0; 6],
             layout: hid::Layout::boot(endpoints[index].kind),
             report_len: 8,
+            halts: 0,
+            errors: 0,
+            reports: 0,
         };
     }
 
@@ -1654,6 +1736,10 @@ fn scan_root_ports() {
 
             match reset_port(controller, local) {
                 Some(low_speed) => {
+                    // USB 2.0 требует паузу восстановления после reset
+                    // (TRSTRCY, ~10 мс) до первых control-передач.
+                    delay_millis(20);
+
                     if enumerate(controller, slot, low_speed, NO_HUB, local as u8)
                         .is_none()
                     {
@@ -1793,8 +1879,10 @@ fn poll_interface(device: usize, interface: usize) {
     if head & 1 != 0 {
         // Контроллер остановил ED из-за ошибки. Сбрасываем halt endpoint'а.
         unsafe {
+            DEVICES[device].interfaces[interface].halts =
+                DEVICES[device].interfaces[interface].halts.wrapping_add(1);
             let info = DEVICES[device];
-            clear_halt(&info, info.interfaces[interface].endpoint);
+            clear_halt(&info, 0x80 | info.interfaces[interface].endpoint);
             DEVICES[device].interfaces[interface].toggle = false;
             let info = DEVICES[device];
             arm_interface(resource, &info, &info.interfaces[interface]);
@@ -1813,6 +1901,8 @@ fn poll_interface(device: usize, interface: usize) {
 
     if !td_complete(td) || td_condition(td) != 0 {
         unsafe {
+            DEVICES[device].interfaces[interface].errors =
+                DEVICES[device].interfaces[interface].errors.wrapping_add(1);
             DEVICES[device].interfaces[interface].toggle = false;
             let info = DEVICES[device];
             arm_interface(resource, &info, &info.interfaces[interface]);
@@ -1840,6 +1930,7 @@ fn poll_interface(device: usize, interface: usize) {
 
         unsafe {
             let hid = &mut DEVICES[device].interfaces[interface];
+            hid.reports = hid.reports.wrapping_add(1);
 
             match hid.kind {
                 Kind::Keyboard => hid::keyboard_report_layout(
@@ -1892,7 +1983,7 @@ pub fn poll() {
 
     if timer::expired(unsafe { NEXT_SCAN }) {
         unsafe {
-            NEXT_SCAN = timer::deadline_millis(100);
+            NEXT_SCAN = timer::deadline_millis(250);
         }
 
         scan_ports();
@@ -2105,6 +2196,18 @@ fn push_interface(
             Kind::Mouse => push_bytes(out, len, b"mouse"),
             _ => push_bytes(out, len, b"hid"),
         }
+
+        let hid = &device.interfaces[interface];
+
+        if hid.halts != 0 || hid.errors != 0 {
+            push_bytes(out, len, b"(h");
+            push_decimal(out, len, hid.halts as usize);
+            push_bytes(out, len, b" e");
+            push_decimal(out, len, hid.errors as usize);
+            push_bytes(out, len, b" r");
+            push_decimal(out, len, hid.reports as usize);
+            push_bytes(out, len, b")");
+        }
     }
 }
 
@@ -2127,6 +2230,35 @@ pub fn print_info(start_row: usize) -> usize {
         crate::vga::print_at(row, 0, &header[..len]);
         row += 1;
 
+        let mut regs = [b' '; 80];
+        let mut regs_len = 0usize;
+        push_bytes(&mut regs, &mut regs_len, b"  rhdesc ");
+        push_hex(
+            &mut regs,
+            &mut regs_len,
+            unsafe { read_reg(controller, HC_RH_DESCRIPTOR_A) },
+        );
+        push_bytes(&mut regs, &mut regs_len, b" rhstatus ");
+        push_hex(
+            &mut regs,
+            &mut regs_len,
+            unsafe { read_reg(controller, HC_RH_STATUS) },
+        );
+        push_bytes(&mut regs, &mut regs_len, b" control ");
+        push_hex(
+            &mut regs,
+            &mut regs_len,
+            unsafe { read_reg(controller, HC_CONTROL) },
+        );
+        push_bytes(&mut regs, &mut regs_len, b" pm ");
+        let addr = unsafe { PCI_ADDRS[controller] };
+        match pci::power_state(addr.0, addr.1, addr.2) {
+            Some(state) => push_decimal(&mut regs, &mut regs_len, state as usize),
+            None => push_bytes(&mut regs, &mut regs_len, b"none"),
+        }
+        crate::vga::print_at(row, 0, &regs[..regs_len]);
+        row += 1;
+
         let ports = unsafe { PORTS[controller] };
 
         for local in 0..ports {
@@ -2145,7 +2277,9 @@ pub fn print_info(start_row: usize) -> usize {
                     push_bytes(&mut line, &mut len, b", address ");
                     push_decimal(&mut line, &mut len, info.address as usize);
                 }
-                None => push_bytes(&mut line, &mut len, b"empty"),
+                None => {
+                    push_bytes(&mut line, &mut len, b"empty");
+                }
             }
 
             push_bytes(&mut line, &mut len, b" status ");

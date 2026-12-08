@@ -108,6 +108,8 @@ pub fn run(argument: &[u8], row: usize) -> usize {
         b"remove" => modifying(rest, &mut printer, remove_command),
         b"update" => modifying(rest, &mut printer, update_command),
         b"upgrade" => modifying(rest, &mut printer, upgrade_command),
+        b"switch-release" => modifying(rest, &mut printer, switch_release_command),
+        b"mvarch" => modifying(rest, &mut printer, mvarch_command),
         _ => Err(b"unknown command (try: pfpak)" as store::Error),
     };
 
@@ -143,6 +145,102 @@ fn print_usage(printer: &mut Printer) {
     printer.line(b"  elev pfpak remove <package>");
     printer.line(b"  elev pfpak update");
     printer.line(b"  elev pfpak upgrade <package> | all");
+    printer.line(b"  elev pfpak switch-release <release>");
+    printer.line(b"  elev pfpak mvarch amd64|i386|aarch64");
+}
+
+/// Переключает релиз во всех записях `/etc/pfpak/repo.list`.
+fn switch_release_command(
+    argument: &[u8],
+    printer: &mut Printer,
+) -> Result<(), store::Error> {
+    let release = trim(argument);
+    let release = repo::strip_release_prefix(release);
+
+    if release.is_empty() || !repo::valid_release(release) {
+        return Err(b"usage: elev pfpak switch-release <release>");
+    }
+
+    let filesystem = store::mount_readwrite()?;
+    let mut data = [0u8; 8192];
+    let length = store::read_file(&filesystem, REPO_LIST, &mut data)
+        .map_err(|_| b"cannot read /etc/pfpak/repo.list" as store::Error)?;
+    let mut output = [0u8; 16384];
+    let (out_length, changed) = repo::rewrite_release(&data[..length], &mut output, release)?;
+
+    if changed == 0 {
+        return Err(b"no repositories in /etc/pfpak/repo.list");
+    }
+
+    store::write_file(&filesystem, REPO_LIST, &output[..out_length])?;
+    clear_index_cache(&filesystem);
+    printer.field(b"release", release);
+    Ok(())
+}
+
+/// Удаляет кэш INDEX после смены релиза или архитектуры.
+///
+/// Иначе `pfpak install/upgrade` может использовать список пакетов от
+/// предыдущего канала.
+fn clear_index_cache(filesystem: &Ext4<'_, AtaDevice>) {
+    if !store::is_directory(filesystem, CACHE_DIR) {
+        return;
+    }
+
+    // Кэш лежит в /etc/pfpak/Cache/repo-<n>/INDEX.
+    for index in 0..8 {
+        let mut path = [0u8; 512];
+
+        if let Some(length) = cache_index_path(index, &mut path) {
+            let _ = store::remove_file(filesystem, &path[..length]);
+        }
+
+        let mut directory = [0u8; 512];
+        let mut length = 0usize;
+
+        if append(&mut directory, &mut length, CACHE_DIR).is_some()
+            && append(&mut directory, &mut length, b"/repo-").is_some()
+        {
+            push_dec(&mut directory, &mut length, index + 1);
+            let _ = store::remove_directory(filesystem, &directory[..length]);
+        }
+    }
+}
+
+/// Выбирает архитектуру для релизов нового образца.
+///
+/// Arch хранится в `/etc/pfpak/arch`; записи `RELEASE:fatcat`
+/// автоматически переводятся на `archupd`, иначе архитектура не влияла
+/// бы на старую раскладку.
+fn mvarch_command(argument: &[u8], printer: &mut Printer) -> Result<(), store::Error> {
+    let Some(arch) = repo::canonical_arch(argument) else {
+        return Err(b"usage: elev pfpak mvarch amd64|i386|aarch64");
+    };
+
+    let filesystem = store::mount_readwrite()?;
+    let mut data = [0u8; 16];
+    data[..arch.len()].copy_from_slice(arch);
+    data[arch.len()] = b'\n';
+    store::write_file(&filesystem, repo::ARCH_PATH, &data[..arch.len() + 1])?;
+    clear_index_cache(&filesystem);
+    printer.field(b"architecture", arch);
+
+    let mut data = [0u8; 8192];
+
+    if let Ok(length) = store::read_file(&filesystem, REPO_LIST, &mut data) {
+        let mut output = [0u8; 16384];
+
+        if let Ok((out_length, changed)) =
+            repo::rewrite_legacy_release(&data[..length], &mut output, b"archupd")
+        {
+            if changed > 0 {
+                store::write_file(&filesystem, REPO_LIST, &output[..out_length])?;
+                printer.field(b"release", b"archupd");
+            }
+        }
+    }
+
+    Ok(())
 }
 
 fn list(printer: &mut Printer) -> Result<(), store::Error> {
@@ -980,8 +1078,10 @@ fn load_repos() -> Result<([repo::Repo; 8], usize), store::Error> {
 
     let length = store::read_file(&filesystem, REPO_LIST, buffer)
         .map_err(|_| b"cannot read /etc/pfpak/repo.list" as store::Error)?;
+    let mut arch = [0u8; 16];
+    let arch_length = store::read_file(&filesystem, repo::ARCH_PATH, &mut arch).unwrap_or(0);
     let mut repos = [repo::Repo::EMPTY; 8];
-    let count = repo::parse(&buffer[..length], &mut repos);
+    let count = repo::parse(&buffer[..length], &arch[..arch_length], &mut repos);
     arena::release(mark);
 
     if count == 0 {

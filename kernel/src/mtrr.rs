@@ -13,6 +13,12 @@
 //! Всё делается консервативно: если подходящего свободного MTRR нет
 //! или BIOS занял область несовместимым типом, настройка пропускается.
 //! Ошибка настройки не должна мешать загрузке.
+//!
+//! BIOS нередко помечает как UC всю графическую апертуру (на Apple с
+//! NVIDIA это диапазон в 1 ГиБ). Перевести его целиком в WC нельзя: там
+//! же лежат регистры видеокарты. Поэтому такой диапазон разрезается на
+//! выровненные по степени двойки куски вокруг framebuffer, а сам
+//! framebuffer получает отдельный WC range.
 
 use core::arch::asm;
 
@@ -48,6 +54,10 @@ static mut STATE: State = State {
     base: 0,
     size: 0,
 };
+
+/// Диапазон framebuffer из Multiboot (для диагностики и `x86`-команды).
+static mut REQUESTED: (u64, u64) = (0, 0);
+
 
 unsafe fn rdmsr(msr: u32) -> u64 {
     let low: u32;
@@ -145,11 +155,173 @@ fn overlaps(a_base: u64, a_size: u64, b_base: u64, b_size: u64) -> bool {
     a_base < b_base + b_size && b_base < a_base + a_size
 }
 
+/// Разбивает `[start, end)` на куски, каждый из которых выровнен по
+/// своему размеру и является степенью двойки — только так их можно
+/// записать в variable MTRR.
+fn emit_chunks(
+    mut start: u64,
+    end: u64,
+    out: &mut [(u64, u64)],
+    len: &mut usize,
+) -> bool {
+    while start < end {
+        if *len >= out.len() {
+            return false;
+        }
+
+        let remaining = end - start;
+        let alignment = if start == 0 {
+            1u64 << 63
+        } else {
+            start & start.wrapping_neg()
+        };
+
+        // Наибольшая степень двойки, не превосходящая остатка, но не
+        // больше выравнивания начала.
+        let mut size = 1u64 << (63 - remaining.leading_zeros());
+
+        while size > alignment {
+            size >>= 1;
+        }
+
+        out[*len] = (start, size);
+        *len += 1;
+        start += size;
+    }
+
+    true
+}
+
+/// Пересекается ли диапазон с какой-либо записью, кроме `skip`.
+fn overlaps_other(
+    entries: &[(u64, u64)],
+    count: usize,
+    skip: usize,
+    base: u64,
+    size: u64,
+) -> bool {
+    for index in 0..count {
+        if index == skip {
+            continue;
+        }
+
+        let Some((other_base, other_size, _)) =
+            decode_range(entries[index].0, entries[index].1)
+        else {
+            continue;
+        };
+
+        if overlaps(other_base, other_size, base, size) {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Разрезает большой UC-диапазон BIOS вокруг framebuffer.
+///
+/// `index` — запись, покрывающая framebuffer. Вместо неё записываются
+/// UC-куски до и после framebuffer, а в освободившуюся (или свободную)
+/// запись кладётся WC для самого framebuffer. Если места не хватает,
+/// ничего не меняем и возвращаем `false`.
+fn carve_around(
+    entries: &[(u64, u64)],
+    count: usize,
+    index: usize,
+    base: u64,
+    range: u64,
+    wc_base: u64,
+    wc_size: u64,
+) -> bool {
+    let mut pieces = [(0u64, 0u64); 32];
+    let mut piece_count = 0usize;
+
+    if !emit_chunks(base, wc_base, &mut pieces, &mut piece_count)
+        || !emit_chunks(
+            wc_base + wc_size,
+            base + range,
+            &mut pieces,
+            &mut piece_count,
+        )
+    {
+        return false;
+    }
+
+    // Первым делом переиспользуем запись разрезаемого диапазона, затем
+    // любые свободные.
+    let mut slots = [0usize; 33];
+    let mut slot_count = 0usize;
+    slots[slot_count] = index;
+    slot_count += 1;
+
+    for slot in 0..count {
+        if slot == index || entries[slot].1 & MTRR_ENABLE != 0 {
+            continue;
+        }
+
+        if slot_count >= slots.len() {
+            break;
+        }
+
+        slots[slot_count] = slot;
+        slot_count += 1;
+    }
+
+    if slot_count < piece_count + 1 {
+        return false;
+    }
+
+    let address_bits = physical_address_bits();
+
+    unsafe {
+        // Сначала убираем перекрывающий диапазон, чтобы куски не
+        // пересекались с ним.
+        wrmsr(MTRR_PHYS_BASE + (index as u32) * 2 + 1, 0);
+        wbinvd();
+
+        for piece in 0..piece_count {
+            let slot = slots[piece];
+            let (start, size) = pieces[piece];
+
+            wrmsr(
+                MTRR_PHYS_BASE + (slot as u32) * 2,
+                start | TYPE_UC,
+            );
+            wrmsr(
+                MTRR_PHYS_BASE + (slot as u32) * 2 + 1,
+                mask_for(size, address_bits),
+            );
+        }
+
+        let slot = slots[piece_count];
+
+        wrmsr(
+            MTRR_PHYS_BASE + (slot as u32) * 2,
+            wc_base | TYPE_WC,
+        );
+        wrmsr(
+            MTRR_PHYS_BASE + (slot as u32) * 2 + 1,
+            mask_for(wc_size, address_bits),
+        );
+
+        wbinvd();
+    }
+
+    serialize();
+    set_state(wc_base, wc_size);
+    true
+}
+
 /// Включает write-combining для диапазона framebuffer.
 ///
 /// `address` и `size` берутся из Multiboot. Диапазон расширяется до
 /// степени двойки с выравниванием вниз, как того требует MTRR.
 pub fn init(address: u64, size: u64) -> bool {
+    unsafe {
+        REQUESTED = (address, size);
+    }
+
     if address == 0 || size == 0 || address > u32::MAX as u64 {
         return false;
     }
@@ -225,17 +397,17 @@ pub fn init(address: u64, size: u64) -> bool {
             continue;
         }
 
-        if kind == TYPE_UC || kind == TYPE_WT {
-            if kind == TYPE_UC
-                && containing.is_none()
+        if kind == TYPE_UC {
+            if containing.is_none()
                 && base <= wc_base
                 && base + range >= wc_end
-                && range <= MAX_WC_SIZE
             {
                 containing = Some((index, base, range, kind));
             } else {
                 conflict = true;
             }
+        } else if kind == TYPE_WT {
+            conflict = true;
         }
         // WB и WC совместимы: WC имеет приоритет над WB.
     }
@@ -271,9 +443,11 @@ pub fn init(address: u64, size: u64) -> bool {
     if let Some((index, base, range, _)) = containing {
         // BIOS часто помечает весь графический апертур как UC. Если
         // диапазон начинается с memory BAR видеокарты (или с самого
-        // framebuffer), он заведомо относится к видеопамяти и его можно
-        // перевести в WC целиком.
-        if base == wc_base || graphics_bar_start(base) {
+        // framebuffer) и не слишком велик, его можно перевести в WC
+        // целиком.
+        if (base == wc_base || graphics_bar_start(base))
+            && range <= MAX_WC_SIZE
+        {
             let value = (entries[index].0 & !0xff) | TYPE_WC;
 
             unsafe {
@@ -285,7 +459,54 @@ pub fn init(address: u64, size: u64) -> bool {
             return true;
         }
 
-        return false;
+        // Апертура вроде 1 ГиБ с регистрами видеокарты: вырезаем из неё
+        // только framebuffer, остальное оставляем некэшируемым.
+
+        // Если кусков слишком много для свободных MTRR, расширяем
+        // WC-диапазон (кратно степени двойки), пока он остаётся внутри
+        // той же апертуры и не задевает другие диапазоны. Это уменьшает
+        // число кусков и часто позволяет уложиться в лимит.
+        let mut plan_base = wc_base;
+        let mut plan_size = wc_size;
+
+        loop {
+            if carve_around(
+                &entries[..count],
+                count,
+                index,
+                base,
+                range,
+                plan_base,
+                plan_size,
+            ) {
+                return true;
+            }
+
+            let next_size = plan_size << 1;
+
+            if next_size > MAX_WC_SIZE {
+                return false;
+            }
+
+            let next_base = wc_base & !(next_size - 1);
+            let next_end = next_base + next_size;
+
+            if next_base < base
+                || next_end > base + range
+                || overlaps_other(
+                    &entries[..count],
+                    count,
+                    index,
+                    next_base,
+                    next_size,
+                )
+            {
+                return false;
+            }
+
+            plan_base = next_base;
+            plan_size = next_size;
+        }
     }
 
     // Все пересечения — WB (или их нет): добавляем отдельный WC range.
@@ -479,6 +700,20 @@ pub fn print_info(start_row: usize) -> usize {
         crate::vga::print_at(row, 0, &line[..len]);
         row += 1;
     }
+
+    let (requested_base, requested_size) = unsafe { REQUESTED };
+
+    if requested_base != 0 && requested_size != 0 {
+        len = 0;
+        push_bytes(&mut line, &mut len, b"FB: ");
+        push_hex(&mut line, &mut len, requested_base);
+        push_bytes(&mut line, &mut len, b" + ");
+        push_decimal(&mut line, &mut len, requested_size / 1024);
+        push_bytes(&mut line, &mut len, b" KiB");
+        crate::vga::print_at(row, 0, &line[..len]);
+        row += 1;
+    }
+
 
     let count = (cap & 0xff) as usize;
 

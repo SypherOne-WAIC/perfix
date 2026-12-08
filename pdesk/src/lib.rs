@@ -255,7 +255,7 @@ pub const BUTTON_RIGHT: u8 = 0x02;
 pub const BUTTON_MIDDLE: u8 = 0x04;
 
 /// Версия графической оболочки.
-pub const VERSION: &str = "0.3.8";
+pub const VERSION: &str = "0.3.9";
 
 /// Цвета рабочего стола и окон в формате 0x00RRGGBB.
 pub const DESKTOP_COLOR: u32 = 0x001b2b38;
