@@ -22,13 +22,13 @@ pub unsafe extern "C" fn perfix_audio_write(
         return 0;
     }
 
-    unsafe { syscall2(SYS_AUDIO, samples as u32, bytes) }
+    unsafe { syscall2(SYS_AUDIO, samples as usize, bytes as usize) as c_int }
 }
 
 /// Останавливает воспроизведение и очищает очередь.
 #[unsafe(no_mangle)]
 pub extern "C" fn perfix_audio_stop() {
     unsafe {
-        syscall2(SYS_AUDIO, 0, 0);
+        syscall2(SYS_AUDIO, 0, 0) as c_int;
     }
 }

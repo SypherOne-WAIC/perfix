@@ -673,6 +673,7 @@ messages! {
     TermElevUsage { en: "Usage: elev <command>", ru: "Использование: elev <команда>", be: "Выкарыстанне: elev <каманда>" },
     TermEditorUnsaved { en: "tedit: unsaved changes in the editor", ru: "tedit: в редакторе есть несохранённые изменения", be: "tedit: у рэдактары ёсць незахаваныя змены" },
     TermShutdownFailed { en: "shutdown: failed", ru: "выключение: ошибка", be: "выключэнне: памылка" },
+    Reboot { en: "Reboot", ru: "Перезагрузка", be: "Перазагрузка" },
     WallpaperOpenFirst { en: "Open an image before setting a wallpaper.", ru: "Сначала откройте изображение, чтобы поставить обои.", be: "Спачатку адкрыйце выяву, каб паставіць шпалеры." },
     WallpaperSaved { en: "Wallpaper saved.", ru: "Обои сохранены.", be: "Шпалеры захаваныя." },
     WallpaperSession { en: "Wallpaper set for this session only.", ru: "Обои применены только до перезагрузки.", be: "Шпалеры ўжытыя толькі да перазагрузкі." },

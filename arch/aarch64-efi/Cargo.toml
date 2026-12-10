@@ -1,0 +1,11 @@
+[package]
+name = "perfix-aarch64-efi"
+version = "0.4.0"
+edition = "2024"
+
+[[bin]]
+name = "perfix-aarch64-efi"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 2

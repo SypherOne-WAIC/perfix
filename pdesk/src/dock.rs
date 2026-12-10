@@ -14,7 +14,7 @@ use crate::{App, Platform, PROMPT_COLOR, TEXT_COLOR};
 pub const APP_COUNT: usize = App::ALL.len();
 
 /// Сколько пунктов в меню: все видимые приложения, выключение и выход.
-pub const MENU_EXTRA: usize = 2;
+pub const MENU_EXTRA: usize = 3;
 
 /// Размер иконки в доке.
 pub const ICON_SIZE: i32 = 48;
@@ -660,6 +660,8 @@ pub fn menu_label<'a>(index: usize, builtin: usize, registry: &'a Registry) -> &
 
     if index == apps {
         tr(Text::Shutdown)
+    } else if index == apps + 1 {
+        tr(Text::Reboot)
     } else {
         tr(Text::ExitToShell)
     }

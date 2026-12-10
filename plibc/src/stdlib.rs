@@ -11,7 +11,7 @@ use crate::syscall::{syscall1, SYS_EXIT};
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn exit(code: c_int) -> ! {
     unsafe {
-        syscall1(SYS_EXIT, code as u32);
+        syscall1(SYS_EXIT, code as usize);
     }
 
     loop {

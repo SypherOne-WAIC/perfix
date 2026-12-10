@@ -42,6 +42,20 @@ pub(crate) struct DeviceInfo {
     pub low_speed: bool,
 }
 
+impl DeviceInfo {
+    /// Код типа устройства для диагностики: 0 none, 1 keyboard, 2 mouse,
+    /// 3 wifi, 4 unsupported.
+    pub fn kind_code(&self) -> u8 {
+        match self.kind {
+            device::Kind::None => 0,
+            device::Kind::Keyboard => 1,
+            device::Kind::Mouse => 2,
+            device::Kind::Wifi => 3,
+            device::Kind::Unsupported => 4,
+        }
+    }
+}
+
 /// Очередь скан-кодов клавиатуры. Байты хранятся в формате PS/2
 /// (с префиксом 0xE0 для расширенных клавиш), чтобы не дублировать
 /// разбор раскладок и модификаторов.
@@ -193,6 +207,11 @@ pub fn mouse_total() -> usize {
 /// Число скан-кодов, полученных от USB-клавиатуры.
 pub fn key_total() -> usize {
     unsafe { KEY_TOTAL }
+}
+
+/// Диагностика HID-интерфейсов OHCI (счётчики отчётов).
+pub fn debug_interfaces(start_row: usize) -> usize {
+    ohci::debug_interfaces(start_row)
 }
 
 /// Печатает состояние USB-контроллеров и портов.

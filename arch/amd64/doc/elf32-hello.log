@@ -1,0 +1,32 @@
+
+Perfix 0.4.0-dev (x86_64, 64-bit)
+long mode: enabled, identity map: 0..4 GiB
+multiboot2 info: 0x100120, kernel end: 0x80a020
+memory: 255 MiB usable, 7 regions, arena at 0x9b2cb0
+bootloader: GRUB 2.16
+RAM: 261631 KiB, modules: 3
+framebuffer: 1024x768x32 @ 0xfd000000, pitch 4096
+idt: ready, tsc: 3302232983 Hz
+pci: 6 devices
+audio: 0 (48000 Hz)
+usb: 0 controllers, 0 keys, 0 mice
+net: e1000 (link)
+block: 1 devices
+disk: selected device 0, LBA 2048, 120000 sectors
+
+Welcome to Perfix Shell!
+To see the list of commands, write help.
+To change the keyboard layout to russian, press Alt+Shift.
+perfix[EN] /> exec /apps/hello/Hello.elf==========================================
+   QnQ 2.1 на Perfix ? console application 
+==========================================
+Привет! Это программа на QnQ.
+Она скомпилирована в статический i686 ELF
+и работает поверх plibc и системных вызовов Perfix.
+------------------------------------------
+Ни одной строки C для этого приложения
+руками не написано ? только QnQ и perfix/build.py.
+
+Program finished, exit code:
+0
+perfix[EN] /> 

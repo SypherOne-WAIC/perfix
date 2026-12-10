@@ -21,9 +21,49 @@ fn main() {
     let object = out.join("minimp3.o");
     let archive = out.join("libminimp3.a");
     let compiler = env::var("CC").unwrap_or_else(|_| "gcc".to_string());
+    let target = env::var("TARGET").unwrap_or_default();
 
-    let status = Command::new(&compiler)
-        .args([
+    // amd64-порт собирает тот же C-файл под x86-64. ABI x86-64 требует
+    // SSE для возврата float, поэтому SSE2 включён, а ядро настраивает
+    // CR4.OSFXSR перед вызовом kernel_main.
+    let compiler = if target.starts_with("aarch64") {
+        "aarch64-linux-gnu-gcc".to_string()
+    } else {
+        compiler
+    };
+
+    let mut flags: Vec<&str> = if target.starts_with("aarch64") {
+        vec![
+            "-O2",
+            "-ffreestanding",
+            "-fno-builtin",
+            "-fno-stack-protector",
+            "-fno-pic",
+            "-fno-pie",
+            "-fno-tree-loop-distribute-patterns",
+            "-fno-asynchronous-unwind-tables",
+            "-fno-unwind-tables",
+        ]
+    } else if target.starts_with("x86_64") {
+        vec![
+            "-m64",
+            "-march=x86-64",
+            "-O2",
+            "-ffreestanding",
+            "-fno-builtin",
+            "-fno-stack-protector",
+            "-fno-pic",
+            "-fno-pie",
+            "-fno-tree-loop-distribute-patterns",
+            "-fno-asynchronous-unwind-tables",
+            "-fno-unwind-tables",
+            // amd64 гарантирует SSE2; ядро включает OSFXSR при загрузке.
+            "-msse2",
+            "-mno-red-zone",
+            "-mcmodel=kernel",
+        ]
+    } else {
+        vec![
             "-m32",
             "-march=i686",
             "-O2",
@@ -37,15 +77,22 @@ fn main() {
             "-fno-unwind-tables",
             "-mno-sse",
             "-mno-mmx",
-            "-I",
-            "c/include",
-            "-I",
-            "c",
-            "-c",
-            "c/mp3.c",
-            "-o",
-            object.to_str().expect("utf-8 OUT_DIR"),
-        ])
+        ]
+    };
+
+    flags.extend_from_slice(&[
+        "-I",
+        "c/include",
+        "-I",
+        "c",
+        "-c",
+        "c/mp3.c",
+        "-o",
+    ]);
+
+    let status = Command::new(&compiler)
+        .args(&flags)
+        .arg(object.to_str().expect("utf-8 OUT_DIR"))
         .status()
         .unwrap_or_else(|error| panic!("failed to run {compiler}: {error}"));
 

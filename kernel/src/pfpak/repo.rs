@@ -24,6 +24,9 @@ const ARCH_MAX: usize = 8;
 /// Файл с выбранной архитектурой для релизов нового образца.
 pub const ARCH_PATH: &[u8] = b"/etc/pfpak/arch";
 /// Архитектура по умолчанию: текущие сборки Perfix — i686.
+#[cfg(target_arch = "x86_64")]
+pub const DEFAULT_ARCH: &[u8] = b"amd64";
+#[cfg(not(target_arch = "x86_64"))]
 pub const DEFAULT_ARCH: &[u8] = b"i386";
 
 #[derive(Clone, Copy)]

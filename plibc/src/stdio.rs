@@ -18,9 +18,9 @@ pub unsafe fn write_fd(fd: i32, bytes: &[u8]) {
     unsafe {
         syscall3(
             SYS_WRITE,
-            fd as u32,
-            bytes.as_ptr() as u32,
-            bytes.len() as u32,
+            fd as usize,
+            bytes.as_ptr() as usize,
+            bytes.len() as usize,
         );
     }
 }

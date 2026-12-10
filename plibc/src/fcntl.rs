@@ -3,7 +3,7 @@
 use core::ffi::{c_char, c_int};
 
 use crate::errno::{fail, EBADF, EIO};
-use crate::syscall::{syscall3, SYS_OPEN};
+use crate::syscall::open_call;
 
 pub const O_RDONLY: c_int = 0o0;
 pub const O_WRONLY: c_int = 0o1;
@@ -27,12 +27,12 @@ pub unsafe extern "C" fn open(
     };
 
     let result = unsafe {
-        syscall3(SYS_OPEN, path as u32, flags as u32, mode as u32)
+        open_call(path as usize, flags as usize, mode as usize)
     };
 
     if result < 0 {
         return fail(if path.is_null() { EBADF } else { EIO });
     }
 
-    result
+    result as c_int
 }

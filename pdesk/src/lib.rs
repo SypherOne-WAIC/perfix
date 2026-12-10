@@ -255,7 +255,7 @@ pub const BUTTON_RIGHT: u8 = 0x02;
 pub const BUTTON_MIDDLE: u8 = 0x04;
 
 /// Версия графической оболочки.
-pub const VERSION: &str = "0.3.9";
+pub const VERSION: &str = "0.4.0";
 
 /// Цвета рабочего стола и окон в формате 0x00RRGGBB.
 pub const DESKTOP_COLOR: u32 = 0x001b2b38;
@@ -585,6 +585,11 @@ pub trait Platform {
     ///
     /// Возвращает `false`, если выключить питание не удалось.
     fn shutdown(&mut self) -> bool;
+
+    /// Перезагружает машину. `false` — перезагрузка недоступна.
+    fn reboot(&mut self) -> bool {
+        false
+    }
 
     /// Записывает текущие время и дату для часов в доке.
     ///
@@ -2546,6 +2551,8 @@ impl Desktop {
                         if !platform.shutdown() {
                             self.terminal.push_line(locale::tr(locale::Text::TermShutdownFailed));
                         }
+                    } else if index == self.dock.menu_apps + 1 {
+                        let _ = platform.reboot();
                     } else {
                         // Exit to shell: выйти из pdesk в консольную оболочку.
                         self.quit_requested = true;

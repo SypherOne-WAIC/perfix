@@ -200,6 +200,9 @@ struct HidInterface {
     halts: u32,
     errors: u32,
     reports: u32,
+    /// Последний полученный отчёт (для диагностики клавиатуры).
+    last_report: [u8; 8],
+    last_report_len: u8,
 }
 
 impl HidInterface {
@@ -216,6 +219,8 @@ impl HidInterface {
         halts: 0,
         errors: 0,
         reports: 0,
+        last_report: [0; 8],
+        last_report_len: 0,
     };
 }
 
@@ -1509,6 +1514,8 @@ fn enumerate(
             halts: 0,
             errors: 0,
             reports: 0,
+            last_report: [0; 8],
+            last_report_len: 0,
         };
     }
 
@@ -1933,12 +1940,18 @@ fn poll_interface(device: usize, interface: usize) {
             hid.reports = hid.reports.wrapping_add(1);
 
             match hid.kind {
-                Kind::Keyboard => hid::keyboard_report_layout(
+                Kind::Keyboard => {
+                    let copy_len = length.min(8);
+                    hid.last_report[..copy_len]
+                        .copy_from_slice(&report[..copy_len]);
+                    hid.last_report_len = copy_len as u8;
+                    hid::keyboard_report_layout(
                     &mut hid.previous_modifiers,
                     &mut hid.previous_keys,
                     &report[..length],
                     &hid.layout,
-                ),
+                    )
+                }
                 Kind::Mouse => {
                     hid::mouse_report_layout(&report[..length], &hid.layout)
                 }
@@ -2212,6 +2225,70 @@ fn push_interface(
 }
 
 /// Печатает состояние контроллеров, портов и устройств.
+/// Диагностика HID-интерфейсов: счётчики отчётов/ошибок/halt.
+pub fn debug_interfaces(start_row: usize) -> usize {
+    let mut row = start_row;
+
+    for device in 0..MAX_DEVICES {
+        let info = unsafe { DEVICES[device] };
+
+        if !info.present || info.interface_count == 0 {
+            continue;
+        }
+
+        for interface in 0..info.interface_count as usize {
+            let hid = info.interfaces[interface];
+            let mut line = [b' '; 80];
+            let mut len = 0usize;
+
+            push_bytes(&mut line, &mut len, b"if addr ");
+            push_decimal(&mut line, &mut len, info.address as usize);
+            push_bytes(&mut line, &mut len, b" #");
+            push_decimal(&mut line, &mut len, hid.interface as usize);
+            push_bytes(&mut line, &mut len, b" kind ");
+            push_decimal(&mut line, &mut len, match hid.kind {
+                Kind::Keyboard => 1,
+                Kind::Mouse => 2,
+                _ => 0,
+            });
+            push_bytes(&mut line, &mut len, b" ep ");
+            push_hex8(&mut line, &mut len, hid.endpoint);
+            push_bytes(&mut line, &mut len, b" len ");
+            push_decimal(&mut line, &mut len, hid.report_len);
+            push_bytes(&mut line, &mut len, b" reports ");
+            push_decimal(&mut line, &mut len, hid.reports as usize);
+            push_bytes(&mut line, &mut len, b" errors ");
+            push_decimal(&mut line, &mut len, hid.errors as usize);
+            push_bytes(&mut line, &mut len, b" halts ");
+            push_decimal(&mut line, &mut len, hid.halts as usize);
+            crate::vga::print_at(row, 0, &line[..len]);
+            row += 1;
+
+            let mut detail = [b' '; 80];
+            let mut detail_len = 0usize;
+            push_bytes(&mut detail, &mut detail_len, b"  bits ");
+            push_decimal(&mut detail, &mut detail_len, hid.layout.report_bits as usize);
+            push_bytes(&mut detail, &mut detail_len, b" id ");
+            push_decimal(&mut detail, &mut detail_len, hid.layout.report_id as usize);
+            push_bytes(&mut detail, &mut detail_len, b" kb ");
+            push_decimal(&mut detail, &mut detail_len, hid.layout.keys_bit as usize);
+            push_bytes(&mut detail, &mut detail_len, b" kc ");
+            push_decimal(&mut detail, &mut detail_len, hid.layout.keys_count as usize);
+            push_bytes(&mut detail, &mut detail_len, b" mb ");
+            push_decimal(&mut detail, &mut detail_len, hid.layout.modifiers_bit as usize);
+            push_bytes(&mut detail, &mut detail_len, b" raw ");
+            for index in 0..hid.last_report_len as usize {
+                push_hex8(&mut detail, &mut detail_len, hid.last_report[index]);
+            }
+
+            crate::vga::print_at(row, 0, &detail[..detail_len]);
+            row += 1;
+        }
+    }
+
+    row - start_row
+}
+
 pub fn print_info(start_row: usize) -> usize {
     let mut row = start_row;
 

@@ -20,7 +20,7 @@ pub unsafe extern "C" fn read(
     count: usize,
 ) -> isize {
     let result = unsafe {
-        syscall3(SYS_READ, fd as u32, buffer as u32, count as u32)
+        syscall3(SYS_READ, fd as usize, buffer as usize, count as usize)
     };
 
     if result < 0 {
@@ -39,7 +39,7 @@ pub unsafe extern "C" fn write(
     count: usize,
 ) -> isize {
     let result = unsafe {
-        syscall3(SYS_WRITE, fd as u32, buffer as u32, count as u32)
+        syscall3(SYS_WRITE, fd as usize, buffer as usize, count as usize)
     };
 
     if result < 0 {
@@ -53,7 +53,7 @@ pub unsafe extern "C" fn write(
 /// Закрывает дескриптор.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn close(fd: c_int) -> c_int {
-    let result = unsafe { syscall3(SYS_CLOSE, fd as u32, 0, 0) };
+    let result = unsafe { syscall3(SYS_CLOSE, fd as usize, 0, 0) };
 
     if result < 0 {
         return fail(EBADF);
@@ -70,7 +70,7 @@ pub unsafe extern "C" fn lseek(
     whence: c_int,
 ) -> c_long {
     let result = unsafe {
-        syscall3(SYS_LSEEK, fd as u32, offset as u32, whence as u32)
+        syscall3(SYS_LSEEK, fd as usize, offset as usize, whence as usize)
     };
 
     if result < 0 {
@@ -84,6 +84,35 @@ pub unsafe extern "C" fn lseek(
 ///
 /// Вызывается из C-части plibc: так `struct timeval` остаётся
 /// определённой в `time.h`, а с ядром общается только эта функция.
+#[cfg(target_arch = "aarch64")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __plibc_gettimeofday(
+    seconds: *mut u64,
+    micros: *mut u64,
+) -> c_int {
+    if seconds.is_null() || micros.is_null() {
+        return fail(crate::errno::EINVAL);
+    }
+
+    let mut sec = 0u64;
+    let mut usec = 0u64;
+    let result = unsafe {
+        syscall2(SYS_GETTIMEOFDAY, &mut sec as *mut u64 as usize, &mut usec as *mut u64 as usize)
+    };
+
+    if result < 0 {
+        return fail(EIO);
+    }
+
+    unsafe {
+        seconds.write(sec);
+        micros.write(usec);
+    }
+
+    0
+}
+
+#[cfg(not(target_arch = "aarch64"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __plibc_gettimeofday(
     seconds: *mut u32,
@@ -94,7 +123,7 @@ pub unsafe extern "C" fn __plibc_gettimeofday(
     }
 
     let result = unsafe {
-        syscall2(SYS_GETTIMEOFDAY, seconds as u32, micros as u32)
+        syscall2(SYS_GETTIMEOFDAY, seconds as usize, micros as usize)
     };
 
     if result < 0 {

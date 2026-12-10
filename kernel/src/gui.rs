@@ -345,6 +345,10 @@ impl pdesk::Platform for KernelPlatform {
         crate::power::shutdown()
     }
 
+    fn reboot(&mut self) -> bool {
+        crate::power::reboot();
+    }
+
     fn ticks(&mut self) -> u64 {
         crate::timer::ticks()
     }

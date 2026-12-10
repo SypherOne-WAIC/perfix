@@ -699,9 +699,13 @@ pub fn run(name: &[u8]) -> Result<Outcome, FsError> {
 }
 
 fn pause() {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     unsafe {
         core::arch::asm!("pause", options(nomem, nostack, preserves_flags));
     }
+
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    core::hint::spin_loop();
 }
 
 fn record_insert(

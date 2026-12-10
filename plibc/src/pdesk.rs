@@ -66,7 +66,7 @@ pub const PDESK_PIXELS_RGB888: u32 = 2;
 pub const PDESK_PIXELS_XRGB8888: u32 = 3;
 
 fn call(mut value: Call) -> c_int {
-    unsafe { syscall1(SYS_PDESK, &mut value as *mut Call as u32) }
+    unsafe { syscall1(SYS_PDESK, &mut value as *mut Call as usize) as c_int }
 }
 
 fn empty(op: u32) -> Call {

@@ -1547,6 +1547,7 @@ pub fn execute(input: &[u8], row: &mut usize) {
         vga::print_at(output_row + 21, 0, b"cdpart <a1|n> - select partition");
         vga::print_at(output_row + 22, 0, b"fetch     - system information");
         vga::print_at(output_row + 23, 0, b"halt      - turn off the computer");
+        vga::print_at(output_row + 24, 0, b"reboot    - restart the computer");
         vga::print_at(output_row + 24, 0, b"calc      - simple calculator");
         vga::print_at(output_row + 25, 0, b"cp <src> <dst> - copy file");
         vga::print_at(output_row + 26, 0, b"mv <src> <dst> - move file");
@@ -1556,7 +1557,7 @@ pub fn execute(input: &[u8], row: &mut usize) {
         vga::print_at(output_row + 30, 0, b"time [sync [host]] - set clock via SNTP");
         vga::print_at(output_row + 31, 0, b"mkfs.ext4 <n> - format partition as ext4");
         vga::print_at(output_row + 32, 0, b"elev <cmd> - run one command as superuser");
-        vga::print_at(output_row + 33, 0, b"exec <file> - run a static i386 ELF program");
+        vga::print_at(output_row + 33, 0, b"exec <file> - run a static ELF program");
         vga::print_at(output_row + 34, 0, b"lspci     - list PCI devices");
         vga::print_at(output_row + 35, 0, b"net       - network interface info");
         vga::print_at(output_row + 36, 0, b"ping <ip> - send ICMP echo requests");
@@ -2174,6 +2175,9 @@ entries += 1;
         if !power::shutdown() {
             power::halt();
         }
+    } else if input == b"reboot" {
+        vga::print_at(output_row, 0, b"Rebooting...");
+        power::reboot();
     } else if let Some(argument) = command_arg(input, b"calc") {
         let arg = argument;
         let mut i = 0;

@@ -19,6 +19,41 @@ const MAX_TARGETS: usize = 8;
 ///
 /// `gfxpayload` задаётся после `multiboot`: при разборе заголовка GRUB
 /// перезаписывает его значением из Multiboot-заголовка.
+#[cfg(target_arch = "x86_64")]
+const INSTALLED_GRUB_CONFIG: &[u8] = b"\
+set timeout=3
+set default=0
+
+menuentry \"Perfix amd64\" {
+    search --no-floppy --file --set=root /perfix.elf
+    multiboot2 /perfix.elf
+    set gfxpayload=1024x768x32,1024x768x24,800x600x32
+    boot
+}
+
+menuentry \"Perfix amd64 (1920x1080)\" {
+    search --no-floppy --file --set=root /perfix.elf
+    multiboot2 /perfix.elf
+    set gfxpayload=1920x1080x32
+    boot
+}
+
+menuentry \"Perfix amd64 (800x600)\" {
+    search --no-floppy --file --set=root /perfix.elf
+    multiboot2 /perfix.elf
+    set gfxpayload=800x600x32,800x600x24,800x600x16
+    boot
+}
+
+menuentry \"Perfix amd64 (VGA text mode)\" {
+    search --no-floppy --file --set=root /perfix.elf
+    multiboot2 /perfix.elf
+    set gfxpayload=text
+    boot
+}
+";
+
+#[cfg(not(target_arch = "x86_64"))]
 const INSTALLED_GRUB_CONFIG: &[u8] = b"\
 set timeout=3
 set default=0
@@ -72,6 +107,12 @@ menuentry \"Perfix (VGA text mode)\" {
     boot
 }
 ";
+
+/// Имя установленного ядра.
+#[cfg(target_arch = "x86_64")]
+pub const KERNEL_PATH: &[u8] = b"/perfix.elf";
+#[cfg(not(target_arch = "x86_64"))]
+pub const KERNEL_PATH: &[u8] = b"/perfix.elf";
 
 /// Начальный LBA для `core.img` (сразу после MBR).
 const CORE_IMAGE_LBA: u32 = 1;
@@ -183,12 +224,18 @@ const SUCCESS_MARKER: &[u8] = b"/etc/InstallSuccess";
 const SUCCESS_TEXT: &[u8] = b"Perfix installation completed\n";
 /// Список репозиториев pfpak, создаваемый на установленной системе.
 const REPO_LIST_PATH: &[u8] = b"/etc/pfpak/repo.list";
+/// Архитектура pfpak на установленной системе.
+const REPO_ARCH_PATH: &[u8] = b"/etc/pfpak/arch";
+#[cfg(target_arch = "x86_64")]
+const REPO_ARCH_CONTENT: &[u8] = b"amd64\n";
+#[cfg(not(target_arch = "x86_64"))]
+const REPO_ARCH_CONTENT: &[u8] = b"i386\n";
 /// Репозиторий pfpak по умолчанию.
 ///
 /// GitHub отдаёт содержимое репозитория по адресу `/tree/<ветка>/<путь>`;
 /// pfpak распознаёт такую форму и сам переводит её в raw-адрес.
 const REPO_LIST_CONTENT: &[u8] =
-    b"https://raw.githubusercontent.com/Densikasrv/pfpak-repo/tree/main/pfpak RELEASE:fatcat\n";
+    b"https://raw.githubusercontent.com/Densikasrv/pfpak-repo/tree/main/pfpak RELEASE:archupd\n";
 /// Обычный PEM-набор корневых сертификатов для программ на диске.
 const CA_BUNDLE_PATH: &[u8] = b"/etc/ssl/certs/ca-certificates.crt";
 /// Каталог установленного пакета perfix.
@@ -200,8 +247,19 @@ const PERFIX_MANIFEST_PATH: &[u8] = b"/etc/pfpak/InstalledPaks/perfix/MANIFEST";
 /// Благодаря этой записи `pfpak list` на свежеустановленной системе сразу
 /// показывает perfix, а `pfpak info perfix` — версию, мейнтейнера и файл
 /// `/perfix.elf`. Версия должна совпадать с версией собираемого образа.
+#[cfg(target_arch = "x86_64")]
 const PERFIX_MANIFEST: &[u8] = b"name: perfix\n\
-version: 0.3.9\n\
+version: 0.4.0\n\
+maintainer: Densikasrv\n\
+description: Perfix operating system kernel and boot files\n\
+size: 0\n\
+depends:\n\
+files:\n\
+/perfix.elf\n";
+
+#[cfg(not(target_arch = "x86_64"))]
+const PERFIX_MANIFEST: &[u8] = b"name: perfix\n\
+version: 0.4.0\n\
 maintainer: Densikasrv\n\
 description: Perfix operating system kernel and boot files\n\
 size: 0\n\
@@ -691,7 +749,7 @@ pub fn install_with_format(
     .map_err(|_| InstallError::MountFailed)?;
 
     filesystem
-        .write_file_path(b"/perfix.elf", kernel)
+        .write_file_path(KERNEL_PATH, kernel)
         .map_err(|_| InstallError::KernelWriteFailed)?;
 
     // Меню установленной системы. Раньше режим задавался только
@@ -799,8 +857,12 @@ pub fn install_with_format(
         .write_file_path(REPO_LIST_PATH, REPO_LIST_CONTENT)
         .map_err(|_| InstallError::SystemFilesWriteFailed)?;
 
+    filesystem
+        .write_file_path(REPO_ARCH_PATH, REPO_ARCH_CONTENT)
+        .map_err(|_| InstallError::SystemFilesWriteFailed)?;
+
     // Базовый пакет perfix: установленная система сразу знает, что ядро
-    // /perfix.elf принадлежит пакету perfix 0.3.9 от Densikasrv.
+    // /perfix.elf принадлежит пакету perfix 0.4.0 от Densikasrv.
     filesystem
         .ensure_directory_path(PERFIX_PACKAGE_DIR)
         .map_err(|_| InstallError::SystemFilesWriteFailed)?;

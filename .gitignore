@@ -10,3 +10,7 @@
 # Тестовый корневой сертификат для локальных испытаний TLS
 # (tools/gen-test-pki.sh, сборка с KERNEL_FEATURES=dev-root).
 /kernel/src/tls/dev-root.der
+# amd64 port build artifacts
+/arch/amd64/target/
+/arch/aarch64/target/
+/arch/aarch64-efi/target/

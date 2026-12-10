@@ -1941,13 +1941,23 @@ size_t strftime(char *buffer, size_t size, const char *format,
     return 0;
 }
 
+#ifdef __aarch64__
+extern int __plibc_gettimeofday(unsigned long *seconds,
+                                unsigned long *micros);
+#else
 extern int __plibc_gettimeofday(unsigned int *seconds,
                                 unsigned int *micros);
+#endif
 
 int gettimeofday(struct timeval *value, void *timezone)
 {
+#ifdef __aarch64__
+    unsigned long seconds = 0;
+    unsigned long micros = 0;
+#else
     unsigned int seconds = 0;
     unsigned int micros = 0;
+#endif
 
     (void)timezone;
 
@@ -2183,10 +2193,15 @@ int munmap(void *address, size_t length)
 
 int mprotect(void *address, size_t length, int protection)
 {
+#if defined(__x86_64__) || defined(__aarch64__)
+    /* Плоская модель: страницы уже доступны. */
+    (void)address;
+    (void)length;
+    (void)protection;
+    return 0;
+#else
     long result;
 
-    /* Linux i386: mprotect = 125. На Perfix вызов тоже есть и просто
-       возвращает 0 (страницы и так доступны). */
     __asm__ volatile("int $0x80"
                      : "=a"(result)
                      : "a"(125), "b"(address), "c"(length), "d"(protection)
@@ -2198,6 +2213,7 @@ int mprotect(void *address, size_t length, int protection)
     }
 
     return (int)result;
+#endif
 }
 
 sighandler_t signal(int number, sighandler_t handler)

@@ -14,10 +14,17 @@ typedef unsigned int uint32_t;
 typedef signed long long int64_t;
 typedef unsigned long long uint64_t;
 
+#if defined(__x86_64__)
+typedef signed long intptr_t;
+typedef unsigned long uintptr_t;
+typedef signed long intmax_t;
+typedef unsigned long uintmax_t;
+#else
 typedef signed int intptr_t;
 typedef unsigned int uintptr_t;
 typedef signed int intmax_t;
 typedef unsigned int uintmax_t;
+#endif
 
 typedef signed int int_fast8_t;
 typedef signed int int_fast16_t;
