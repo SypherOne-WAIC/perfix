@@ -12,11 +12,11 @@ pub fn selected_kind() -> FsKind {
 }
 
 pub fn selected_lba() -> u32 {
-    2048
+    crate::selected_disk_lba()
 }
 
 pub fn selected_sectors() -> u32 {
-    120_000
+    crate::selected_disk_sectors()
 }
 
 pub fn selected_device() -> usize {

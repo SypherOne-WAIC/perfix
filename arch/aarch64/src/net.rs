@@ -56,21 +56,27 @@ pub mod tcp {
                 PEER_ACK = segment.acknowledgment;
             }
 
-            if segment.length > 0 && segment.sequence == unsafe { ACKNOWLEDGMENT } {
-                let room = 65536usize - unsafe { RX_LEN };
-                let take = segment.length.min(room);
+            if segment.length > 0 {
+                if segment.sequence == unsafe { ACKNOWLEDGMENT } {
+                    let room = 65536usize - unsafe { RX_LEN };
+                    let take = segment.length.min(room);
 
-                if take > 0 {
-                    unsafe {
-                        RX[RX_LEN..RX_LEN + take].copy_from_slice(&segment.payload[..take]);
-                        RX_LEN += take;
+                    if take > 0 {
+                        unsafe {
+                            RX[RX_LEN..RX_LEN + take].copy_from_slice(&segment.payload[..take]);
+                            RX_LEN += take;
+                            ACKNOWLEDGMENT = ACKNOWLEDGMENT.wrapping_add(take as u32);
+                        }
                     }
-                }
 
-                unsafe {
-                    ACKNOWLEDGMENT = ACKNOWLEDGMENT.wrapping_add(segment.length as u32);
+                    // Подтверждаем только реально принятые байты; если
+                    // места не хватило, окно временно закрыто.
+                    send_raw(0x10, &[]);
+                } else {
+                    // Дубликат или разрыв: повторяем текущий ACK, чтобы
+                    // отправитель переслал потерянный сегмент.
+                    send_raw(0x10, &[]);
                 }
-                send_raw(0x10, &[]);
             }
 
             if segment.flags & 0x01 != 0 {

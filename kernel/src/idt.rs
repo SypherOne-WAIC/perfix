@@ -164,9 +164,37 @@ pub extern "C" fn syscall_handler(frame: *mut u32) {
                 pdesk::sdk::dispatch(registers[4] as *mut pdesk::sdk::Call)
             } as u32;
         }
+        // pdesk_spawn(path, argv, envp, flags, &exit_code):
+        // EBX — путь (NUL-строка), ECX — argv, EDX — envp,
+        // ESI — flags, EDI — указатель на код возврата.
+        0x501 => {
+            let mut path = [0u8; 512];
+            let pointer = registers[4] as *const u8;
+            let mut length = 0usize;
+
+            if !pointer.is_null() {
+                while length < path.len() {
+                    let byte = unsafe { core::ptr::read_volatile(pointer.add(length)) };
+                    if byte == 0 {
+                        break;
+                    }
+                    path[length] = byte;
+                    length += 1;
+                }
+            }
+
+            let flags = registers[1];
+            let exit_pointer = registers[0] as *mut i32;
+            let result = if flags != 0 {
+                -22
+            } else {
+                crate::exec::spawn(&path[..length], exit_pointer)
+            };
+            registers[7] = result as u32;
+        }
         // PCM-вывод: EBX — буфер с чередующимися i16, ECX — размер.
         // EBX = 0 останавливает поток. Вызов неблокирующий.
-        0x501 => {
+        0x502 => {
             registers[7] = crate::drivers::audio::write(
                 registers[4],
                 registers[6],

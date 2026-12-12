@@ -2184,6 +2184,7 @@ fn push_interface(
                 len,
                 device::name(device.identity).unwrap_or(b"Wi-Fi adapter"),
             ),
+            Kind::Storage => push_bytes(out, len, b"mass storage"),
             Kind::Unsupported => {
                 if device.hub_ports != 0 {
                     push_bytes(out, len, b"hub");

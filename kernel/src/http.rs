@@ -186,7 +186,7 @@ fn build_request(url: &Url, body: Option<&[u8]>) -> ([u8; 2048], usize) {
     push(
         &mut request,
         &mut length,
-        b"\r\nUser-Agent: Perfix/0.4.0\r\nConnection: close\r\n",
+        b"\r\nUser-Agent: Perfix/0.4.1\r\nConnection: close\r\n",
     );
 
     if let Some(body) = body {
@@ -223,6 +223,26 @@ fn find_ignore_case(haystack: &[u8], from: usize, needle: &[u8]) -> Option<usize
     }
 
     None
+}
+
+/// Разбирает значение Content-Length.
+fn parse_content_length(value: &[u8]) -> Option<usize> {
+    let mut start = 0usize;
+
+    while start < value.len() && matches!(value[start], b' ' | b'\t') {
+        start += 1;
+    }
+
+    let mut total = 0usize;
+    let mut digits = 0usize;
+
+    while start < value.len() && value[start].is_ascii_digit() {
+        total = total.checked_mul(10)?.checked_add((value[start] - b'0') as usize)?;
+        digits += 1;
+        start += 1;
+    }
+
+    (digits > 0).then_some(total)
 }
 
 fn find_header_end(body: &[u8]) -> Option<usize> {
@@ -639,6 +659,9 @@ fn fetch_once(
     };
     let deadline = crate::timer::deadline(timeout);
     let mut closed_by_peer = false;
+    // Если сервер прислал Content-Length, заканчиваем чтение по нему:
+    // ожидание FIN на больших файлах приводило к ложному таймауту.
+    let mut expected_end: Option<usize> = None;
 
     loop {
         net::poll();
@@ -650,6 +673,29 @@ fn fetch_once(
         };
 
         body_length += count;
+
+        if expected_end.is_none() {
+            if let Some(header_end) = find_header_end(&out[..body_length]) {
+                let chunked = header_value(&out[..header_end], b"transfer-encoding")
+                    .map(|value| value.windows(7).any(|window| window.eq_ignore_ascii_case(b"chunked")))
+                    .unwrap_or(false);
+
+                if !chunked {
+                    if let Some(value) = header_value(&out[..header_end], b"content-length") {
+                        if let Some(total) = parse_content_length(value) {
+                            expected_end = Some(header_end + 4 + total);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(end) = expected_end {
+            if body_length >= end {
+                closed_by_peer = true;
+                break;
+            }
+        }
 
         // Признак FIN сам по себе ещё не значит, что все данные прочитаны:
         // последние сегменты могут лежать в приёмном буфере. Завершаем

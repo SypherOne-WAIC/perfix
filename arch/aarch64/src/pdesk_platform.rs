@@ -584,25 +584,39 @@ impl Platform for Aarch64Platform {
     }
 
     fn super_password_required(&mut self) -> bool {
-        false
+        crate::auth::login_required()
     }
 
     fn login_required(&mut self) -> bool {
-        false
+        crate::auth::login_required()
     }
 
-    fn authenticate(&mut self, _login: &[u8], _password: &[u8]) -> bool {
-        false
+    fn authenticate(&mut self, login: &[u8], password: &[u8]) -> bool {
+        crate::auth::authenticate(login, password)
     }
 
     fn run_elevated_command(
         &mut self,
         command: &[u8],
-        _password: &[u8],
+        password: &[u8],
         output: &mut [u8],
         prompt: &mut [u8],
     ) -> CommandResult {
-        self.run_command(command, output, prompt)
+        if !crate::auth::authorize_password(password) {
+            let mut buffer = [0u8; 80];
+            let prompt_length = crate::shell_prompt_text(&mut buffer);
+
+            return CommandResult {
+                length: write_output(output, b"elev: incorrect password\n"),
+                prompt_length: write_output(prompt, &buffer[..prompt_length]),
+                fullscreen: false,
+            };
+        }
+
+        crate::auth::set_elevated(true);
+        let result = self.run_command(command, output, prompt);
+        crate::auth::set_elevated(false);
+        result
     }
 
     fn list_directory(
@@ -917,6 +931,7 @@ impl Platform for Aarch64Platform {
             sectors: sectors.min(u32::MAX as u64) as u32,
             ext4: false,
             device: 1,
+            // Диск переразмечается самим установщиком (GPT + ESP + ext4).
             needs_mbr: false,
         };
         1
@@ -925,22 +940,40 @@ impl Platform for Aarch64Platform {
     fn install_perfix(
         &mut self,
         _partition_number: u32,
-        _format: bool,
-        _username: &[u8],
-        _password: &[u8],
-        _super_password: &[u8],
-        _timezone_minutes: i32,
-        _locale: &[u8],
+        format: bool,
+        username: &[u8],
+        password: &[u8],
+        super_password: &[u8],
+        timezone_minutes: i32,
+        locale: &[u8],
     ) -> Result<(), InstallError> {
-        if crate::installer::install() {
+        if crate::installer::install_with_options(
+            format,
+            timezone_minutes,
+            locale,
+            username,
+            password,
+            super_password,
+        ) {
             Ok(())
         } else {
             Err(InstallError::KernelWriteFailed)
         }
     }
 
+    fn create_mbr(&mut self, _device: u32) -> Result<(), InstallError> {
+        // GPT/ESP/ext4 создаются в install_with_options.
+        Ok(())
+    }
+
     fn home_dir(&mut self, out: &mut [u8]) -> usize {
-        write_output(out, b"/root")
+        let home = crate::auth::home();
+
+        if home.is_empty() {
+            write_output(out, b"/root")
+        } else {
+            write_output(out, home)
+        }
     }
 
     fn installer_available(&mut self) -> bool {

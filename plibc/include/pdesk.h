@@ -55,6 +55,13 @@ typedef struct pdesk_event {
     int reserved;
 } pdesk_event;
 
+/* Запуск дочерней программы (синхронно, только i386).
+ * path — абсолютный путь или имя в /bin, /usr/bin, /apps.
+ * argv/envp могут быть NULL, flags = 0. При успехе возвращает 0 и
+ * записывает код возврата в *exit_code; иначе отрицательный errno. */
+int pdesk_spawn(const char *path, const char *const argv[],
+                const char *const envp[], int flags, int *exit_code);
+
 /* Окно */
 int pdesk_window_create(int x, int y, int width, int height, const char *title);
 int pdesk_window_show(void);

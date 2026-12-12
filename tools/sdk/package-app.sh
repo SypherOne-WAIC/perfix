@@ -14,6 +14,11 @@
 #                            Densikasrv)
 #     --description ТЕКСТ    описание пакета
 #     --depends СПИСОК       зависимости через пробел или запятую
+#     --category КАТЕГОРИЯ   категория для PfPak Store (по умолчанию
+#                            Category из APP.MANIFEST)
+#     --arch АРХИТЕКТУРЫ     архитектуры через пробел/запятую
+#                            (по умолчанию текущая: i386/amd64/aarch64)
+#     --type ТИП             тип исполняемого файла (по умолчанию ELF)
 #
 # Без --publish пакет остаётся в build/sdk-packages/<имя>/:
 #     <имя>-<версия>.tar.gz
@@ -66,6 +71,9 @@ VERSION="$(manifest_value Version)"
 MAINTAINER="${MAINTAINER:-Densikasrv}"
 DESCRIPTION=""
 DEPENDS=""
+CATEGORY=""
+ARCHITECTURES=""
+EXEC_TYPE=""
 PUBLISH=0
 
 while [ "$#" -gt 0 ]; do
@@ -76,6 +84,9 @@ while [ "$#" -gt 0 ]; do
         --maintainer) MAINTAINER="${2:?--maintainer требует значение}"; shift ;;
         --description) DESCRIPTION="${2:?--description требует значение}"; shift ;;
         --depends) DEPENDS="${2:-}"; shift ;;
+        --category) CATEGORY="${2:?--category требует значение}"; shift ;;
+        --arch) ARCHITECTURES="${2:?--arch требует значение}"; shift ;;
+        --type) EXEC_TYPE="${2:?--type требует значение}"; shift ;;
         *)
             echo "error: неизвестная опция $1" >&2
             exit 1
@@ -89,6 +100,11 @@ VERSION="${VERSION:-1.0.0}"
 APP_TITLE="${APP_TITLE:-$PKG_NAME}"
 DESCRIPTION="${DESCRIPTION:-$APP_TITLE for Perfix PDesk}"
 DEPENDS="$(printf '%s' "$DEPENDS" | tr ',' ' ' | xargs)"
+CATEGORY="${CATEGORY:-$(manifest_value Category)}"
+CATEGORY="${CATEGORY:-Other}"
+ARCHITECTURES="${ARCHITECTURES:-i386}"
+ARCHITECTURES="$(printf '%s' "$ARCHITECTURES" | tr ',' ' ' | xargs)"
+EXEC_TYPE="${EXEC_TYPE:-ELF}"
 
 BUILD_ROOT="$ROOT/build/sdk-packages"
 BUILD_DIR="$BUILD_ROOT/.build/$PKG_NAME"
@@ -114,6 +130,9 @@ SIZE="$(stat -c%s "$TAR")"
     echo "version: $VERSION"
     echo "maintainer: $MAINTAINER"
     echo "description: $DESCRIPTION"
+    echo "category: $CATEGORY"
+    echo "architectures: $ARCHITECTURES"
+    echo "type: $EXEC_TYPE"
     echo "size: $SIZE"
     if [ -n "$DEPENDS" ]; then
         echo "depends: $DEPENDS"

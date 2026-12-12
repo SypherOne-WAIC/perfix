@@ -9,6 +9,8 @@ BITS 64
 section .bss
 align 8
 compat_saved_rsp:
+    resq 16
+compat_saved_depth:
     resq 1
 
 section .text
@@ -25,7 +27,13 @@ compat32_enter:
     push r14
     push r15
 
-    mov [rel compat_saved_rsp], rsp
+    mov rax, [rel compat_saved_depth]
+    cmp rax, 15
+    jae .no_save
+    mov [rel compat_saved_rsp + rax * 8], rsp
+    inc rax
+    mov [rel compat_saved_depth], rax
+.no_save:
 
     ; iretq-кадр: SS, ESP, RFLAGS, CS32, EIP.
     push qword 0x10             ; стек — 32-битный сегмент данных
@@ -46,7 +54,13 @@ compat32_enter:
 
 ; Возврат в ядро после exit() или исключения.
 compat32_exit:
-    mov rsp, [rel compat_saved_rsp]
+    mov rax, [rel compat_saved_depth]
+    test rax, rax
+    jz .no_restore
+    dec rax
+    mov [rel compat_saved_depth], rax
+    mov rsp, [rel compat_saved_rsp + rax * 8]
+.no_restore:
     pop r15
     pop r14
     pop r13

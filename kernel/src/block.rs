@@ -15,6 +15,8 @@ pub const MAX_DEVICES: usize = 4 + sata::ahci::MAX_PORTS;
 pub enum Bus {
     Ide { channel: u8, drive: u8 },
     Sata { index: usize },
+    /// USB mass-storage (xHCI BOT/SCSI).
+    Usb { index: usize },
 }
 
 #[derive(Clone, Copy)]
@@ -39,6 +41,7 @@ impl Device {
             Bus::Ide { channel: 1, drive: 0 } => b"IDE secondary master",
             Bus::Ide { .. } => b"IDE secondary slave",
             Bus::Sata { .. } => b"SATA",
+            Bus::Usb { .. } => b"USB mass storage",
         }
     }
 }
@@ -146,6 +149,13 @@ pub fn read_sector(
         Bus::Sata { index } => {
             sata::ahci::read_sector(index, lba, buffer).map_err(map_sata_error)
         }
+        Bus::Usb { index } => {
+            if crate::drivers::usb::storage_read(index, lba, buffer) {
+                Ok(())
+            } else {
+                Err(Error::DeviceError)
+            }
+        }
     }
 }
 
@@ -162,6 +172,44 @@ pub fn write_sector(
         Bus::Sata { index } => {
             sata::ahci::write_sector(index, lba, buffer).map_err(map_sata_error)
         }
+        Bus::Usb { index } => {
+            if crate::drivers::usb::storage_write(index, lba, buffer) {
+                Ok(())
+            } else {
+                Err(Error::DeviceError)
+            }
+        }
+    }
+}
+
+/// Добавляет найденные USB mass-storage устройства в таблицу.
+///
+/// Вызывается после `drivers::usb::init()`, потому что USB-контроллер
+/// инициализируется позже IDE/SATA.
+pub fn scan_usb() {
+    let (count, _) = crate::drivers::usb::storage_info();
+
+    for index in 0..count {
+        let sectors = crate::drivers::usb::storage_sectors(index);
+
+        if sectors == 0 {
+            continue;
+        }
+
+        let current = unsafe { COUNT };
+
+        if current >= MAX_DEVICES {
+            break;
+        }
+
+        unsafe {
+            DEVICES[current] = Device {
+                bus: Bus::Usb { index },
+                sectors,
+                model: *b"USB mass storage                        ",
+            };
+            COUNT = current + 1;
+        }
     }
 }
 
@@ -174,6 +222,7 @@ pub fn flush(device: usize) -> Result<(), Error> {
         Bus::Sata { index } => {
             sata::ahci::flush(index).map_err(map_sata_error)
         }
+        Bus::Usb { .. } => Ok(()),
     }
 }
 

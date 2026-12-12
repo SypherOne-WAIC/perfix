@@ -52,6 +52,14 @@ const ELF_HEADER_SIZE: usize = 52;
 const PROGRAM_HEADER_SIZE: usize = 32;
 
 static mut RUNNING: bool = false;
+/// Код возврата последнего завершившегося дочернего процесса.
+static mut LAST_EXIT_CODE: i32 = 0;
+/// Текущая глубина вложенных запусков через spawn.
+static mut SPAWN_DEPTH: usize = 0;
+/// Запустился ли дочерний ELF (а не упал на загрузке).
+static mut SPAWN_ENTERED: bool = false;
+/// Максимальная глубина вложенного запуска.
+const SPAWN_MAX_DEPTH: usize = 8;
 /// Программа запущена из графической оболочки: вывод в VGA не нужен.
 static mut SILENT: bool = false;
 static mut OUT_ROW: usize = 0;
@@ -99,9 +107,12 @@ pub fn handle_exception(vector: u32, error: u32, eip: u32) -> ! {
 }
 
 /// Завершает программу по системному вызову `exit`.
-pub fn exit_program(_code: u32) -> ! {
+pub fn exit_program(code: u32) -> ! {
     // Не оставляем звук играть после выхода игры.
     crate::drivers::audio::stream_stop();
+    unsafe {
+        LAST_EXIT_CODE = code as i32;
+    }
     unsafe { elf_restore_kernel() }
 }
 
@@ -165,7 +176,7 @@ pub fn uname_output(pointer: u32) -> i32 {
         b"Linux",
         b"perfix",
         b"6.1.0",
-        b"Perfix 0.4.0",
+        b"Perfix 0.4.1",
         b"i686",
         b"(none)",
     ];
@@ -205,7 +216,7 @@ pub fn run_with_args(location: &FileLocation, start_row: usize, args: &[u8]) -> 
     // позволяет вернуть всю арену одним вызовом при любом исходе.
     crate::sysfile::reset();
     let mark = arena::mark();
-    let result = run_loaded(location, start_row, args);
+    let result = run_loaded(location, start_row, args, false);
     // Программа могла не закрыть файлы: сохраняем изменения, пока буферы
     // ещё живы, и только затем освобождаем арену.
     crate::sysfile::close_all();
@@ -241,7 +252,86 @@ pub fn run_path(path: &[u8]) -> i32 {
     0
 }
 
-fn run_loaded(location: &FileLocation, start_row: usize, args: &[u8]) -> usize {
+/// Запускает дочернюю ELF-программу синхронно (syscall 0x501).
+///
+/// Возвращает 0 при успехе (код возврата пишется в `exit_out`) или
+/// отрицательный errno: -2 ENOENT, -8 ENOEXEC, -12 ENOMEM, -16 EBUSY.
+pub fn spawn(path: &[u8], exit_out: *mut i32) -> i32 {
+    if unsafe { SPAWN_DEPTH } >= SPAWN_MAX_DEPTH {
+        return -16;
+    }
+
+    if path.is_empty() {
+        return -2;
+    }
+
+    let mut resolved_path = [0u8; 512];
+    let Some(path_length) = crate::shell::resolve_program(path, &mut resolved_path) else {
+        return -2;
+    };
+
+    let mut resolved = [0u8; 512];
+    let Ok(location) = crate::shell::parse_file_location(
+        &resolved_path[..path_length],
+        &mut resolved,
+    ) else {
+        return -2;
+    };
+
+    if fs::file_size(&location).is_err() {
+        return -2;
+    }
+
+    let level = unsafe { SPAWN_DEPTH };
+    let mark = arena::mark();
+    let saved_row = unsafe { OUT_ROW };
+    let saved_col = unsafe { OUT_COL };
+    let saved_silent = unsafe { SILENT };
+
+    crate::paging::snapshot_program(level);
+
+    unsafe {
+        SPAWN_DEPTH += 1;
+        SPAWN_ENTERED = false;
+        LAST_EXIT_CODE = 0;
+    }
+
+    let _ = run_loaded(&location, 0, b"", true);
+
+    let entered = unsafe { SPAWN_ENTERED };
+    let code = unsafe { LAST_EXIT_CODE };
+
+    crate::paging::restore_program(level);
+
+    unsafe {
+        SPAWN_DEPTH -= 1;
+        OUT_ROW = saved_row;
+        OUT_COL = saved_col;
+        SILENT = saved_silent;
+        RUNNING = true;
+    }
+
+    arena::release(mark);
+
+    if !entered {
+        return -8;
+    }
+
+    if !exit_out.is_null() {
+        unsafe {
+            core::ptr::write_volatile(exit_out, code);
+        }
+    }
+
+    0
+}
+
+fn run_loaded(
+    location: &FileLocation,
+    start_row: usize,
+    args: &[u8],
+    nested: bool,
+) -> usize {
     let size = match fs::file_size(location) {
         Ok(size) => size,
         Err(error) => return fail(start_row, error.message()),
@@ -276,7 +366,19 @@ fn run_loaded(location: &FileLocation, start_row: usize, args: &[u8]) -> usize {
         None => return fail(start_row, b"not enough memory to load program"),
     };
 
-    if !prepare_frames() {
+    // Вложенный запуск не должен сбрасывать аллокатор кадров к верху
+    // RAM: иначе дочерний ELF получит те же кадры, что и родитель, и
+    // затрёт его код/данные. Кадры продолжают расти вниз от текущего
+    // положения, а нижняя граница поднимается до конца арены.
+    if nested {
+        let floor = arena::next();
+
+        unsafe {
+            if floor > FRAME_FLOOR_CURRENT {
+                FRAME_FLOOR_CURRENT = floor;
+            }
+        }
+    } else if !prepare_frames() {
         return fail(start_row, b"not enough memory to load program");
     }
 
@@ -294,14 +396,19 @@ fn run_loaded(location: &FileLocation, start_row: usize, args: &[u8]) -> usize {
 
     unsafe {
         RUNNING = true;
+        SPAWN_ENTERED = true;
         elf_enter(header.entry, stack);
         RUNNING = false;
     }
 
-    paging::restore_program_pages();
+    // Вложенный запуск восстанавливает отображение страниц родителя
+    // отдельно, в spawn(): restore_program_pages снял бы и их.
+    if !nested {
+        paging::restore_program_pages();
 
-    if unsafe { OUT_COL } > 0 {
-        advance_line();
+        if unsafe { OUT_COL } > 0 {
+            advance_line();
+        }
     }
 
     unsafe { OUT_ROW }

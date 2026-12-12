@@ -17,6 +17,8 @@ mod fsbridge;
 mod gdt;
 mod gfx;
 mod gui;
+#[path = "../../../kernel/src/man.rs"]
+mod man;
 mod idt;
 #[path = "../../../kernel/src/keyboard.rs"]
 mod keyboard;
@@ -322,6 +324,18 @@ pub extern "C" fn kernel_main(multiboot_info: u64) -> ! {
 
     // USB-контроллер опрашивается из основного цикла, как PS/2.
     let usb = drivers::usb::init();
+
+    {
+        let (storage_count, storage_sectors) = drivers::usb::storage_info();
+
+        if storage_count > 0 {
+            kprintln!(
+                "usb-storage: {} device(s), {} sectors",
+                storage_count,
+                storage_sectors
+            );
+        }
+    }
     kprintln!(
         "usb: {} controllers, {} devices, {} keys, {} mice",
         if usb { 1 } else { 0 },
@@ -353,6 +367,7 @@ pub extern "C" fn kernel_main(multiboot_info: u64) -> ! {
     kprintln!("net: {} ({})", drivers::net::name(), if network { "link" } else { "no link" });
 
     block::init();
+    block::scan_usb();
     kprintln!("block: {} devices", block::count());
 
     // Модули установочного ISO: ядро, boot.img и core.img.

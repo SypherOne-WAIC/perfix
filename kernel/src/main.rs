@@ -33,6 +33,7 @@ mod rtc;
 mod utf8;
 mod mouse;
 mod gui;
+mod man;
 mod pterm;
 mod auth;
 mod arena;
@@ -346,6 +347,8 @@ timer::init();
 // Отсутствие USB не мешает работе: встроенные клавиатура и мышь
 // продолжают обслуживаться драйверами i8042.
 drivers::usb::init();
+
+block::scan_usb();
 
 // PS/2-мышь опрашивается из основного цикла, прерывания не используются.
 let (mouse_area_width, mouse_area_height) = if vga::is_graphics() {

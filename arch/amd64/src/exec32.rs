@@ -18,6 +18,25 @@ const STACK_SIZE: usize = 256 * 1024;
 static mut EXIT_CODE: i32 = 0;
 static mut ACTIVE: bool = false;
 
+/// Максимум вложенных запусков ELF32 через pdesk_spawn.
+const MAX_NEST: usize = 8;
+const MAX_SEGMENTS: usize = 16;
+
+#[derive(Clone, Copy)]
+struct Segment {
+    vaddr: u64,
+    len: u64,
+}
+
+const SEGMENT_EMPTY: Segment = Segment { vaddr: 0, len: 0 };
+
+static mut SEGMENTS: [[Segment; MAX_SEGMENTS]; MAX_NEST] =
+    [[SEGMENT_EMPTY; MAX_SEGMENTS]; MAX_NEST];
+static mut SEGMENT_COUNTS: [usize; MAX_NEST] = [0; MAX_NEST];
+static mut SPAWN_DEPTH: usize = 0;
+static mut CHILD_ENTERED: bool = false;
+static mut CHILD_EXIT: i32 = 0;
+
 unsafe extern "C" {
     fn compat32_enter(entry: u32, stack_top: u32);
     fn compat32_exit();
@@ -35,6 +54,19 @@ fn read_u32(data: &[u8], offset: usize) -> Option<u32> {
 
 /// Загружает ELF32-программу и выполняет её. Возвращает код выхода.
 pub fn run_path(path: &[u8]) -> Result<i32, &'static [u8]> {
+    run_path_at(path, 0)
+}
+
+/// Запускает ELF32 на указанном уровне вложенности.
+fn run_path_at(path: &[u8], level: usize) -> Result<i32, &'static [u8]> {
+    if level >= MAX_NEST {
+        return Err(b"spawn depth limit");
+    }
+
+    unsafe {
+        SEGMENT_COUNTS[level] = 0;
+    }
+
     let size = fsbridge::file_size(path)? as usize;
 
     if size < 52 || size > 8 * 1024 * 1024 {
@@ -97,6 +129,18 @@ pub fn run_path(path: &[u8]) -> Result<i32, &'static [u8]> {
             return Err(b"ELF32 segment is not free memory");
         }
 
+        unsafe {
+            let count = SEGMENT_COUNTS[level];
+
+            if count < MAX_SEGMENTS {
+                SEGMENTS[level][count] = Segment {
+                    vaddr,
+                    len: memsz as u64,
+                };
+                SEGMENT_COUNTS[level] = count + 1;
+            }
+        }
+
         let destination = vaddr as *mut u8;
 
         unsafe {
@@ -133,15 +177,123 @@ pub fn run_path(path: &[u8]) -> Result<i32, &'static [u8]> {
         pointer.add(3).write(0); // envp[0]
     }
 
-    crate::sysfile::reset();
+    if level == 0 {
+        crate::sysfile::reset();
+    }
 
     unsafe {
         EXIT_CODE = 0;
         ACTIVE = true;
+        CHILD_ENTERED = true;
         compat32_enter(entry, stack_top);
         ACTIVE = false;
+        CHILD_EXIT = EXIT_CODE;
         Ok(EXIT_CODE)
     }
+}
+
+/// Синхронно запускает дочернюю ELF32-программу.
+///
+/// Возвращает 0 при успехе (код в `exit_out`) или отрицательный errno.
+pub fn spawn(path: &[u8], exit_out: *mut i32) -> i32 {
+    let depth = unsafe { SPAWN_DEPTH };
+
+    if depth >= MAX_NEST {
+        return -16;
+    }
+
+    let mut resolved = [0u8; 512];
+
+    let Some(length) = crate::shell::resolve_program(path, &mut resolved) else {
+        return -2;
+    };
+
+    let child_path = &resolved[..length];
+
+    if fsbridge::file_size(child_path).is_err() {
+        return -2;
+    }
+
+    // Сохраняем содержимое сегментов родителя: загрузчик ELF32 копирует
+    // дочерние сегменты по тем же виртуальным адресам (identity map).
+    let segment_count = unsafe { SEGMENT_COUNTS[depth] };
+    let mut saved = [core::ptr::null_mut::<u8>(); MAX_SEGMENTS];
+    let mut saved_len = [0usize; MAX_SEGMENTS];
+
+    for index in 0..segment_count {
+        let segment = unsafe { SEGMENTS[depth][index] };
+        let len = segment.len as usize;
+
+        if len == 0 {
+            continue;
+        }
+
+        let Some(buffer) = crate::memory::arena_alloc(len, 16) else {
+            return -12;
+        };
+
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                segment.vaddr as *const u8,
+                buffer as *mut u8,
+                len,
+            );
+        }
+
+        saved[index] = buffer as *mut u8;
+        saved_len[index] = len;
+    }
+
+    let saved_exit = unsafe { EXIT_CODE };
+
+    unsafe {
+        SPAWN_DEPTH = depth + 1;
+        CHILD_ENTERED = false;
+        CHILD_EXIT = 0;
+    }
+
+    let result = run_path_at(child_path, depth + 1);
+
+    unsafe {
+        SPAWN_DEPTH = depth;
+    }
+
+    // Возвращаем сегменты родителя на место.
+    for index in 0..segment_count {
+        if saved[index].is_null() || saved_len[index] == 0 {
+            continue;
+        }
+
+        let segment = unsafe { SEGMENTS[depth][index] };
+
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                saved[index] as *const u8,
+                segment.vaddr as *mut u8,
+                saved_len[index],
+            );
+        }
+    }
+
+    unsafe {
+        EXIT_CODE = saved_exit;
+    }
+
+    if result.is_err() {
+        return -8;
+    }
+
+    if !unsafe { CHILD_ENTERED } {
+        return -8;
+    }
+
+    if !exit_out.is_null() {
+        unsafe {
+            core::ptr::write_volatile(exit_out, CHILD_EXIT);
+        }
+    }
+
+    0
 }
 
 /// Возвращает управление из 32-битной программы после `exit`.

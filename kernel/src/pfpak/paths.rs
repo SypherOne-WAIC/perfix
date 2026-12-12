@@ -161,6 +161,10 @@ pub const KERNEL_PACKAGE: &[u8] = b"perfix";
 pub const KERNEL_MAINTAINER: &[u8] = b"Densikasrv";
 /// Путь системного ядра, защищённый от обычных пакетов.
 pub const KERNEL_PATH: &[u8] = b"/perfix.elf";
+/// Образ ядра aarch64, который читает EFI-загрузчик с ESP.
+pub const AARCH64_KERNEL_PATH: &[u8] = b"/PERFIX.IMG";
+/// Сжатый образ ядра aarch64 (кладут в пакет, чтобы не упираться в лимиты).
+pub const AARCH64_KERNEL_GZ_PATH: &[u8] = b"/PERFIX.IMG.gz";
 
 fn under(path: &[u8], prefix: &[u8]) -> bool {
     path == prefix
@@ -181,7 +185,11 @@ pub fn can_replace_kernel(package: &[u8], maintainer: Option<&[u8]>) -> bool {
 pub fn allowed_for(path: &Path, replace_kernel: bool) -> bool {
     let bytes = path.as_bytes();
 
-    if replace_kernel && bytes == KERNEL_PATH {
+    if replace_kernel
+        && (bytes == KERNEL_PATH
+            || bytes == AARCH64_KERNEL_PATH
+            || bytes == AARCH64_KERNEL_GZ_PATH)
+    {
         return true;
     }
 

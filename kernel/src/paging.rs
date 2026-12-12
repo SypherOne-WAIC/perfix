@@ -143,6 +143,103 @@ static mut PROGRAM_SAVED_PDE: [u32; PROGRAM_TABLE_LIMIT] =
     [0; PROGRAM_TABLE_LIMIT];
 static mut PROGRAM_TABLE_COUNT: usize = 0;
 
+/// Сколько уровней вложенного запуска ELF можно восстановить.
+const PROGRAM_SNAPSHOT_LEVELS: usize = 8;
+const PROGRAM_TABLE_SLOTS: usize = PROGRAM_TABLE_LIMIT * PAGE_COUNT;
+
+#[derive(Clone, Copy)]
+struct ProgramSnapshot {
+    count: usize,
+    dir_index: [u32; PROGRAM_TABLE_LIMIT],
+    saved_pde: [u32; PROGRAM_TABLE_LIMIT],
+    tables: [u32; PROGRAM_TABLE_SLOTS],
+    directory: [u32; PAGE_COUNT],
+}
+
+impl ProgramSnapshot {
+    const EMPTY: Self = Self {
+        count: 0,
+        dir_index: [0; PROGRAM_TABLE_LIMIT],
+        saved_pde: [0; PROGRAM_TABLE_LIMIT],
+        tables: [0; PROGRAM_TABLE_SLOTS],
+        directory: [0; PAGE_COUNT],
+    };
+}
+
+static mut PROGRAM_SNAPSHOTS: [ProgramSnapshot; PROGRAM_SNAPSHOT_LEVELS] =
+    [ProgramSnapshot::EMPTY; PROGRAM_SNAPSHOT_LEVELS];
+
+/// Сохраняет текущее отображение страниц программы для вложенного запуска.
+pub fn snapshot_program(level: usize) {
+    if level >= PROGRAM_SNAPSHOT_LEVELS {
+        return;
+    }
+
+    unsafe {
+        let snapshot = core::ptr::addr_of_mut!(PROGRAM_SNAPSHOTS[level]);
+
+        core::ptr::write(
+            core::ptr::addr_of_mut!((*snapshot).count),
+            PROGRAM_TABLE_COUNT,
+        );
+        core::ptr::copy_nonoverlapping(
+            core::ptr::addr_of!(PROGRAM_DIR_INDEX) as *const u32,
+            core::ptr::addr_of_mut!((*snapshot).dir_index) as *mut u32,
+            PROGRAM_TABLE_LIMIT,
+        );
+        core::ptr::copy_nonoverlapping(
+            core::ptr::addr_of!(PROGRAM_SAVED_PDE) as *const u32,
+            core::ptr::addr_of_mut!((*snapshot).saved_pde) as *mut u32,
+            PROGRAM_TABLE_LIMIT,
+        );
+        core::ptr::copy_nonoverlapping(
+            core::ptr::addr_of!(PROGRAM_TABLES) as *const u32,
+            core::ptr::addr_of_mut!((*snapshot).tables) as *mut u32,
+            PROGRAM_TABLE_SLOTS,
+        );
+        core::ptr::copy_nonoverlapping(
+            core::ptr::addr_of!(PAGE_DIRECTORY) as *const u32,
+            core::ptr::addr_of_mut!((*snapshot).directory) as *mut u32,
+            PAGE_COUNT,
+        );
+    }
+}
+
+/// Восстанавливает отображение страниц родительской программы.
+pub fn restore_program(level: usize) {
+    if level >= PROGRAM_SNAPSHOT_LEVELS {
+        return;
+    }
+
+    unsafe {
+        let snapshot = core::ptr::addr_of!(PROGRAM_SNAPSHOTS[level]);
+
+        PROGRAM_TABLE_COUNT = core::ptr::read(core::ptr::addr_of!((*snapshot).count));
+        core::ptr::copy_nonoverlapping(
+            core::ptr::addr_of!((*snapshot).dir_index) as *const u32,
+            core::ptr::addr_of_mut!(PROGRAM_DIR_INDEX) as *mut u32,
+            PROGRAM_TABLE_LIMIT,
+        );
+        core::ptr::copy_nonoverlapping(
+            core::ptr::addr_of!((*snapshot).saved_pde) as *const u32,
+            core::ptr::addr_of_mut!(PROGRAM_SAVED_PDE) as *mut u32,
+            PROGRAM_TABLE_LIMIT,
+        );
+        core::ptr::copy_nonoverlapping(
+            core::ptr::addr_of!((*snapshot).tables) as *const u32,
+            core::ptr::addr_of_mut!(PROGRAM_TABLES) as *mut u32,
+            PROGRAM_TABLE_SLOTS,
+        );
+        core::ptr::copy_nonoverlapping(
+            core::ptr::addr_of!((*snapshot).directory) as *const u32,
+            core::ptr::addr_of_mut!(PAGE_DIRECTORY) as *mut u32,
+            PAGE_COUNT,
+        );
+    }
+
+    reload_cr3();
+}
+
 /// Добавляет тождественное отображение 4 MiB-страницы, содержащей адрес.
 ///
 /// Нужно драйверам MMIO (например, AHCI): BAR может находиться выше

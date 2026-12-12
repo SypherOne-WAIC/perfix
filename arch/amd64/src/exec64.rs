@@ -207,8 +207,36 @@ pub extern "C" fn syscall_handler64(frame: *mut u64) {
             };
         }
 
-        // PCM-вывод: rdi — буфер i16, rsi — размер в байтах.
+        // pdesk_spawn(path, argv, envp, flags, &exit_code) для ELF64.
+        // Сейчас поддерживается запуск ELF32 (exec32); для ELF64
+        // вернётся -ENOEXEC.
         0x501 => {
+            let mut path = [0u8; 512];
+            let pointer = first as *const u8;
+            let mut length = 0usize;
+
+            if !pointer.is_null() {
+                while length < path.len() {
+                    let byte = unsafe { core::ptr::read_volatile(pointer.add(length)) };
+                    if byte == 0 {
+                        break;
+                    }
+                    path[length] = byte;
+                    length += 1;
+                }
+            }
+
+            let flags = registers[5] as u32;
+            let exit_pointer = registers[7] as *mut i32;
+            registers[14] = if flags != 0 {
+                (-22i64) as u64
+            } else {
+                crate::exec32::spawn(&path[..length], exit_pointer) as u64
+            };
+        }
+
+        // PCM-вывод: rdi — буфер i16, rsi — размер в байтах.
+        0x502 => {
             registers[14] =
                 crate::drivers::audio::write(first as u32, second as u32) as u64;
         }
@@ -306,8 +334,36 @@ fn syscall_handler32(registers: &mut [u64; 22]) {
         // Графический вызов SDK PDesk (i386 ABI).
         0x500 => dispatch_sdk32(ebx),
 
+        // pdesk_spawn: EBX — путь, ECX — argv, EDX — envp,
+        // ESI — flags, EDI — &exit_code.
+        0x501 => {
+            let mut path = [0u8; 512];
+            let pointer = ebx as *const u8;
+            let mut length = 0usize;
+
+            if !pointer.is_null() {
+                while length < path.len() {
+                    let byte = unsafe { core::ptr::read_volatile(pointer.add(length)) };
+                    if byte == 0 {
+                        break;
+                    }
+                    path[length] = byte;
+                    length += 1;
+                }
+            }
+
+            let flags = (registers[10] & 0xffff_ffff) as u32;
+            let exit_pointer = (registers[9] & 0xffff_ffff) as *mut i32;
+            let result = if flags != 0 {
+                -22i32
+            } else {
+                crate::exec32::spawn(&path[..length], exit_pointer)
+            };
+            result as u32 as u64
+        }
+
         // PCM-вывод.
-        0x501 => crate::drivers::audio::write(ebx as u32, ecx as u32) as u32 as u64,
+        0x502 => crate::drivers::audio::write(ebx as u32, ecx as u32) as u32 as u64,
 
         _ => 0xffff_ffff,
     };

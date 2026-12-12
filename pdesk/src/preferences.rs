@@ -13,7 +13,7 @@ use crate::{Platform, TEXT_COLOR, TITLE_COLOR, WINDOW_COLOR, window};
 /// Ширина клиентской области окна.
 pub const CONTENT_WIDTH: i32 = 520;
 /// Высота клиентской области окна.
-pub const CONTENT_HEIGHT: i32 = 460;
+pub const CONTENT_HEIGHT: i32 = 570;
 
 const TAB_HEIGHT: i32 = 32;
 const TAB_BACKGROUND: u32 = 0x001a222b;
@@ -68,6 +68,37 @@ const RGB_Y: i32 = 200;
 const RGB_GROUP_X: [i32; 3] = [16, 180, 344];
 const RGB_STEP: u8 = 16;
 const BUTTON_SIZE: i32 = 24;
+
+const DOCK_LABEL_TOP: i32 = 416;
+const DOCK_SLIDER_X: i32 = 130;
+const DOCK_SLIDER_Y: i32 = 424;
+const DOCK_AUTOHIDE_TOP: i32 = 446;
+const DOCK_AUTOHIDE_SIZE: i32 = 16;
+const DOCK_COLOR_LABEL_TOP: i32 = 478;
+const DOCK_COLOR_X: i32 = 130;
+const DOCK_COLOR_Y: i32 = 472;
+const DOCK_COLOR_SWATCH: i32 = 26;
+const DOCK_COLOR_GAP: i32 = 6;
+const DOCK_COLOR_COLUMNS: usize = 8;
+
+/// Палитра цветов дока.
+const DOCK_COLORS: [u32; 12] = [
+    0x001a222b,
+    0x002c3d4d,
+    0x003a2a20,
+    0x0022382b,
+    0x003d2233,
+    0x002d223d,
+    0x005a6a7a,
+    0x00a8b6c4,
+    0x00c8d0d8,
+    0x00e8e0d0,
+    0x003a5a8a,
+    0x008a3a5a,
+];
+const DOCK_SLIDER_WIDTH: i32 = 220;
+const DOCK_SLIDER_HEIGHT: i32 = 6;
+const DOCK_KNOB_WIDTH: i32 = 10;
 
 const BORDER_LABEL_TOP: i32 = 304;
 const BORDER_PALETTE_X: i32 = 16;
@@ -137,11 +168,20 @@ pub enum Outcome {
     TimezoneChanged,
     /// Фотография рабочего стола убрана.
     WallpaperCleared,
+    /// Изменён масштаб дока.
+    DockScaleChanged,
+    /// Изменено автоскрытие дока.
+    DockAutohideChanged,
+    /// Изменён цвет дока.
+    DockColorChanged,
 }
 
 /// Состояние окна preferences.
 pub struct Preferences {
     tab: usize,
+    dock_scale: i32,
+    dock_autohide: bool,
+    dock_color: u32,
     color: u32,
     border_color: u32,
     timezone: i32,
@@ -158,6 +198,9 @@ impl Preferences {
     pub fn new() -> Self {
         Self {
             tab: 0,
+            dock_scale: crate::dock::icon_scale(),
+            dock_autohide: crate::dock::autohide(),
+            dock_color: crate::dock::color(),
             color: DEFAULT_COLOR,
             border_color: DEFAULT_BORDER_COLOR,
             timezone: 0,
@@ -211,6 +254,9 @@ impl Preferences {
                 area,
                 self.color,
                 self.border_color,
+                self.dock_scale,
+                self.dock_autohide,
+                self.dock_color,
                 &self.wallpaper[..self.wallpaper_len],
             ),
             1 => paint_about(platform, area),
@@ -247,6 +293,11 @@ impl Preferences {
                 self.tab = (self.tab + 1) % 3;
                 Outcome::Redraw
             }
+            // PageUp/PageDown переключают цвет дока на вкладке оформления.
+            crate::Key::PageUp if self.tab == 0 => self.cycle_dock_color(platform, -1),
+            crate::Key::PageDown if self.tab == 0 => {
+                self.cycle_dock_color(platform, 1)
+            }
             crate::Key::ArrowLeft if self.tab == 2 => {
                 self.adjust_timezone(platform, -1)
             }
@@ -265,6 +316,23 @@ impl Preferences {
             }
             _ => Outcome::Ignored,
         }
+    }
+
+    fn cycle_dock_color(&mut self, platform: &mut dyn Platform, steps: i32) -> Outcome {
+        let mut index = 0usize;
+
+        for (position, color) in DOCK_COLORS.iter().enumerate() {
+            if *color == self.dock_color {
+                index = position;
+                break;
+            }
+        }
+
+        let count = DOCK_COLORS.len();
+        let next = ((index as i32 + steps).rem_euclid(count as i32)) as usize;
+        self.dock_color = DOCK_COLORS[next];
+        crate::dock::set_color(self.dock_color);
+        Outcome::DockColorChanged
     }
 
     fn adjust_timezone(&mut self, platform: &mut dyn Platform, steps: i32) -> Outcome {
@@ -342,6 +410,63 @@ impl Preferences {
             return Outcome::Ignored;
         }
 
+        // Флажок автоскрытия дока.
+        let check_x = PALETTE_X;
+        let check_y = DOCK_AUTOHIDE_TOP;
+        if local_x >= check_x
+            && local_x < check_x + DOCK_AUTOHIDE_SIZE + 200
+            && local_y >= check_y
+            && local_y < check_y + DOCK_AUTOHIDE_SIZE + 4
+        {
+            self.dock_autohide = !self.dock_autohide;
+            crate::dock::set_autohide(self.dock_autohide);
+            return Outcome::DockAutohideChanged;
+        }
+
+        // Палитра цвета дока.
+        for index in 0..DOCK_COLORS.len() {
+            let column = index % DOCK_COLOR_COLUMNS;
+            let row = index / DOCK_COLOR_COLUMNS;
+            let x = DOCK_COLOR_X + column as i32 * (DOCK_COLOR_SWATCH + DOCK_COLOR_GAP);
+            let y = DOCK_COLOR_Y + row as i32 * (DOCK_COLOR_SWATCH + DOCK_COLOR_GAP);
+
+            if local_x >= x && local_x < x + DOCK_COLOR_SWATCH
+                && local_y >= y && local_y < y + DOCK_COLOR_SWATCH
+            {
+                if self.dock_color != DOCK_COLORS[index] {
+                    self.dock_color = DOCK_COLORS[index];
+                    crate::dock::set_color(self.dock_color);
+                    return Outcome::DockColorChanged;
+                }
+
+                return Outcome::Redraw;
+            }
+        }
+
+        // Ползунок размера дока.
+        let slider_x = DOCK_SLIDER_X;
+        let slider_y = DOCK_SLIDER_Y - 6;
+        let slider_width = DOCK_SLIDER_WIDTH;
+        let slider_height = DOCK_SLIDER_HEIGHT + 12;
+
+        if local_x >= slider_x - 8
+            && local_x <= slider_x + slider_width + 8
+            && local_y >= slider_y
+            && local_y <= slider_y + slider_height
+        {
+            let relative = (local_x - slider_x).clamp(0, slider_width);
+            let scale = 60 + (relative * 60 / slider_width);
+            let scale = ((scale + 5) / 10 * 10).clamp(60, 120);
+
+            if scale != self.dock_scale {
+                self.dock_scale = scale;
+                crate::dock::set_icon_scale(scale);
+                return Outcome::DockScaleChanged;
+            }
+
+            return Outcome::Redraw;
+        }
+
         for index in 0..PALETTE.len() {
             if swatch_rect(index).contains(local_x, local_y) {
                 return self.apply(platform, PALETTE[index]);
@@ -372,6 +497,9 @@ impl Preferences {
                 self.border_color,
                 &[],
                 &self.dock_hidden,
+                self.dock_scale,
+                self.dock_autohide,
+                self.dock_color,
             );
             return Outcome::WallpaperCleared;
         }
@@ -406,6 +534,9 @@ impl Preferences {
             self.border_color,
             &self.wallpaper[..self.wallpaper_len],
             &self.dock_hidden,
+            self.dock_scale,
+            self.dock_autohide,
+            self.dock_color,
         );
         Outcome::BackgroundChanged
     }
@@ -422,6 +553,9 @@ impl Preferences {
             color,
             &self.wallpaper[..self.wallpaper_len],
             &self.dock_hidden,
+            self.dock_scale,
+            self.dock_autohide,
+            self.dock_color,
         );
         Outcome::BorderChanged
     }
@@ -477,6 +611,9 @@ fn paint_look_and_feel(
     area: window::Rect,
     color: u32,
     border_color: u32,
+    dock_scale: i32,
+    box_autohide: bool,
+    dock_color: u32,
     wallpaper: &[u8],
 ) {
     platform.draw_text(
@@ -630,9 +767,148 @@ fn paint_look_and_feel(
         WINDOW_COLOR,
     );
 
+    // Ползунок размера дока.
     platform.draw_text(
         area.x + PALETTE_X,
-        area.y + 430,
+        area.y + DOCK_LABEL_TOP,
+        tr(Text::PrefDockSize),
+        SECTION_COLOR,
+        WINDOW_COLOR,
+    );
+
+    let track_x = area.x + DOCK_SLIDER_X;
+    let track_y = area.y + DOCK_SLIDER_Y;
+    platform.fill_rect(
+        track_x,
+        track_y,
+        DOCK_SLIDER_WIDTH,
+        DOCK_SLIDER_HEIGHT,
+        BUTTON_COLOR,
+    );
+
+    let fraction = ((dock_scale - 60) as i32 * DOCK_SLIDER_WIDTH / 60).clamp(0, DOCK_SLIDER_WIDTH);
+    platform.fill_rect(
+        track_x,
+        track_y,
+        fraction.max(1),
+        DOCK_SLIDER_HEIGHT,
+        TAB_ACTIVE,
+    );
+
+    let knob_x = track_x + fraction - DOCK_KNOB_WIDTH / 2;
+    platform.fill_rect(
+        knob_x,
+        track_y - 4,
+        DOCK_KNOB_WIDTH,
+        DOCK_SLIDER_HEIGHT + 8,
+        0x00ffffff,
+    );
+    platform.draw_rect(
+        knob_x,
+        track_y - 4,
+        DOCK_KNOB_WIDTH,
+        DOCK_SLIDER_HEIGHT + 8,
+        BUTTON_BORDER,
+    );
+
+    let mut percent = [b'0'; 4];
+    let mut percent_len = 0usize;
+    let mut value = dock_scale.max(0);
+
+    if value >= 100 {
+        percent[0] = b'1';
+        percent_len = 1;
+        value -= 100;
+        percent[1] = b'0' + (value / 10) as u8;
+        percent[2] = b'0' + (value % 10) as u8;
+        percent_len = 3;
+    } else {
+        percent[0] = b'0' + (value / 10) as u8;
+        percent[1] = b'0' + (value % 10) as u8;
+        percent_len = 2;
+    }
+
+    percent[percent_len] = b'%';
+    percent_len += 1;
+    platform.draw_text(
+        track_x + DOCK_SLIDER_WIDTH + 12,
+        track_y - 1,
+        &percent[..percent_len],
+        TEXT_COLOR,
+        WINDOW_COLOR,
+    );
+
+    // Автоскрытие дока.
+    let check_x = area.x + PALETTE_X;
+    let check_y = area.y + DOCK_AUTOHIDE_TOP;
+    platform.fill_rect(
+        check_x,
+        check_y,
+        DOCK_AUTOHIDE_SIZE,
+        DOCK_AUTOHIDE_SIZE,
+        BUTTON_COLOR,
+    );
+    platform.draw_rect(
+        check_x,
+        check_y,
+        DOCK_AUTOHIDE_SIZE,
+        DOCK_AUTOHIDE_SIZE,
+        BUTTON_BORDER,
+    );
+
+    if box_autohide {
+        platform.fill_rect(check_x + 4, check_y + 4, 8, 8, TAB_ACTIVE);
+    }
+
+    platform.draw_text(
+        check_x + DOCK_AUTOHIDE_SIZE + 8,
+        check_y,
+        tr(Text::PrefDockAutohide),
+        TEXT_COLOR,
+        WINDOW_COLOR,
+    );
+
+    // Цвет дока.
+    platform.draw_text(
+        area.x + PALETTE_X,
+        area.y + DOCK_COLOR_LABEL_TOP,
+        tr(Text::PrefDockColor),
+        SECTION_COLOR,
+        WINDOW_COLOR,
+    );
+
+    for index in 0..DOCK_COLORS.len() {
+        let column = index % DOCK_COLOR_COLUMNS;
+        let row = index / DOCK_COLOR_COLUMNS;
+        let x = area.x + DOCK_COLOR_X + column as i32 * (DOCK_COLOR_SWATCH + DOCK_COLOR_GAP);
+        let y = area.y + DOCK_COLOR_Y + row as i32 * (DOCK_COLOR_SWATCH + DOCK_COLOR_GAP);
+        platform.fill_rect(x, y, DOCK_COLOR_SWATCH, DOCK_COLOR_SWATCH, DOCK_COLORS[index]);
+
+        if DOCK_COLORS[index] == dock_color {
+            platform.draw_rect(x - 2, y - 2, DOCK_COLOR_SWATCH + 4, DOCK_COLOR_SWATCH + 4, 0x00ffffff);
+            platform.draw_rect(x - 3, y - 3, DOCK_COLOR_SWATCH + 6, DOCK_COLOR_SWATCH + 6, TAB_ACTIVE);
+        } else {
+            platform.draw_rect(x, y, DOCK_COLOR_SWATCH, DOCK_COLOR_SWATCH, BUTTON_BORDER);
+        }
+    }
+
+    // Образец выбранного цвета дока.
+    let preview_x = area.x + 430;
+    let preview_y = area.y + DOCK_COLOR_Y;
+    platform.fill_rect(preview_x, preview_y, 70, 30, dock_color);
+    platform.draw_rect(preview_x, preview_y, 70, 30, BUTTON_BORDER);
+
+    platform.draw_text(
+        area.x + 430,
+        area.y + DOCK_COLOR_Y + 34,
+        b"PgUp/PgDn",
+        HINT_COLOR,
+        WINDOW_COLOR,
+    );
+
+    platform.draw_text(
+        area.x + PALETTE_X,
+        area.y + 548,
         tr(Text::PrefSavedAutomatically),
         HINT_COLOR,
         WINDOW_COLOR,
@@ -1067,6 +1343,9 @@ pub struct Config {
     pub wallpaper: [u8; WALLPAPER_CAPACITY],
     pub wallpaper_len: usize,
     pub dock_hidden: [bool; APP_COUNT],
+    pub dock_scale: i32,
+    pub dock_autohide: bool,
+    pub dock_color: u32,
 }
 
 impl Config {
@@ -1077,6 +1356,9 @@ impl Config {
             wallpaper: [0; WALLPAPER_CAPACITY],
             wallpaper_len: 0,
             dock_hidden: [false; APP_COUNT],
+            dock_scale: 100,
+            dock_autohide: false,
+            dock_color: 0x001a222b,
         }
     }
 }
@@ -1110,6 +1392,9 @@ pub fn save(
     border_color: u32,
     wallpaper: &[u8],
     dock_hidden: &[bool; APP_COUNT],
+    dock_scale: i32,
+    dock_autohide: bool,
+    dock_color: u32,
 ) -> bool {
     let mut path = [0u8; 128];
     let Some(path_len) = config_path(platform, &mut path) else {
@@ -1154,6 +1439,56 @@ pub fn save(
     text[length] = b'\n';
     length += 1;
 
+    for &byte in b"dock_size=" {
+        text[length] = byte;
+        length += 1;
+    }
+
+    let mut size_digits = [0u8; 4];
+    let mut size_len = 0usize;
+    let mut size = dock_scale.max(0);
+
+    if size == 0 {
+        size_digits[0] = b'0';
+        size_len = 1;
+    } else {
+        while size > 0 && size_len < size_digits.len() {
+            size_digits[size_len] = b'0' + (size % 10) as u8;
+            size /= 10;
+            size_len += 1;
+        }
+    }
+
+    while size_len > 0 {
+        size_len -= 1;
+        text[length] = size_digits[size_len];
+        length += 1;
+    }
+
+    text[length] = b'\n';
+    length += 1;
+
+    for &byte in b"dock_autohide=" {
+        text[length] = byte;
+        length += 1;
+    }
+
+    text[length] = if dock_autohide { b'1' } else { b'0' };
+    length += 1;
+    text[length] = b'\n';
+    length += 1;
+
+    for &byte in b"dock_color=" {
+        text[length] = byte;
+        length += 1;
+    }
+
+    hex_encode(dock_color, &mut hex);
+    text[length..length + 6].copy_from_slice(&hex);
+    length += 6;
+    text[length] = b'\n';
+    length += 1;
+
     if !wallpaper.is_empty() {
         for &byte in b"wallpaper=" {
             text[length] = byte;
@@ -1195,6 +1530,24 @@ fn parse(text: &[u8], config: &mut Config) {
                 .copy_from_slice(&value[..config.wallpaper_len]);
         } else if let Some(value) = line.strip_prefix(b"dock_hidden=") {
             config.dock_hidden = parse_dock_hidden(value);
+        } else if let Some(value) = line.strip_prefix(b"dock_size=") {
+            let mut number = 0i32;
+            let mut digits = 0;
+
+            for &byte in value {
+                if byte.is_ascii_digit() {
+                    number = number.saturating_mul(10).saturating_add((byte - b'0') as i32);
+                    digits += 1;
+                }
+            }
+
+            if digits > 0 {
+                config.dock_scale = number.clamp(60, 120);
+            }
+        } else if let Some(value) = line.strip_prefix(b"dock_autohide=") {
+            config.dock_autohide = value.first() == Some(&b'1');
+        } else if let Some(value) = line.strip_prefix(b"dock_color=") {
+            config.dock_color = parse_color(value);
         }
     }
 }

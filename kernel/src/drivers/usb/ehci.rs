@@ -522,6 +522,7 @@ pub fn init() -> bool {
     }
 
     scan_ports();
+    storage_probe();
 
     true
 }
@@ -990,6 +991,7 @@ fn enumerate(port: usize) -> Option<Kind> {
 
     let endpoint = hid::find(&configuration[..total_length]);
     let (bulk_in, bulk_out) = device::find_bulk(&configuration[..total_length]);
+    let storage = device::find_storage(&configuration[..total_length]);
     let identity = device::identity(&device_descriptor);
 
     // SET_CONFIGURATION нужен даже неподдерживаемому устройству.
@@ -998,7 +1000,9 @@ fn enumerate(port: usize) -> Option<Kind> {
     let Some(endpoint) = endpoint else {
         // Vendor-specific устройство: Wi-Fi адаптер опознаём по VID/PID,
         // bulk-эндпоинты запоминаем для следующего этапа.
-        let kind = if device::is_wifi(identity) {
+        let kind = if storage.is_some() {
+            Kind::Storage
+        } else if device::is_wifi(identity) {
             Kind::Wifi
         } else {
             Kind::Unsupported
@@ -1064,6 +1068,274 @@ fn enumerate(port: usize) -> Option<Kind> {
     arm_device(port, &device);
 
     Some(endpoint.kind)
+}
+
+
+// --- USB mass-storage (BOT/SCSI) на EHCI ---
+
+const MAX_USB_STORAGE: usize = 4;
+const USB_SECTOR: usize = 512;
+
+#[derive(Clone, Copy)]
+struct EhciStorage {
+    present: bool,
+    port: usize,
+    sectors: u32,
+}
+
+impl EhciStorage {
+    const EMPTY: Self = Self {
+        present: false,
+        port: 0,
+        sectors: 0,
+    };
+}
+
+#[repr(C, align(64))]
+struct StorageBytes<const N: usize> {
+    bytes: [u8; N],
+}
+
+static mut EHCI_STORAGE: [EhciStorage; MAX_USB_STORAGE] = [EhciStorage::EMPTY; MAX_USB_STORAGE];
+static mut EHCI_STORAGE_COUNT: usize = 0;
+static mut EHCI_TAG: u32 = 1;
+static mut EHCI_CBW: StorageBytes<64> = StorageBytes { bytes: [0; 64] };
+static mut EHCI_CSW: StorageBytes<64> = StorageBytes { bytes: [0; 64] };
+static mut EHCI_DATA: StorageBytes<4096> = StorageBytes { bytes: [0; 4096] };
+
+unsafe fn storage_bulk(port: usize, data_in: bool, buffer: &mut [u8]) -> bool {
+    unsafe {
+        let device = DEVICES[port];
+        let Some(endpoint) = (if data_in { device.bulk_in } else { device.bulk_out }) else {
+            return false;
+        };
+        let toggle = if data_in {
+            device.bulk_in_toggle
+        } else {
+            device.bulk_out_toggle
+        };
+
+        if bulk_transfer(
+            device.address,
+            endpoint.address & 0x0f,
+            endpoint.max_packet,
+            toggle,
+            data_in,
+            buffer,
+        )
+        .is_none()
+        {
+            return false;
+        }
+
+        if data_in {
+            DEVICES[port].bulk_in_toggle = !toggle;
+        } else {
+            DEVICES[port].bulk_out_toggle = !toggle;
+        }
+
+        true
+    }
+}
+
+unsafe fn storage_bot(
+    storage: EhciStorage,
+    cdb: &[u8],
+    data_length: u32,
+    direction_in: bool,
+) -> Option<&'static [u8]> {
+    unsafe {
+        let cbw = core::slice::from_raw_parts_mut(
+            core::ptr::addr_of_mut!(EHCI_CBW.bytes) as *mut u8,
+            31,
+        );
+        for byte in cbw.iter_mut() {
+            *byte = 0;
+        }
+
+        let tag = EHCI_TAG;
+        EHCI_TAG = EHCI_TAG.wrapping_add(1).max(1);
+
+        cbw[0..4].copy_from_slice(&0x4342_5355u32.to_le_bytes());
+        cbw[4..8].copy_from_slice(&tag.to_le_bytes());
+        cbw[8..12].copy_from_slice(&data_length.to_le_bytes());
+        cbw[12] = if direction_in { 0x80 } else { 0x00 };
+        cbw[13] = 0;
+        cbw[14] = cdb.len().min(16) as u8;
+
+        let length = (cdb.len() as usize).min(16);
+        cbw[15..15 + length].copy_from_slice(&cdb[..length]);
+
+        if !storage_bulk(storage.port, false, cbw) {
+            return None;
+        }
+
+        if data_length > 0 {
+            let data = core::slice::from_raw_parts_mut(
+                core::ptr::addr_of_mut!(EHCI_DATA.bytes) as *mut u8,
+                data_length as usize,
+            );
+
+            if !storage_bulk(storage.port, direction_in, data) {
+                return None;
+            }
+        }
+
+        let csw = core::slice::from_raw_parts_mut(
+            core::ptr::addr_of_mut!(EHCI_CSW.bytes) as *mut u8,
+            13,
+        );
+
+        if !storage_bulk(storage.port, true, csw) {
+            return None;
+        }
+
+        if &csw[0..4] != b"USBS" || csw[12] != 0 {
+            return None;
+        }
+
+        Some(core::slice::from_raw_parts(
+            core::ptr::addr_of!(EHCI_DATA.bytes) as *const u8,
+            data_length as usize,
+        ))
+    }
+}
+
+/// Определяет EHCI mass-storage устройства и их размеры.
+pub(crate) fn storage_probe() {
+    unsafe {
+        for port in 0..PORTS {
+            let device = DEVICES[port];
+
+            if !device.present || device.kind != Kind::Storage {
+                continue;
+            }
+
+            if EHCI_STORAGE[..EHCI_STORAGE_COUNT]
+                .iter()
+                .any(|storage| storage.present && storage.port == port)
+            {
+                continue;
+            }
+
+            if EHCI_STORAGE_COUNT >= MAX_USB_STORAGE {
+                break;
+            }
+
+            let mut storage = EhciStorage {
+                present: true,
+                port,
+                sectors: 0,
+            };
+
+            EHCI_STORAGE[EHCI_STORAGE_COUNT] = storage;
+            EHCI_STORAGE_COUNT += 1;
+
+            let inquiry = [0x12u8, 0, 0, 0, 36, 0];
+            let _ = storage_bot(storage, &inquiry, 36, true);
+
+            let cdb = [0x25u8, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+            if let Some(data) = storage_bot(storage, &cdb, 8, true) {
+                if data.len() >= 8 {
+                    let last = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+                    let block = u16::from_be_bytes([data[6], data[7]]);
+
+                    if block == USB_SECTOR as u16 {
+                        storage.sectors = last.saturating_add(1);
+                        EHCI_STORAGE[EHCI_STORAGE_COUNT - 1] = storage;
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn storage_count() -> usize {
+    unsafe { EHCI_STORAGE_COUNT }
+}
+
+pub(crate) fn storage_sectors(index: usize) -> u32 {
+    unsafe {
+        if index < EHCI_STORAGE_COUNT {
+            EHCI_STORAGE[index].sectors
+        } else {
+            0
+        }
+    }
+}
+
+pub(crate) fn storage_read(index: usize, lba: u32, buffer: &mut [u8; USB_SECTOR]) -> bool {
+    unsafe {
+        if index >= EHCI_STORAGE_COUNT {
+            return false;
+        }
+
+        let storage = EHCI_STORAGE[index];
+
+        if lba >= storage.sectors {
+            return false;
+        }
+
+        let cdb = [
+            0x28u8,
+            0,
+            (lba >> 24) as u8,
+            (lba >> 16) as u8,
+            (lba >> 8) as u8,
+            lba as u8,
+            0,
+            0,
+            1,
+            0,
+        ];
+
+        let Some(data) = storage_bot(storage, &cdb, USB_SECTOR as u32, true) else {
+            return false;
+        };
+
+        if data.len() < USB_SECTOR {
+            return false;
+        }
+
+        buffer.copy_from_slice(&data[..USB_SECTOR]);
+        true
+    }
+}
+
+pub(crate) fn storage_write(index: usize, lba: u32, buffer: &[u8; USB_SECTOR]) -> bool {
+    unsafe {
+        if index >= EHCI_STORAGE_COUNT {
+            return false;
+        }
+
+        let storage = EHCI_STORAGE[index];
+
+        if lba >= storage.sectors {
+            return false;
+        }
+
+        let data = core::slice::from_raw_parts_mut(
+            core::ptr::addr_of_mut!(EHCI_DATA.bytes) as *mut u8,
+            USB_SECTOR,
+        );
+        data.copy_from_slice(&buffer[..USB_SECTOR]);
+
+        let cdb = [
+            0x2Au8,
+            0,
+            (lba >> 24) as u8,
+            (lba >> 16) as u8,
+            (lba >> 8) as u8,
+            lba as u8,
+            0,
+            0,
+            1,
+            0,
+        ];
+
+        storage_bot(storage, &cdb, USB_SECTOR as u32, false).is_some()
+    }
 }
 
 fn scan_ports() {
@@ -1451,6 +1723,7 @@ pub fn print_info(start_row: usize) -> usize {
                     device::name(device.identity)
                         .unwrap_or(b"Wi-Fi adapter"),
                 ),
+                Kind::Storage => push_bytes(&mut line, &mut len, b"mass storage"),
                 Kind::Unsupported => {
                     push_bytes(&mut line, &mut len, b"unsupported device")
                 }

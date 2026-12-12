@@ -66,7 +66,7 @@ fn put_guid(target: &mut [u8], data1: u32, data2: u16, data3: u16, tail: [u8; 8]
     target[8..16].copy_from_slice(&tail);
 }
 
-fn write_gpt(capacity: u64) -> bool {
+fn write_gpt(capacity: u64, ext4_start: u64) -> bool {
     let mut entries = [0u8; 128 * 128];
     put_guid(
         &mut entries[0..16],
@@ -88,6 +88,33 @@ fn write_gpt(capacity: u64) -> bool {
     let name = "EFI System";
     for (index, character) in name.bytes().enumerate() {
         entries[56 + index * 2] = character;
+    }
+
+    // Второй раздел: Linux filesystem (ext4) с системой.
+    if ext4_start < capacity {
+        let root = 128;
+        put_guid(
+            &mut entries[root..root + 16],
+            0x0fc6_3daf,
+            0x8483,
+            0x4772,
+            [0x8e, 0x79, 0x3d, 0x69, 0xd8, 0x47, 0x7d, 0xe4],
+        );
+        put_guid(
+            &mut entries[root + 16..root + 32],
+            0x5045_5246,
+            0x5200,
+            0x4f4f,
+            [0x54, 0x46, 0x53, 0x30, 0x34, 0x30, 0x30, 0x31],
+        );
+        entries[root + 32..root + 40].copy_from_slice(&ext4_start.to_le_bytes());
+        entries[root + 40..root + 48]
+            .copy_from_slice(&(capacity - 34).to_le_bytes());
+
+        let name = "Perfix Root";
+        for (index, character) in name.bytes().enumerate() {
+            entries[root + 56 + index * 2] = character;
+        }
     }
 
     let mut mbr = [0u8; 512];
@@ -225,14 +252,7 @@ fn dir_entry(buffer: &mut [u8], slot: usize, name: &[u8], attr: u8, cluster: u32
     entry[28..32].copy_from_slice(&size.to_le_bytes());
 }
 
-fn write_esp(capacity: u64) -> bool {
-    let kernel_size = unsafe {
-        (core::ptr::addr_of!(__kernel_end) as usize - KERNEL_BASE) as u32
-    };
-    let kernel: &[u8] = unsafe {
-        core::slice::from_raw_parts(KERNEL_BASE as *const u8, kernel_size as usize)
-    };
-
+fn write_esp(_capacity: u64, kernel: &[u8]) -> bool {
     let mut boot = [0u8; 512];
     boot[0] = 0xeb;
     boot[1] = 0x3c;
@@ -316,12 +336,36 @@ fn write_esp(capacity: u64) -> bool {
 }
 
 pub fn install() -> bool {
+    install_with_options(true, 0, b"en", b"", b"", b"")
+}
+
+pub fn install_with_options(
+    format: bool,
+    timezone_minutes: i32,
+    locale: &[u8],
+    username: &[u8],
+    password: &[u8],
+    super_password: &[u8],
+) -> bool {
     if !virtio_blk_use_second() {
         uart_write(b"install: second disk not found\n");
         return false;
     }
 
-    let capacity = virtio_blk_capacity();
+    let mut capacity = virtio_blk_capacity();
+
+    // Первый выбранный virtio-blk может быть не целевым: выбираем диск,
+    // который достаточно велик для ESP + ext4 (если текущий мал —
+    // переключаемся на второй).
+    if capacity < ESP_START + ESP_SECTORS + 64 && virtio_blk_use_second() {
+        let other = virtio_blk_capacity();
+
+        if other > capacity {
+            capacity = other;
+        } else {
+            virtio_blk_restore_first();
+        }
+    }
 
     if capacity < ESP_START + ESP_SECTORS + 64 {
         uart_write(b"install: disk too small\n");
@@ -329,9 +373,12 @@ pub fn install() -> bool {
         return false;
     }
 
+    let ext4_start = ESP_START + ESP_SECTORS;
+    let ext4_sectors = (capacity - 34).saturating_sub(ext4_start);
+
     uart_write(b"install: writing GPT...\n");
 
-    if !write_gpt(capacity) {
+    if !write_gpt(capacity, ext4_start) {
         uart_write(b"install: GPT failed\n");
         virtio_blk_restore_first();
         return false;
@@ -339,13 +386,284 @@ pub fn install() -> bool {
 
     uart_write(b"install: writing ESP...\n");
 
-    if !write_esp(capacity) {
+    let kernel_size = unsafe {
+        (core::ptr::addr_of!(__kernel_end) as usize - KERNEL_BASE) as usize
+    };
+    let kernel = unsafe { core::slice::from_raw_parts(KERNEL_BASE as *const u8, kernel_size) };
+
+    if !write_esp(capacity, kernel) {
         uart_write(b"install: ESP failed\n");
+        virtio_blk_restore_first();
+        return false;
+    }
+
+    uart_write(b"install: formatting ext4...\n");
+
+    let device = fs::ext4::AtaDevice::new(0);
+
+    let existing = !format
+        && ext4::Ext4::mount_read_write(&device, ext4_start as u32, ext4_sectors as u32)
+            .is_ok();
+
+    if !existing
+        && ext4::format_ext4(&device, ext4_start as u32, ext4_sectors as u32).is_err()
+    {
+        uart_write(b"install: ext4 format failed\n");
+        virtio_blk_restore_first();
+        return false;
+    }
+
+    let Ok(filesystem) = ext4::Ext4::mount_read_write(
+        &device,
+        ext4_start as u32,
+        ext4_sectors as u32,
+    ) else {
+        uart_write(b"install: ext4 mount failed\n");
+        virtio_blk_restore_first();
+        return false;
+    };
+
+    if !write_root_files(
+        &filesystem,
+        timezone_minutes,
+        locale,
+        username,
+        password,
+        super_password,
+    ) {
+        uart_write(b"install: root files failed\n");
         virtio_blk_restore_first();
         return false;
     }
 
     virtio_blk_restore_first();
     uart_write(b"install: done\n");
+    true
+}
+
+/// Обновляет ядро на ESP из `/PERFIX.IMG` в ext4.
+///
+/// Используется после `elev pfpak upgrade perfix` на установленной
+/// aarch64-системе: pfpak обновляет файлы в ext4, а EFI-загрузчик читает
+/// ядро с FAT-раздела ESP.
+pub fn update_esp_from_file() -> bool {
+    if !crate::mount_filesystem() {
+        return false;
+    }
+
+    let Some(filesystem) = (unsafe {
+        (*core::ptr::addr_of!(crate::FILESYSTEM)).as_ref()
+    }) else {
+        return false;
+    };
+
+    // Новый пакет кладёт сжатый образ PERFIX.IMG.gz (укладывается в лимиты
+    // tar), старый — несжатый PERFIX.IMG.
+    let compressed = filesystem.find_inode_path(b"PERFIX.IMG.gz").ok().flatten();
+    let plain = filesystem.find_inode_path(b"PERFIX.IMG").ok().flatten();
+    let Some(inode) = compressed.or(plain) else {
+        return false;
+    };
+    let is_gzip = compressed.is_some();
+    let Ok(info) = filesystem.read_inode(inode) else {
+        return false;
+    };
+
+    if info.is_directory || info.size == 0 || info.size > 32 * 1024 * 1024 {
+        return false;
+    }
+
+    let Some(input_buffer) = crate::allocate(info.size + 4096, 4096) else {
+        return false;
+    };
+    let input = unsafe {
+        core::slice::from_raw_parts_mut(input_buffer as *mut u8, info.size as usize)
+    };
+    let mut offset = 0u64;
+
+    while (offset as usize) < input.len() {
+        match filesystem.read_file(inode, offset, &mut input[offset as usize..]) {
+            Ok(0) => break,
+            Ok(count) => offset += count as u64,
+            Err(_) => return false,
+        }
+    }
+
+    let input = &input[..offset as usize];
+    let mut kernel_storage = [0u8; 0];
+    let mut decompressed: Option<&mut [u8]> = None;
+
+    if is_gzip {
+        struct Sink<'a> {
+            data: &'a mut [u8],
+            length: usize,
+        }
+
+        impl<'a> crate::pfpak::inflate::Sink for Sink<'a> {
+            fn write(&mut self, data: &[u8]) -> Result<(), crate::pfpak::inflate::Error> {
+                if self.length + data.len() > self.data.len() {
+                    return Err(b"kernel image is too large");
+                }
+
+                self.data[self.length..self.length + data.len()].copy_from_slice(data);
+                self.length += data.len();
+                Ok(())
+            }
+        }
+
+        let Some(output_buffer) = crate::allocate(32 * 1024 * 1024, 4096) else {
+            return false;
+        };
+        let output = unsafe {
+            core::slice::from_raw_parts_mut(output_buffer as *mut u8, 32 * 1024 * 1024)
+        };
+        let mut sink = Sink { data: output, length: 0 };
+
+        if crate::pfpak::inflate::gunzip(input, &mut sink).is_err() || sink.length == 0 {
+            return false;
+        }
+
+        decompressed = Some(&mut sink.data[..sink.length]);
+    }
+
+    let _ = &mut kernel_storage;
+
+    // Находим ESP на одном из дисков.
+    crate::scan_partitions();
+    let count = unsafe { crate::PARTITION_COUNT };
+    let mut esp = None;
+
+    for index in 0..count {
+        let partition = unsafe { crate::PARTITIONS[index] };
+
+        if partition.kind == 2 {
+            esp = Some(partition);
+            break;
+        }
+    }
+
+    let Some(partition) = esp else {
+        return false;
+    };
+
+    if partition.start as u64 != ESP_START {
+        return false;
+    }
+
+    if !crate::blk_activate(partition.device as usize) {
+        return false;
+    }
+
+    let capacity = crate::virtio_blk_capacity();
+    let kernel = match decompressed {
+        Some(kernel) => kernel,
+        None => input,
+    };
+    write_esp(capacity, kernel)
+}
+
+/// Создаёт минимальную систему в ext4-разделе.
+fn write_root_files(
+    filesystem: &ext4::Ext4<'_, fs::ext4::AtaDevice>,
+    timezone_minutes: i32,
+    locale: &[u8],
+    username: &[u8],
+    password: &[u8],
+    super_password: &[u8],
+) -> bool {
+    for path in [&b"/etc"[..], b"/etc/pfpak", b"/etc/ssl", b"/etc/ssl/certs"] {
+        let _ = filesystem.mkdir_path(path);
+    }
+
+    let repo = b"https://raw.githubusercontent.com/Densikasrv/pfpak-repo/tree/main/pfpak RELEASE:archupd\n";
+    let _ = filesystem.write_file_path(b"/etc/pfpak/repo.list", repo);
+    let _ = filesystem.write_file_path(b"/etc/pfpak/arch", b"aarch64\n");
+    let mut locale_file = [0u8; 3];
+    let locale_code = if locale.len() >= 2 { &locale[..2] } else { b"en" };
+    locale_file[..locale_code.len()].copy_from_slice(locale_code);
+    locale_file[locale_code.len()] = b'\n';
+    let _ = filesystem.write_file_path(b"/etc/locale", &locale_file[..locale_code.len() + 1]);
+
+    // Часовой пояс в минутах, как его читает оболочка (`/etc/timezone`).
+    let mut zone = [0u8; 8];
+    let mut zone_len = 0usize;
+    let mut value = timezone_minutes;
+
+    if value < 0 {
+        zone[zone_len] = b'-';
+        zone_len += 1;
+        value = -value;
+    }
+
+    let mut digits = [0u8; 4];
+    let mut count = 0usize;
+
+    if value == 0 {
+        digits[0] = b'0';
+        count = 1;
+    } else {
+        while value > 0 && count < digits.len() {
+            digits[count] = b'0' + (value % 60) as u8;
+            value /= 60;
+            count += 1;
+        }
+    }
+
+    while count > 0 {
+        count -= 1;
+        zone[zone_len] = digits[count];
+        zone_len += 1;
+    }
+
+    zone[zone_len] = b'\n';
+    zone_len += 1;
+    let _ = filesystem.write_file_path(b"/etc/timezone", &zone[..zone_len]);
+
+    // Учётные записи: только еслиGUI-установщик передал имя и пароли.
+    if crate::auth::valid_username(username) && !password.is_empty() && !super_password.is_empty() {
+        let _ = filesystem.mkdir_path(b"/home");
+        let mut home = [0u8; 32];
+        let mut home_len = 0usize;
+
+        for &byte in b"/home/" {
+            home[home_len] = byte;
+            home_len += 1;
+        }
+
+        for &byte in username {
+            if home_len < home.len() {
+                home[home_len] = byte;
+                home_len += 1;
+            }
+        }
+
+        let _ = filesystem.mkdir_path(&home[..home_len]);
+
+        let mut accounts = [0u8; 512];
+
+        if let Some(length) = crate::auth::build_accounts(
+            username,
+            password,
+            super_password,
+            &mut accounts,
+        ) {
+            let _ = filesystem.write_file_path(b"/etc/users", &accounts[..length]);
+        }
+    }
+
+    let mut bundle = [0u8; 8192];
+
+    if let Some(length) = crate::tls::write_ca_bundle(&mut bundle) {
+        let _ = filesystem.write_file_path(b"/etc/ssl/certs/ca-certificates.crt", &bundle[..length]);
+    }
+
+    let manifest = b"name: perfix\nversion: 0.4.1\nmaintainer: Densikasrv\ndescription: Perfix kernel\nsize: 0\ndepends:\nfiles:\n/PERFIX.IMG\n";
+    let _ = filesystem.mkdir_path(b"/etc/pfpak/InstalledPaks");
+    let _ = filesystem.mkdir_path(b"/etc/pfpak/InstalledPaks/perfix");
+    let _ = filesystem.write_file_path(
+        b"/etc/pfpak/InstalledPaks/perfix/MANIFEST",
+        manifest,
+    );
+
     true
 }

@@ -9,7 +9,7 @@
 //! Распаковка ограничена белым списком путей, запрещает `..`, ссылки и
 //! специальные файлы, а размеры архива, файла и всего пакета ограничены.
 
-mod inflate;
+pub mod inflate;
 mod manifest;
 mod paths;
 mod repo;
@@ -104,6 +104,7 @@ pub fn run(argument: &[u8], row: usize) -> usize {
         }
         b"list" => list(&mut printer),
         b"info" => info(rest, &mut printer),
+        b"search" => search(rest, &mut printer),
         b"install" => modifying(rest, &mut printer, install_command),
         b"remove" => modifying(rest, &mut printer, remove_command),
         b"update" => modifying(rest, &mut printer, update_command),
@@ -141,6 +142,7 @@ fn print_usage(printer: &mut Printer) {
     printer.line(b"pfpak - Perfix package manager");
     printer.line(b"  pfpak list");
     printer.line(b"  pfpak info <package>");
+    printer.line(b"  pfpak search <text>");
     printer.line(b"  elev pfpak install <package>");
     printer.line(b"  elev pfpak remove <package>");
     printer.line(b"  elev pfpak update");
@@ -331,6 +333,163 @@ pub fn installed_count() -> usize {
     });
 
     count
+}
+
+/// Поиск пакетов по имени, описанию и категории в репозиториях.
+fn search(argument: &[u8], printer: &mut Printer) -> Result<(), store::Error> {
+    let query = trim(argument);
+
+    if query.is_empty() || query.len() > 64 {
+        return Err(b"usage: pfpak search <text>");
+    }
+
+    let (repos, count) = load_repos()?;
+    let mark = arena::mark();
+    let Some(manifest_buffer) = arena::allocate(MANIFEST_CAPACITY, 16) else {
+        arena::release(mark);
+        return Err(b"not enough memory");
+    };
+    let Some(index_buffer) = arena::allocate(16384, 16) else {
+        arena::release(mark);
+        return Err(b"not enough memory");
+    };
+
+    let mut found = 0usize;
+    let mut last_error: store::Error = b"no repositories";
+    let mut repositories_read = false;
+
+    for repo in &repos[..count] {
+        let mut url = [0u8; 512];
+        let Some(url_length) = repo::build_index_url(repo, &mut url) else {
+            continue;
+        };
+
+        let index_length = match http::fetch(&url[..url_length], index_buffer, false, 20) {
+            Ok(response) if (200..300).contains(&response.status) => {
+                let start = response.body_start;
+                let end = response.body_end;
+
+                if start > end || end > index_buffer.len() {
+                    last_error = b"malformed INDEX";
+                    continue;
+                }
+
+                index_buffer.copy_within(start..end, 0);
+                repositories_read = true;
+                end - start
+            }
+            Ok(_) => {
+                last_error = b"no INDEX in repository";
+                continue;
+            }
+            Err(message) => {
+                last_error = message;
+                continue;
+            }
+        };
+
+        for line in index_buffer[..index_length].split(|&byte| byte == b'\n') {
+            let line = trim(line);
+
+            if line.is_empty() || line[0] == b'#' {
+                continue;
+            }
+
+            let Some(separator) = line.iter().position(|&byte| byte == b' ' || byte == b'\t') else {
+                continue;
+            };
+            let package = &line[..separator];
+            let version = trim(&line[separator..]);
+
+            if !paths::valid_package_name(package) {
+                continue;
+            }
+
+            let length = match fetch_manifest(package, manifest_buffer) {
+                Ok(length) => length,
+                Err(message) => {
+                    last_error = message;
+                    continue;
+                }
+            };
+            let data = &manifest_buffer[..length];
+            let description = manifest::field(data, b"description").unwrap_or(b"");
+            let category = manifest::field(data, b"category").unwrap_or(b"");
+
+            if !contains_ignore_case(package, query)
+                && !contains_ignore_case(description, query)
+                && !contains_ignore_case(category, query)
+            {
+                continue;
+            }
+
+            if found >= 32 {
+                break;
+            }
+
+            let mut output = [b' '; 160];
+            let mut output_length = 0usize;
+            push(&mut output, &mut output_length, b"  ");
+            push(&mut output, &mut output_length, package);
+            push(&mut output, &mut output_length, b" ");
+            push(&mut output, &mut output_length, version);
+            push(&mut output, &mut output_length, b" - ");
+            let room = output.len().saturating_sub(output_length);
+            let description = &description[..description.len().min(room)];
+            push(&mut output, &mut output_length, description);
+            printer.line(&output[..output_length]);
+            found += 1;
+        }
+
+        if found >= 32 {
+            break;
+        }
+    }
+
+    arena::release(mark);
+
+    if found == 0 {
+        if repositories_read {
+            printer.line(b"Nothing found");
+            return Ok(());
+        }
+
+        return Err(last_error);
+    }
+
+    let mut line = [b' '; 96];
+    let mut length = 0usize;
+    push(&mut line, &mut length, b"Found ");
+    push_dec(&mut line, &mut length, found);
+    if found == 32 {
+        push(&mut line, &mut length, b"+ package(s)");
+    } else {
+        push(&mut line, &mut length, b" package(s)");
+    }
+    printer.line(&line[..length]);
+    Ok(())
+}
+
+fn contains_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+
+    if haystack.len() < needle.len() {
+        return false;
+    }
+
+    for start in 0..=haystack.len() - needle.len() {
+        if haystack[start..start + needle.len()]
+            .iter()
+            .zip(needle.iter())
+            .all(|(left, right)| left.to_ascii_lowercase() == right.to_ascii_lowercase())
+        {
+            return true;
+        }
+    }
+
+    false
 }
 
 fn info(argument: &[u8], printer: &mut Printer) -> Result<(), store::Error> {
@@ -987,7 +1146,7 @@ fn fetch_archive(
                 continue;
             };
 
-            match http::fetch(&url[..url_length], buffer, false, 20) {
+            match http::fetch(&url[..url_length], buffer, false, 600) {
                 Ok(response) if (200..300).contains(&response.status) => {
                     let start = response.body_start;
                     let end = response.body_end;

@@ -12,6 +12,8 @@ use crate::{App, Platform, PROMPT_COLOR, TEXT_COLOR};
 
 /// Максимальное количество GUI-приложений pdesk.
 pub const APP_COUNT: usize = App::ALL.len();
+/// Слоты встроенных иконок: приложения + иконка перфоратора.
+pub const BUILTIN_ICON_SLOTS: usize = APP_COUNT + 1;
 
 /// Сколько пунктов в меню: все видимые приложения, выключение и выход.
 pub const MENU_EXTRA: usize = 3;
@@ -28,10 +30,180 @@ pub const DOCK_MARGIN: i32 = 12;
 pub const DOCK_HEIGHT: i32 = ICON_SIZE + 2 * DOCK_PADDING;
 /// Ширина области часов в правой части дока.
 pub const CLOCK_WIDTH: i32 = 80;
+/// Узкая область часов: только время без даты (при мелких иконках).
+pub const CLOCK_NARROW_WIDTH: i32 = 56;
 /// Отступ между иконками и часами.
 const CLOCK_GAP: i32 = 12;
 
+/// Текущий масштаб иконок дока в процентах (настраивается в Preferences).
+static mut ICON_SCALE: i32 = 100;
+/// Автоскрытие дока: показывать только при наведении на нижний край.
+static mut AUTOHIDE: bool = false;
+
+/// Включено ли автоскрытие дока.
+pub fn autohide() -> bool {
+    unsafe { AUTOHIDE }
+}
+
+/// Включает/выключает автоскрытие дока.
+pub fn set_autohide(value: bool) {
+    unsafe {
+        AUTOHIDE = value;
+    }
+}
+
+/// Текущий масштаб дока (60..120 %).
+pub fn icon_scale() -> i32 {
+    unsafe { ICON_SCALE }
+}
+
+/// Задаёт масштаб дока; значения вне 60..120 % ограничиваются.
+pub fn set_icon_scale(percent: i32) {
+    unsafe {
+        ICON_SCALE = percent.clamp(60, 120);
+    }
+}
+
+/// Загружает масштаб дока из `/etc/dock.conf`.
+pub fn load_settings(platform: &mut dyn Platform) {
+    let mut text = [0u8; 64];
+    let mut path = [0u8; 64];
+
+    if let Ok(info) = platform.load_text_file(b"/etc/dock.conf", &mut text, &mut path) {
+        for line in text[..info.length].split(|&byte| byte == b'\n') {
+            let line = if line.ends_with(b"\r") {
+                &line[..line.len() - 1]
+            } else {
+                line
+            };
+            let Some(equal) = line.iter().position(|&byte| byte == b'=') else {
+                continue;
+            };
+            let key = &line[..equal];
+            let value = &line[equal + 1..];
+
+            if key == b"size" {
+                let mut number = 0i32;
+                let mut digits = 0;
+
+                for &byte in value {
+                    if byte.is_ascii_digit() {
+                        number = number.saturating_mul(10).saturating_add((byte - b'0') as i32);
+                        digits += 1;
+                    }
+                }
+
+                if digits > 0 {
+                    set_icon_scale(number);
+                }
+            } else if key == b"autohide" {
+                set_autohide(value.first() == Some(&b'1'));
+            } else if key == b"color" {
+                let mut number = 0u32;
+                let mut digits = 0;
+
+                for &byte in value {
+                    if let Some(digit) = (byte as char).to_digit(16) {
+                        number = (number << 4) | digit;
+                        digits += 1;
+                    }
+                }
+
+                if digits == 6 {
+                    set_color(number);
+                }
+            }
+        }
+    }
+}
+
+/// Сохраняет масштаб дока в `/etc/dock.conf`.
+pub fn save_settings(platform: &mut dyn Platform) -> bool {
+    let mut text = [0u8; 32];
+    let mut length = 0usize;
+    let value = icon_scale();
+
+    for &byte in b"size=" {
+        text[length] = byte;
+        length += 1;
+    }
+
+    let mut digits = [0u8; 4];
+    let mut count = 0usize;
+    let mut value = value;
+
+    while value > 0 && count < digits.len() {
+        digits[count] = b'0' + (value % 10) as u8;
+        value /= 10;
+        count += 1;
+    }
+
+    while count > 0 {
+        count -= 1;
+        text[length] = digits[count];
+        length += 1;
+    }
+
+    text[length] = b'\n';
+    length += 1;
+
+    for &byte in b"autohide=" {
+        text[length] = byte;
+        length += 1;
+    }
+
+    text[length] = if autohide() { b'1' } else { b'0' };
+    length += 1;
+    text[length] = b'\n';
+    length += 1;
+
+    for &byte in b"color=" {
+        text[length] = byte;
+        length += 1;
+    }
+
+    let value = color();
+    for shift in [20u32, 16, 12, 8, 4, 0] {
+        let digit = ((value >> shift) & 0xf) as u8;
+        text[length] = if digit < 10 { b'0' + digit } else { b'a' + digit - 10 };
+        length += 1;
+    }
+
+    text[length] = b'\n';
+    length += 1;
+    platform.save_text_file(b"/etc/dock.conf", &text[..length]).is_ok()
+}
+
 const DOCK_COLOR: u32 = 0x001a222b;
+
+/// Текущий цвет фона дока (изменяется в Preferences).
+static mut DOCK_COLOR_VALUE: u32 = DOCK_COLOR;
+
+/// Текущий цвет дока.
+pub fn color() -> u32 {
+    unsafe { DOCK_COLOR_VALUE }
+}
+
+/// Задаёт цвет дока.
+pub fn set_color(value: u32) {
+    unsafe {
+        DOCK_COLOR_VALUE = value & 0x00ff_ffff;
+    }
+}
+
+/// Контрастный цвет текста для выбранного фона дока.
+fn text_color(background: u32) -> u32 {
+    let red = (background >> 16) & 0xff;
+    let green = (background >> 8) & 0xff;
+    let blue = background & 0xff;
+    let luminance = red * 299 + green * 587 + blue * 114;
+
+    if luminance > 128_000 {
+        0x0016_1c22
+    } else {
+        TEXT_COLOR
+    }
+}
 const DOCK_BORDER: u32 = 0x005a6a7a;
 const ICON_COLOR: u32 = 0x00161c22;
 const ICON_HOVER_COLOR: u32 = 0x002c5a7c;
@@ -57,6 +229,8 @@ pub enum Icon {
     Tetris,
     /// Змейка.
     Snake,
+    /// Магазин приложений PfPak Store.
+    Store,
     /// Текстовый редактор.
     Editor,
     /// Проигрыватель MP3 на PC Speaker.
@@ -116,6 +290,14 @@ pub struct Dock {
     pub external: usize,
     /// Индексы видимых встроенных приложений в порядке [`App::ALL`].
     slots: [usize; APP_COUNT],
+    /// Размер иконки с учётом масштаба и сжатия под ширину экрана.
+    icon_size: i32,
+    /// Промежуток между иконками.
+    gap: i32,
+    /// Ширина часов (0 — часы скрыты, если док не помещается).
+    clock_width: i32,
+    /// Показывать ли часы.
+    clock_visible: bool,
 }
 
 impl Dock {
@@ -142,17 +324,65 @@ impl Dock {
         let visible = count;
         let apps = visible + external;
         let items = apps + 1;
-        let count = items as i32;
-        let icons_width = count * ICON_SIZE + (count - 1) * ICON_GAP;
-        let width = 2 * DOCK_PADDING + icons_width + 2 * CLOCK_GAP + 1 + CLOCK_WIDTH;
+
+        // Планируем размер: масштаб из Preferences, затем автоматическое
+        // сжатие, чтобы док помещался в ширину экрана при любом числе
+        // приложений и разрешении.
+        let scale = icon_scale();
+        let mut icon_size = (ICON_SIZE * scale / 100).clamp(24, 72);
+        let mut gap = (ICON_GAP * scale / 100).clamp(3, 12);
+        // При мелких иконках часы показывают только время (одна строка),
+        // при крупных — время и дату.
+        let mut clock_width = if icon_size >= 40 {
+            CLOCK_WIDTH
+        } else {
+            CLOCK_NARROW_WIDTH
+        };
+        let mut clock_visible = true;
+        let max_width = (screen_width - 2 * DOCK_MARGIN).max(160);
+
+        let mut width = dock_width(items as i32, icon_size, gap, clock_width);
+        let mut iterations = 0usize;
+
+        while width > max_width && iterations < 128 {
+            iterations += 1;
+            if icon_size > 20 {
+                icon_size -= 2;
+            } else if gap > 2 {
+                gap -= 1;
+            } else if clock_visible {
+                clock_visible = false;
+            } else {
+                break;
+            }
+
+            clock_width = if icon_size >= 40 {
+                CLOCK_WIDTH
+            } else {
+                CLOCK_NARROW_WIDTH
+            };
+            width = if clock_visible {
+                dock_width(items as i32, icon_size, gap, clock_width)
+            } else {
+                dock_width(items as i32, icon_size, gap, 0)
+            };
+        }
+
+        let width = if clock_visible {
+            dock_width(items as i32, icon_size, gap, clock_width)
+        } else {
+            dock_width(items as i32, icon_size, gap, 0)
+        }
+        .min(max_width);
+        let height = icon_size + 2 * DOCK_PADDING;
         let x = ((screen_width - width) / 2).max(0);
-        let y = (screen_height - DOCK_HEIGHT - DOCK_MARGIN).max(0);
+        let y = (screen_height - height - DOCK_MARGIN).max(0);
 
         Self {
             x,
             y,
             width,
-            height: DOCK_HEIGHT,
+            height,
             items,
             apps,
             builtin,
@@ -160,6 +390,10 @@ impl Dock {
             menu_apps: builtin + external,
             external,
             slots,
+            icon_size,
+            gap,
+            clock_width: if clock_visible { clock_width } else { 0 },
+            clock_visible,
         }
     }
 
@@ -186,11 +420,12 @@ impl Dock {
     }
 
     pub fn item_rect(&self, index: usize) -> Rect {
+        let width = self.icon_size;
         Rect {
-            x: self.x + DOCK_PADDING + index as i32 * (ICON_SIZE + ICON_GAP),
+            x: self.x + DOCK_PADDING + index as i32 * (width + self.gap),
             y: self.y + DOCK_PADDING,
-            width: ICON_SIZE,
-            height: ICON_SIZE,
+            width,
+            height: width,
         }
     }
 
@@ -212,10 +447,12 @@ impl Dock {
         menu_open: bool,
         hover: Option<Hover>,
         clock: &[u8],
+        builtin_icons: &[Option<image::Surface>],
         external_icons: &[Option<image::Surface>],
         running: &[bool],
     ) {
-        platform.fill_rect(self.x, self.y, self.width, self.height, DOCK_COLOR);
+        let dock_color = color();
+        platform.fill_rect(self.x, self.y, self.width, self.height, dock_color);
         platform.draw_rect(self.x, self.y, self.width, self.height, DOCK_BORDER);
 
         for index in 0..self.items {
@@ -227,6 +464,7 @@ impl Dock {
                 self.icon(index),
                 self.item_rect(index),
                 highlighted,
+                builtin_icons,
                 external_icons,
             );
 
@@ -240,34 +478,59 @@ impl Dock {
         }
 
         // Разделитель между иконками и часами.
-        let divider_x = self.x + DOCK_PADDING
-            + self.items as i32 * ICON_SIZE
-            + (self.items as i32 - 1) * ICON_GAP
-            + CLOCK_GAP;
-        platform.fill_rect(
-            divider_x,
-            self.y + DOCK_PADDING,
-            1,
-            ICON_SIZE,
-            DOCK_BORDER,
-        );
+        if self.clock_visible {
+            let divider_x = self.x + DOCK_PADDING
+                + self.items as i32 * self.icon_size
+                + (self.items as i32 - 1) * self.gap
+                + CLOCK_GAP;
+            platform.fill_rect(
+                divider_x,
+                self.y + DOCK_PADDING,
+                1,
+                self.icon_size,
+                DOCK_BORDER,
+            );
 
-        paint_clock(platform, self.clock_rect(), clock);
+            paint_clock(
+                platform,
+                self.clock_rect(),
+                clock,
+                dock_color,
+                text_color(dock_color),
+            );
+        }
     }
 
     /// Область часов в правой части дока.
     pub fn clock_rect(&self) -> Rect {
         Rect {
-            x: self.x + self.width - DOCK_PADDING - CLOCK_WIDTH,
+            x: self.x + self.width - DOCK_PADDING - self.clock_width,
             y: self.y + DOCK_PADDING,
-            width: CLOCK_WIDTH,
-            height: ICON_SIZE,
+            width: self.clock_width,
+            height: self.icon_size,
         }
     }
 }
 
+/// Ширина дока при заданном размере иконок.
+fn dock_width(items: i32, icon: i32, gap: i32, clock: i32) -> i32 {
+    let icons = items * icon + (items - 1) * gap;
+
+    if clock > 0 {
+        2 * DOCK_PADDING + icons + 2 * CLOCK_GAP + 1 + clock
+    } else {
+        2 * DOCK_PADDING + icons
+    }
+}
+
 /// Рисует время и дату: две строки, разделённые `\n`.
-fn paint_clock(platform: &mut dyn Platform, rect: Rect, clock: &[u8]) {
+fn paint_clock(
+    platform: &mut dyn Platform,
+    rect: Rect,
+    clock: &[u8],
+    background: u32,
+    foreground: u32,
+) {
     let mut split = clock.len();
 
     for (index, &byte) in clock.iter().enumerate() {
@@ -279,8 +542,24 @@ fn paint_clock(platform: &mut dyn Platform, rect: Rect, clock: &[u8]) {
 
     let time = &clock[..split];
 
+    // Узкая область: только время, по центру по вертикали.
+    if rect.width < CLOCK_WIDTH {
+        if !time.is_empty() {
+            let width = time.len() as i32 * 8;
+            platform.draw_text(
+                rect.x + (rect.width - width).max(0) / 2,
+                rect.y + (rect.height - 16).max(0) / 2,
+                time,
+                foreground,
+                background,
+            );
+        }
+
+        return;
+    }
+
     if !time.is_empty() {
-        platform.draw_text(rect.x, rect.y + 6, time, TEXT_COLOR, DOCK_COLOR);
+        platform.draw_text(rect.x, rect.y + 6, time, foreground, background);
     }
 
     if split + 1 < clock.len() {
@@ -288,8 +567,8 @@ fn paint_clock(platform: &mut dyn Platform, rect: Rect, clock: &[u8]) {
             rect.x,
             rect.y + 26,
             &clock[split + 1..],
-            TEXT_COLOR,
-            DOCK_COLOR,
+            foreground,
+            background,
         );
     }
 }
@@ -309,6 +588,7 @@ fn builtin_icon(index: usize) -> Icon {
         8 => Icon::Music,
         9 => Icon::Irc,
         10 => Icon::Preferences,
+        11 => Icon::Store,
         _ => Icon::Installer,
     }
 }
@@ -319,12 +599,44 @@ fn paint_icon(
     icon: Icon,
     rect: Rect,
     highlighted: bool,
+    builtin_icons: &[Option<image::Surface>],
     external_icons: &[Option<image::Surface>],
 ) {
     let tile = if highlighted { ICON_HOVER_COLOR } else { ICON_COLOR };
 
     platform.fill_rect(rect.x, rect.y, rect.width, rect.height, tile);
     platform.draw_rect(rect.x, rect.y, rect.width, rect.height, DOCK_BORDER);
+
+    // Встроенные приложения используют BMP 48x48 из /usr/share/pdesk/icons,
+    // как и внешние. Если иконки нет, при малом размере рисуем букву,
+    // чтобы процедурный рисунок не вылезал за плитку.
+    let builtin_slot = builtin_slot(icon);
+    let builtin_surface = builtin_slot.and_then(|slot| builtin_icons.get(slot));
+
+    if let Some(Some(surface)) = builtin_surface {
+        image::blit_fit(
+            platform,
+            surface,
+            rect.x + 4,
+            rect.y + 4,
+            rect.width - 8,
+            rect.height - 8,
+        );
+        return;
+    }
+
+    if builtin_slot.is_some() && rect.width < 40 {
+        let label = icon_label(icon);
+
+        platform.draw_text(
+            rect.x + rect.width / 2 - 4,
+            rect.y + rect.height / 2 - 8,
+            &[label],
+            0x00a8bccc,
+            tile,
+        );
+        return;
+    }
 
     match icon {
         Icon::Perforator => paint_perforator(platform, rect),
@@ -339,8 +651,59 @@ fn paint_icon(
         Icon::Music => paint_music(platform, rect),
         Icon::Irc => paint_irc(platform, rect),
         Icon::Preferences => paint_preferences(platform, rect),
+        Icon::Store => {
+            let x = rect.x + 8;
+            let y = rect.y + 10;
+            platform.fill_rect(x, y + 6, rect.width - 16, rect.height - 20, 0x00d0a040);
+            platform.fill_rect(x + 6, y, rect.width - 28, 6, 0x00d0a040);
+            platform.fill_rect(x + 10, y + 2, 4, 4, 0x00161c22);
+            platform.fill_rect(x + rect.width - 24, y + 2, 4, 4, 0x00161c22);
+            platform.draw_text(x + 8, y + 14, b"P", 0x00161c22, 0x00d0a040);
+        }
         Icon::Installer => paint_installer(platform, rect),
         Icon::External(index) => paint_external(platform, rect, external_icons.get(index)),
+    }
+}
+
+/// Слот встроенной иконки в массиве загруженных BMP.
+fn builtin_slot(icon: Icon) -> Option<usize> {
+    match icon {
+        Icon::Perforator => Some(APP_COUNT),
+        Icon::Terminal => Some(0),
+        Icon::Browser => Some(1),
+        Icon::Files => Some(2),
+        Icon::Pview => Some(3),
+        Icon::Paint => Some(4),
+        Icon::Tetris => Some(5),
+        Icon::Snake => Some(6),
+        Icon::Editor => Some(7),
+        Icon::Music => Some(8),
+        Icon::Irc => Some(9),
+        Icon::Preferences => Some(10),
+        Icon::Store => Some(11),
+        Icon::Installer => Some(12),
+        Icon::External(_) => None,
+    }
+}
+
+/// Буква-заглушка для встроенной иконки без BMP.
+fn icon_label(icon: Icon) -> u8 {
+    match icon {
+        Icon::Perforator => b'P',
+        Icon::Terminal => b'T',
+        Icon::Browser => b'W',
+        Icon::Files => b'F',
+        Icon::Pview => b'I',
+        Icon::Paint => b'A',
+        Icon::Tetris => b'T',
+        Icon::Snake => b'S',
+        Icon::Editor => b'E',
+        Icon::Music => b'M',
+        Icon::Irc => b'#',
+        Icon::Preferences => b'G',
+        Icon::Store => b'S',
+        Icon::Installer => b'D',
+        Icon::External(_) => b'?',
     }
 }
 
@@ -674,6 +1037,7 @@ pub fn paint_menu(
     hover: Option<Hover>,
     dock: &Dock,
     registry: &Registry,
+    builtin_icons: &[Option<image::Surface>],
     external_icons: &[Option<image::Surface>],
     hidden: &[bool; APP_COUNT],
 ) {
@@ -700,7 +1064,12 @@ pub fn paint_menu(
 
         let mut text_x = rect.x + 8;
 
-        if index >= builtin && index < apps {
+        if index < builtin {
+            if let Some(Some(surface)) = builtin_icons.get(index) {
+                image::blit_fit(platform, surface, rect.x + 5, rect.y + 5, 16, 16);
+                text_x = rect.x + 28;
+            }
+        } else if index < apps {
             if let Some(Some(surface)) = external_icons.get(index - builtin) {
                 image::blit_fit(platform, surface, rect.x + 5, rect.y + 5, 16, 16);
                 text_x = rect.x + 28;

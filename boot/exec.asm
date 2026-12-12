@@ -21,8 +21,15 @@ elf_enter:
     push esi
     push edi
 
-    mov [elf_saved_esp], esp
+    ; Вложенные запуски: сохраняем ESP на стек глубиной 8.
+    mov edx, [elf_saved_depth]
+    cmp edx, 15
+    jae .no_nested
+    mov [elf_saved_esp + edx * 4], esp
+    inc edx
+    mov [elf_saved_depth], edx
 
+.no_nested:
     mov esp, ecx
     xor ebp, ebp
     cld
@@ -55,7 +62,14 @@ elf_restore_kernel:
     mov gs, ax
     cld
 
-    mov esp, [elf_saved_esp]
+    mov edx, [elf_saved_depth]
+    test edx, edx
+    jz .no_saved
+    dec edx
+    mov [elf_saved_depth], edx
+    mov esp, [elf_saved_esp + edx * 4]
+
+.no_saved:
     pop edi
     pop esi
     pop ebx
@@ -66,4 +80,6 @@ section .bss
 align 4
 
 elf_saved_esp:
+    resd 16
+elf_saved_depth:
     resd 1

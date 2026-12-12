@@ -46,7 +46,79 @@ pub use numbers::{
 /// Графический вызов SDK PDesk.
 pub const SYS_PDESK: u32 = 0x500;
 /// Неблокирующий вывод PCM-звука.
-pub const SYS_AUDIO: u32 = 0x501;
+pub const SYS_AUDIO: u32 = 0x502;
+
+/// Вызов с пятью аргументами (только i386): int 0x80.
+///
+/// ESI/EDI нельзя указывать операндами inline asm (LLVM их резервирует),
+/// поэтому используется небольшая ассемблерная обёртка.
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+core::arch::global_asm!(
+    ".global __perfix_syscall5",
+    "__perfix_syscall5:",
+    "push ebp",
+    "mov ebp, esp",
+    "push ebx",
+    "push esi",
+    "push edi",
+    "mov eax, [ebp + 8]",
+    "mov ebx, [ebp + 12]",
+    "mov ecx, [ebp + 16]",
+    "mov edx, [ebp + 20]",
+    "mov esi, [ebp + 24]",
+    "mov edi, [ebp + 28]",
+    "int 0x80",
+    "pop edi",
+    "pop esi",
+    "pop ebx",
+    "pop ebp",
+    "ret",
+);
+
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+unsafe extern "C" {
+    fn __perfix_syscall5(
+        number: u32,
+        a: usize,
+        b: usize,
+        c: usize,
+        d: usize,
+        e: usize,
+    ) -> isize;
+}
+
+pub unsafe fn syscall5(number: u32, a: usize, b: usize, c: usize, d: usize, e: usize) -> isize {
+    #[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+    {
+        unsafe { __perfix_syscall5(number, a, b, c, d, e) }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        let result: i64;
+
+        unsafe {
+            core::arch::asm!(
+                "int 0x80",
+                inlateout("rax") number as i64 => result,
+                in("rdi") a,
+                in("rsi") b,
+                in("rdx") c,
+                in("r10") d,
+                in("r8") e,
+                options(nostack),
+            );
+        }
+
+        result as isize
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        let _ = (number, a, b, c, d, e);
+        -38
+    }
+}
 
 /// Универсальный вызов с тремя аргументами.
 ///

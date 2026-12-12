@@ -65,6 +65,32 @@ pub const PDESK_PIXELS_RGB888: u32 = 2;
 /// Формат пикселей: 32-битный XRGB (старший байт игнорируется).
 pub const PDESK_PIXELS_XRGB8888: u32 = 3;
 
+/// Запускает дочернюю программу и ждёт её завершения.
+///
+/// `path` — NUL-строка; `argv`/`envp` могут быть NULL; `flags` = 0.
+/// Возвращает 0 при успехе (код возврата в `exit_code`) или
+/// отрицательный errno (-2 ENOENT, -8 ENOEXEC, -12 ENOMEM,
+/// -16 EBUSY, -22 EINVAL).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pdesk_spawn(
+    path: *const c_char,
+    argv: *const *const c_char,
+    envp: *const *const c_char,
+    flags: c_int,
+    exit_code: *mut c_int,
+) -> c_int {
+    unsafe {
+        crate::syscall::syscall5(
+            0x501,
+            path as usize,
+            argv as usize,
+            envp as usize,
+            flags as usize,
+            exit_code as usize,
+        ) as c_int
+    }
+}
+
 fn call(mut value: Call) -> c_int {
     unsafe { syscall1(SYS_PDESK, &mut value as *mut Call as usize) as c_int }
 }

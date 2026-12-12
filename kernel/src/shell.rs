@@ -933,6 +933,11 @@ pub fn run_program(input: &[u8], start_row: usize) -> bool {
 ///
 /// Для имён без пути дополнительно проверяется суффикс `.elf`, а в `/apps`
 /// — вложенный каталог приложения (`/apps/<имя>/<имя>[.elf]`).
+/// Публичная обёртка поиска программы для syscall spawn.
+pub(crate) fn resolve_program(input: &[u8], out: &mut [u8; PATH_MAX]) -> Option<usize> {
+    find_executable(input, out)
+}
+
 fn find_executable(input: &[u8], out: &mut [u8; PATH_MAX]) -> Option<usize> {
     let name = match input.iter().position(|&byte| byte == b' ' || byte == b'\t') {
         Some(index) => &input[..index],
@@ -1515,6 +1520,44 @@ pub fn execute(input: &[u8], row: &mut usize) {
         return;
     }
 
+    // man: встроенные man-страницы команд.
+    if let Some(argument) = command_arg(input, b"man") {
+        let text = if argument.is_empty() {
+            crate::man::INDEX
+        } else {
+            match crate::man::page(argument) {
+                Some(page) => page,
+                None => {
+                    make_room(row, 2);
+                    let output_row = *row + 1;
+                    vga::print_at(output_row, 0, b"man: no page for this command");
+                    vga::print_at(output_row + 1, 0, b"Try 'man' without arguments.");
+                    *row = output_row + 1;
+                    prompt(*row);
+                    return;
+                }
+            }
+        };
+
+        let lines = crate::man::line_count(text);
+        make_room(row, 1 + lines);
+        let output_row = *row + 1;
+        let mut line_row = output_row;
+
+        for line in text.split(|&byte| byte == b'\n') {
+            if line_row >= vga::height() {
+                break;
+            }
+
+            vga::print_at(line_row, 0, line);
+            line_row += 1;
+        }
+
+        *row = line_row.saturating_sub(1);
+        prompt(*row);
+        return;
+    }
+
     let lines = command_lines(input);
 
     // Освобождаем место ДО вывода всей команды — одним сдвигом экрана.
@@ -1525,6 +1568,7 @@ pub fn execute(input: &[u8], row: &mut usize) {
     if input == b"help" {
         vga::print_at(output_row, 0, b"Available commands:");
         vga::print_at(output_row + 1, 0, b"help      - show commands");
+        vga::print_at(output_row + 2, 0, b"man <cmd> - manual page for a command");
         vga::print_at(output_row + 2, 0, b"about     - about Perfix");
         vga::print_at(output_row + 3, 0, b"version   - OS information");
         vga::print_at(output_row + 4, 0, b"clear     - clear the screen");

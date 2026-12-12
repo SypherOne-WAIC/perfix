@@ -15,6 +15,8 @@ pub(crate) enum Kind {
     /// USB Wi-Fi адаптер. На этом этапе устройство только опознаётся,
     /// 802.11 и WPA2 появятся позже.
     Wifi,
+    /// USB mass-storage (BOT/SCSI): флешка или внешний диск.
+    Storage,
     /// Устройство перечислено, но драйвера для него нет.
     Unsupported,
 }
@@ -41,6 +43,78 @@ impl Identity {
 pub(crate) struct BulkEndpoint {
     pub address: u8,
     pub max_packet: u16,
+}
+
+/// Интерфейс mass-storage и его bulk-эндпоинты.
+#[derive(Clone, Copy)]
+pub(crate) struct StorageInterface {
+    pub interface: u8,
+    pub bulk_in: BulkEndpoint,
+    pub bulk_out: BulkEndpoint,
+}
+
+/// Находит интерфейс mass-storage (class 08, subclass 06, protocol 50)
+/// и его bulk IN/OUT эндпоинты.
+pub(crate) fn find_storage(configuration: &[u8]) -> Option<StorageInterface> {
+    let mut offset = 0usize;
+    let mut storage_interface = None;
+    let mut in_storage = false;
+    let mut bulk_in = None;
+    let mut bulk_out = None;
+
+    while offset + 2 <= configuration.len() {
+        let length = configuration[offset] as usize;
+        let descriptor_type = configuration[offset + 1];
+
+        if length < 2 || offset + length > configuration.len() {
+            break;
+        }
+
+        if descriptor_type == 0x04 && length >= 9 {
+            // Новый интерфейс: если предыдущий оказался storage без
+            // эндпоинтов, ищем дальше.
+            let class = configuration[offset + 5];
+            let subclass = configuration[offset + 6];
+            let protocol = configuration[offset + 7];
+
+            if storage_interface.is_some() && bulk_in.is_some() && bulk_out.is_some() {
+                break;
+            }
+
+            in_storage = class == 0x08 && subclass == 0x06 && protocol == 0x50;
+
+            if in_storage {
+                storage_interface = Some(configuration[offset + 2]);
+            }
+        } else if descriptor_type == 0x05 && length >= 7 && in_storage {
+            let address = configuration[offset + 2];
+            let attributes = configuration[offset + 3];
+            let max_packet = get_u16(configuration, offset + 4) & 0x07ff;
+
+            if attributes & 0x03 == 0x02 {
+                let endpoint = BulkEndpoint {
+                    address,
+                    max_packet: max_packet.max(8),
+                };
+
+                if address & 0x80 != 0 {
+                    if bulk_in.is_none() {
+                        bulk_in = Some(endpoint);
+                    }
+                } else if bulk_out.is_none() {
+                    bulk_out = Some(endpoint);
+                }
+            }
+        }
+
+        offset += length;
+    }
+
+    Some(StorageInterface {
+        interface: storage_interface?,
+        bulk_in: bulk_in?,
+        bulk_out: bulk_out?,
+    })
 }
 
 fn get_u16(data: &[u8], offset: usize) -> u16 {

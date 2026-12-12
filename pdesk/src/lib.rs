@@ -28,6 +28,7 @@ pub mod dock;
 pub mod editor;
 pub mod fmgr;
 pub mod installer;
+pub mod store;
 pub mod mp3;
 pub mod music;
 pub mod paint;
@@ -54,6 +55,7 @@ pub enum App {
     Music,
     Irc,
     Preferences,
+    Store,
     Installer,
 }
 
@@ -62,7 +64,7 @@ impl App {
     ///
     /// Установщик всегда последний: на установленной системе он скрывается
     /// простым уменьшением количества видимых приложений на единицу.
-    pub const ALL: [App; 12] = [
+    pub const ALL: [App; 13] = [
         App::Terminal,
         App::Browser,
         App::Files,
@@ -74,6 +76,7 @@ impl App {
         App::Music,
         App::Irc,
         App::Preferences,
+        App::Store,
         App::Installer,
     ];
 
@@ -91,7 +94,8 @@ impl App {
             App::Music => 8,
             App::Irc => 9,
             App::Preferences => 10,
-            App::Installer => 11,
+            App::Store => 11,
+            App::Installer => 12,
         }
     }
 
@@ -111,6 +115,7 @@ impl App {
             App::Music => tr(Text::AppMusic),
             App::Irc => tr(Text::AppIrc),
             App::Preferences => tr(Text::AppPreferences),
+            App::Store => b"PfPak Store",
             App::Installer => tr(Text::AppInstaller),
         }
     }
@@ -166,6 +171,7 @@ impl App {
                 preferences::CONTENT_WIDTH + chrome_width,
                 preferences::CONTENT_HEIGHT + chrome_height,
             ),
+            App::Store => (680 + chrome_width, 470 + chrome_height),
             App::Installer => (
                 installer::CONTENT_WIDTH + chrome_width,
                 installer::CONTENT_HEIGHT + chrome_height,
@@ -200,7 +206,10 @@ impl App {
             // размере поля и строка ввода перестают помещаться, поэтому
             // окно нельзя уменьшить ниже исходного.
             App::Irc => (pirc::CONTENT_WIDTH, pirc::CONTENT_HEIGHT),
-            App::Preferences => (520, 460),
+            // Настройки рассчитаны на фиксированную сетку: окно нельзя
+            // уменьшить ниже исходного размера.
+            App::Preferences => (preferences::CONTENT_WIDTH, preferences::CONTENT_HEIGHT),
+            App::Store => (680, 470),
             App::Installer => (installer::CONTENT_WIDTH, installer::CONTENT_HEIGHT),
         };
 
@@ -255,7 +264,7 @@ pub const BUTTON_RIGHT: u8 = 0x02;
 pub const BUTTON_MIDDLE: u8 = 0x04;
 
 /// Версия графической оболочки.
-pub const VERSION: &str = "0.4.0";
+pub const VERSION: &str = "0.4.1";
 
 /// Цвета рабочего стола и окон в формате 0x00RRGGBB.
 pub const DESKTOP_COLOR: u32 = 0x001b2b38;
@@ -989,7 +998,7 @@ struct Desktop {
     screen_width: i32,
     screen_height: i32,
     /// Окна приложений в порядке [`App::ALL`].
-    windows: [AppWindow; 12],
+    windows: [AppWindow; 13],
     /// Сколько приложений видно в доке и меню (установщик скрывается).
     app_count: usize,
     /// Активное приложение: получает клавиатуру и рисуется поверх остальных.
@@ -1005,6 +1014,7 @@ struct Desktop {
     music: music::Music,
     pirc: pirc::Pirc,
     preferences: preferences::Preferences,
+    store: store::Store,
     installer: installer::Installer,
     cursor: cursor::Cursor,
     /// Док с иконками приложений.
@@ -1062,6 +1072,12 @@ struct Desktop {
     external: sdk::Registry,
     /// Иконки сторонних приложений, уменьшенные до размера дока.
     external_icons: [Option<image::Surface>; sdk::MAX_APPS],
+    /// BMP-иконки встроенных приложений (и перфоратора) из /usr/share/pdesk/icons.
+    builtin_icons: [Option<image::Surface>; dock::BUILTIN_ICON_SLOTS],
+    /// Включено ли автоскрытие дока.
+    dock_autohide: bool,
+    /// Виден ли док прямо сейчас.
+    dock_shown: bool,
     /// Какие сторонние приложения сейчас запущены.
     external_running: [bool; sdk::MAX_APPS],
 }
@@ -1138,6 +1154,43 @@ pub(crate) fn write_drag_strip(
 
         platform.write_rect(area.x, row, area.width, 1, &buffer[start..end]);
     }
+}
+
+/// Встроенные BMP 48x48 для иконок дока.
+///
+/// Сначала pdesk пытается прочитать `/usr/share/pdesk/icons/<имя>.bmp`
+/// (их может заменить дизайнер), а при отсутствии декодирует этот
+/// встроенный запасной вариант — так иконки корректно масштабируются
+/// при любом размере дока.
+const BUILTIN_ICON_BMP: [&[u8]; dock::BUILTIN_ICON_SLOTS] = [
+    include_bytes!("../assets/icons/terminal.bmp"),
+    include_bytes!("../assets/icons/browser.bmp"),
+    include_bytes!("../assets/icons/files.bmp"),
+    include_bytes!("../assets/icons/pview.bmp"),
+    include_bytes!("../assets/icons/paint.bmp"),
+    include_bytes!("../assets/icons/tetris.bmp"),
+    include_bytes!("../assets/icons/snake.bmp"),
+    include_bytes!("../assets/icons/editor.bmp"),
+    include_bytes!("../assets/icons/music.bmp"),
+    include_bytes!("../assets/icons/irc.bmp"),
+    include_bytes!("../assets/icons/preferences.bmp"),
+    include_bytes!("../assets/icons/store.bmp"),
+    include_bytes!("../assets/icons/installer.bmp"),
+    include_bytes!("../assets/icons/perforator.bmp"),
+];
+
+/// Декодирует встроенную BMP-иконку в поверхность 48x48.
+fn load_embedded_icon(
+    platform: &mut dyn Platform,
+    data: &[u8],
+) -> Option<image::Surface> {
+    let mut surface = image::Surface::allocate(platform, 48, 48)?;
+
+    if image::decode_memory(platform, data, &mut surface, image::Scale::Fit).is_err() {
+        return None;
+    }
+
+    Some(surface)
 }
 
 /// Снимает с экрана часть фона в буфер, выровненный по `origin`.
@@ -1230,6 +1283,7 @@ impl Desktop {
                 AppWindow::new(App::Music, screen_width, screen_height, false),
                 AppWindow::new(App::Irc, screen_width, screen_height, false),
                 AppWindow::new(App::Preferences, screen_width, screen_height, false),
+                AppWindow::new(App::Store, screen_width, screen_height, false),
                 AppWindow::new(App::Installer, screen_width, screen_height, false),
             ],
             app_count,
@@ -1245,6 +1299,7 @@ impl Desktop {
             music: music::Music::new(),
             pirc: pirc::Pirc::new(),
             preferences: preferences::Preferences::new(),
+            store: store::Store::new(),
             installer: installer::Installer::new(),
             cursor: cursor::Cursor::new(screen_width / 2, screen_height / 2),
             dock: dock::Dock::new(
@@ -1286,12 +1341,15 @@ impl Desktop {
             wallpaper_path_len: 0,
             external: sdk::Registry::new(),
             external_icons: core::array::from_fn(|_| None),
+            builtin_icons: core::array::from_fn(|_| None),
+            dock_autohide: dock::autohide(),
+            dock_shown: !dock::autohide(),
             external_running: [false; sdk::MAX_APPS],
         }
     }
 
     /// Порядок отрисовки: активное окно последним (оно сверху).
-    fn draw_order(&self) -> [App; 12] {
+    fn draw_order(&self) -> [App; 13] {
         let mut order = App::ALL;
 
         let mut index = 0;
@@ -1428,6 +1486,57 @@ impl Desktop {
     ///
     /// Старый фон возвращается из сохранённой копии, поэтому на экране не
     /// бывает кадра с залитым рабочим столом — именно он и давал мигание.
+    /// Прилипание окна к краям экрана при отпускании кнопки мыши.
+    ///
+    /// Верхний край разворачивает окно, левый/правый — половина рабочей
+    /// области. Возвращает true, если геометрия изменилась.
+    fn snap_window(&mut self, app: App, mouse_x: i32, mouse_y: i32) -> bool {
+        const SNAP_EDGE: i32 = 12;
+
+        let index = app.index();
+
+        if !self.windows[index].open || self.windows[index].maximized {
+            return false;
+        }
+
+        let width = self.screen_width;
+        let height = work_height(self.screen_height);
+        let mut target = None;
+
+        if mouse_y <= SNAP_EDGE {
+            self.windows[index].toggle_maximize(self.screen_width, self.screen_height);
+            return true;
+        } else if mouse_x <= SNAP_EDGE {
+            target = Some(crate::window::Rect {
+                x: 0,
+                y: 0,
+                width: width / 2,
+                height,
+            });
+        } else if mouse_x >= width - SNAP_EDGE {
+            target = Some(crate::window::Rect {
+                x: width / 2,
+                y: 0,
+                width: width - width / 2,
+                height,
+            });
+        }
+
+        let Some(rect) = target else {
+            return false;
+        };
+
+        let (min_width, min_height) = app.min_size();
+        let rect = crate::window::Rect {
+            width: rect.width.max(min_width),
+            height: rect.height.max(min_height),
+            ..rect
+        };
+        self.windows[index].window.set_geometry(rect);
+        self.windows[index].maximized = false;
+        true
+    }
+
     fn render_drag(&mut self, platform: &mut dyn Platform, app: App, x: i32, y: i32) {
         let index = app.index();
 
@@ -1578,20 +1687,24 @@ impl Desktop {
             App::Music => self.music.paint(platform, area),
             App::Irc => self.pirc.paint(platform, area),
             App::Preferences => self.preferences.paint(platform, area),
+            App::Store => self.store.paint(platform, area),
             App::Installer => self.installer.paint(platform, area),
         }
     }
 
     /// Перерисовка дока, часов и меню. Рисуется поверх окон.
     fn paint_chrome(&mut self, platform: &mut dyn Platform) {
-        self.dock.paint(
-            platform,
-            self.menu_open,
-            self.hover,
-            &self.clock[..self.clock_len],
-            &self.external_icons,
-            &self.external_running,
-        );
+        if self.dock_shown || self.menu_open || self.context.is_some() {
+            self.dock.paint(
+                platform,
+                self.menu_open,
+                self.hover,
+                &self.clock[..self.clock_len],
+                &self.builtin_icons,
+                &self.external_icons,
+                &self.external_running,
+            );
+        }
 
         if self.menu_open {
             let menu = dock::menu_rect(&self.dock, self.screen_width);
@@ -1601,6 +1714,7 @@ impl Desktop {
                 self.hover,
                 &self.dock,
                 &self.external,
+                &self.builtin_icons,
                 &self.external_icons,
                 &self.dock_hidden,
             );
@@ -1719,6 +1833,53 @@ impl Desktop {
         );
     }
 
+    /// Загружает BMP 48x48 для встроенных приложений и перфоратора.
+    ///
+    /// Файлы лежат в `/usr/share/pdesk/icons/<имя>.bmp`; при отсутствии
+    /// используется прежний процедурный рисунок (или буква при малом
+    /// размере, чтобы ничего не вылезало за плитку).
+    fn load_builtin_icons(&mut self, platform: &mut dyn Platform) {
+        const NAMES: [&[u8]; dock::BUILTIN_ICON_SLOTS] = [
+            b"terminal",
+            b"browser",
+            b"files",
+            b"pview",
+            b"paint",
+            b"tetris",
+            b"snake",
+            b"editor",
+            b"music",
+            b"irc",
+            b"preferences",
+            b"store",
+            b"installer",
+            b"perforator",
+        ];
+
+        for (index, name) in NAMES.iter().enumerate() {
+            let mut path = [0u8; 64];
+            let mut length = 0usize;
+
+            for &byte in b"/usr/share/pdesk/icons/" {
+                path[length] = byte;
+                length += 1;
+            }
+
+            for &byte in *name {
+                path[length] = byte;
+                length += 1;
+            }
+
+            for &byte in b".bmp" {
+                path[length] = byte;
+                length += 1;
+            }
+
+            self.builtin_icons[index] = sdk::load_icon(platform, &path[..length])
+                .or_else(|| load_embedded_icon(platform, BUILTIN_ICON_BMP[index]));
+        }
+    }
+
     /// Перестраивает док после скрытия или возврата приложения.
     fn rebuild_dock(&mut self) {
         self.dock = dock::Dock::new(
@@ -1748,6 +1909,9 @@ impl Desktop {
             self.preferences.border_color(),
             &self.wallpaper_path[..self.wallpaper_path_len],
             &self.dock_hidden,
+            dock::icon_scale(),
+            dock::autohide(),
+            dock::color(),
         );
     }
 
@@ -1970,7 +2134,24 @@ impl Desktop {
                     self.clear_wallpaper();
                     KeyOutcome::Fullscreen
                 }
+                preferences::Outcome::DockScaleChanged => {
+                    self.rebuild_dock();
+                    KeyOutcome::Fullscreen
+                }
+                preferences::Outcome::DockAutohideChanged => {
+                    self.dock_autohide = dock::autohide();
+                    self.dock_shown = !self.dock_autohide;
+                    KeyOutcome::Fullscreen
+                }
+                preferences::Outcome::DockColorChanged => KeyOutcome::Fullscreen,
             },
+            App::Store => {
+                if self.store.handle_key(platform, key) {
+                    KeyOutcome::Redraw
+                } else {
+                    KeyOutcome::Ignore
+                }
+            }
             App::Installer => {
                 if self.installer.handle_key(platform, key) {
                     KeyOutcome::Redraw
@@ -2038,6 +2219,12 @@ impl Desktop {
         // paint открывает рисовалку из терминала.
         if command == b"paint" {
             self.open_app(App::Paint);
+            return KeyOutcome::Windows;
+        }
+
+        // store открывает магазин приложений PfPak Store.
+        if command == b"store" || command == b"pfpak-store" {
+            self.open_app(App::Store);
             return KeyOutcome::Windows;
         }
 
@@ -2170,6 +2357,9 @@ impl Desktop {
                     self.preferences.border_color(),
                     &path[..length],
                     &self.dock_hidden,
+                    dock::icon_scale(),
+                    dock::autohide(),
+                    dock::color(),
                 );
 
                 if saved {
@@ -2266,7 +2456,11 @@ impl Desktop {
             }
         }
 
-        self.dock.hit(x, y).map(dock::Hover::Dock)
+        if self.dock_shown || self.menu_open || self.context.is_some() {
+            self.dock.hit(x, y).map(dock::Hover::Dock)
+        } else {
+            None
+        }
     }
 
     /// Самое верхнее окно под указателем.
@@ -2386,6 +2580,19 @@ impl Desktop {
             self.cursor.x = mouse.x.clamp(0, self.screen_width - 1);
             self.cursor.y = mouse.y.clamp(0, self.screen_height - 1);
             repaint = Repaint::Cursor;
+        }
+
+        // Автоскрытие: док появляется, как только курсор оказывается
+        // на уровне его верхней границы (или ниже).
+        let show_from = (self.dock.y - 2).max(0);
+        let want_shown = !self.dock_autohide
+            || self.menu_open
+            || self.context.is_some()
+            || mouse.y >= show_from;
+
+        if want_shown != self.dock_shown {
+            self.dock_shown = want_shown;
+            repaint = repaint.max(Repaint::Full);
         }
 
         let hover = self.hit_chrome(mouse.x, mouse.y);
@@ -2638,6 +2845,10 @@ impl Desktop {
                             return repaint.max(Repaint::Window);
                         }
 
+                        if app == App::Preferences {
+                            self.persist_dock(platform);
+                        }
+
                         self.windows[index].open = false;
 
                         // Закрытие терминала начинает новую сессию и
@@ -2763,7 +2974,35 @@ impl Desktop {
                                 self.clear_wallpaper();
                                 repaint.max(Repaint::Full)
                             }
+                            preferences::Outcome::DockScaleChanged => {
+                                self.rebuild_dock();
+                                repaint.max(Repaint::Full)
+                            }
+                            preferences::Outcome::DockAutohideChanged => {
+                                self.dock_autohide = dock::autohide();
+                                self.dock_shown = !self.dock_autohide;
+                                repaint.max(Repaint::Full)
+                            }
+                            preferences::Outcome::DockColorChanged => {
+                                repaint.max(Repaint::Full)
+                            }
                         };
+                    }
+                }
+
+                if app == App::Store {
+                    let content = self.windows[index].window.content();
+
+                    if content.contains(mouse.x, mouse.y) {
+                        self.store
+                            .handle_click(platform, content, mouse.x, mouse.y);
+
+                        if focus_changed {
+                            return repaint.max(Repaint::Windows);
+                        }
+
+                        self.dirty_app = Some(App::Store);
+                        return repaint.max(Repaint::Window);
                     }
                 }
 
@@ -2969,8 +3208,15 @@ impl Desktop {
                 return repaint.max(Repaint::Windows);
             }
         } else if !left_is && left_was {
-            self.drag = None;
+            let dragged = self.drag.take();
             self.resize = None;
+
+            // Снап к краям экрана: верх — развернуть, лево/право — половина.
+            if let Some((app, _, _)) = dragged {
+                if self.snap_window(app, mouse.x, mouse.y) {
+                    return repaint.max(Repaint::Full);
+                }
+            }
 
             // Отпускание кнопки завершает фигуру в Paint.
             if self.paint.stroke_active() {
@@ -3298,6 +3544,10 @@ pub fn run(platform: &mut dyn Platform) -> ExitReason {
     };
 
     let config = preferences::load(platform);
+
+    dock::set_icon_scale(config.dock_scale);
+    dock::set_autohide(config.dock_autohide);
+    dock::set_color(config.dock_color);
     // Создаём рабочий стол сразу в статическом хранилище, чтобы его
     // ~190 КиБ не занимали стек ядра.
     let desktop = unsafe {
@@ -3315,6 +3565,7 @@ pub fn run(platform: &mut dyn Platform) -> ExitReason {
     desktop
         .preferences
         .set_wallpaper(&config.wallpaper[..config.wallpaper_len]);
+    desktop.load_builtin_icons(platform);
     desktop.set_dock_hidden(config.dock_hidden);
 
     if config.wallpaper_len > 0
@@ -3332,6 +3583,9 @@ pub fn run(platform: &mut dyn Platform) -> ExitReason {
             config.border_color,
             &[],
             &config.dock_hidden,
+            config.dock_scale,
+            config.dock_autohide,
+            config.dock_color,
         );
     }
     let timezone = platform.timezone_minutes();

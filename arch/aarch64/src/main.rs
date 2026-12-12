@@ -35,6 +35,8 @@ mod tls;
 #[path = "../../../kernel/src/http.rs"]
 mod http;
 mod shell;
+#[path = "../../../kernel/src/man.rs"]
+mod man;
 mod vga;
 
 #[path = "../../../kernel/src/pfpak/mod.rs"]
@@ -1498,39 +1500,69 @@ impl ext4::BlockDevice for VirtioBlock {
 static BLOCK_DEVICE: VirtioBlock = VirtioBlock;
 static mut FILESYSTEM: Option<ext4::Ext4<'static, VirtioBlock>> = None;
 
+/// Читает файл с ext4-раздела в буфер (для auth и системных настроек).
+pub(crate) fn read_system_file(path: &[u8], out: &mut [u8]) -> Option<usize> {
+    if !mount_filesystem() {
+        return None;
+    }
+
+    let filesystem = unsafe { (*core::ptr::addr_of!(FILESYSTEM)).as_ref()? };
+    let inode = filesystem.find_inode_path(path).ok()??;
+    let info = filesystem.read_inode(inode).ok()?;
+
+    if info.is_directory {
+        return None;
+    }
+
+    let mut offset = 0u64;
+
+    while (offset as usize) < out.len() {
+        match filesystem.read_file(inode, offset, &mut out[offset as usize..]) {
+            Ok(0) => break,
+            Ok(count) => offset += count as u64,
+            Err(_) => return None,
+        }
+    }
+
+    Some(offset as usize)
+}
+
 fn mount_filesystem() -> bool {
-    if unsafe { core::ptr::addr_of!(FILESYSTEM).as_ref() }.map(|fs| fs.is_some()).unwrap_or(false) {
+    if unsafe { core::ptr::addr_of!(FILESYSTEM).as_ref() }
+        .map(|fs| fs.is_some())
+        .unwrap_or(false)
+    {
         return true;
     }
 
     let device: &'static VirtioBlock = &BLOCK_DEVICE;
 
-    match ext4::Ext4::mount_read_write(device, 2048, 120000) {
+    if unsafe { !SELECTED_VALID } {
+        scan_partitions();
+    }
+
+    if unsafe { !SELECTED_VALID } {
+        uart_write(b"ext4: no ext4 partition found\n");
+        return false;
+    }
+
+    let (index, start, sectors) = unsafe {
+        (SELECTED_DEVICE as usize, SELECTED_START, SELECTED_SECTORS)
+    };
+
+    if !blk_activate(index) {
+        uart_write(b"ext4: mount failed: no block device\n");
+        return false;
+    }
+
+    match ext4::Ext4::mount_read_write(device, start, sectors) {
         Ok(filesystem) => {
             unsafe {
                 FILESYSTEM = Some(filesystem);
-                CURRENT_BLK = 0;
             }
             true
         }
         Err(_) => {
-            // Возможно, ext4 лежит на другом virtio-blk (порядок слотов
-            // не гарантирован). Пробуем второй диск.
-            if virtio_blk_use_second() {
-                match ext4::Ext4::mount_read_write(device, 2048, 120000) {
-                    Ok(filesystem) => {
-                        unsafe {
-                            FILESYSTEM = Some(filesystem);
-                            CURRENT_BLK = 0;
-                        }
-                        return true;
-                    }
-                    Err(_) => {
-                        virtio_blk_swap_saved();
-                    }
-                }
-            }
-
             uart_write(b"ext4: mount failed: invalid superblock\n");
             false
         }
@@ -3562,6 +3594,19 @@ struct PartitionInfo {
 }
 
 static mut CURRENT_BLK: usize = 0;
+static mut SELECTED_START: u32 = 0;
+static mut SELECTED_SECTORS: u32 = 0;
+static mut SELECTED_DEVICE: u8 = 0;
+static mut SELECTED_VALID: bool = false;
+
+pub(crate) fn selected_disk_lba() -> u32 {
+    unsafe { SELECTED_START }
+}
+
+pub(crate) fn selected_disk_sectors() -> u32 {
+    unsafe { SELECTED_SECTORS }
+}
+
 static mut PARTITIONS: [PartitionInfo; 16] = [PartitionInfo {
     device: 0,
     index: 0,
@@ -3713,7 +3758,12 @@ fn read_partition_table(index: usize, out: &mut [PartitionInfo; 16], count: &mut
         ]);
 
         let efi = type_guid[0] == 0x28 && type_guid[1] == 0x73 && type_guid[2] == 0x2a && type_guid[3] == 0xc1;
-        let linux = type_guid[0] == 0xaf && type_guid[1] == 0x3d && type_guid[2] == 0x63 && type_guid[3] == 0x0f;
+        // Linux filesystem data: 0FC63DAF-8483-4772-8E79-3D69D8477DE4.
+        // В памяти GUID хранится little-endian: AF 3D C6 0F ...
+        let linux = type_guid[0] == 0xaf
+            && type_guid[1] == 0x3d
+            && (type_guid[2] == 0xc6 || type_guid[2] == 0x63)
+            && type_guid[3] == 0x0f;
 
         if *count >= out.len() {
             return;
@@ -3746,9 +3796,8 @@ fn scan_partitions() {
         sectors: 0,
     }; 16];
 
-    // Сначала выбираем том с ext4 (если он есть), чтобы метка a
-    // соответствовала корневому тому, а не порядку слотов QEMU.
-    let _ = mount_filesystem();
+    // Порядок слотов QEMU не гарантирован: читаем оба диска, затем
+    // выбираем раздел с ext4 как корневой.
     read_partition_table(0, &mut partitions, &mut count);
 
     if blk_activate(1) {
@@ -3757,6 +3806,18 @@ fn scan_partitions() {
     }
 
     unsafe {
+        SELECTED_VALID = false;
+
+        for partition in partitions[..count].iter() {
+            if partition.kind == 1 {
+                SELECTED_START = partition.start;
+                SELECTED_SECTORS = partition.sectors;
+                SELECTED_DEVICE = partition.device;
+                SELECTED_VALID = true;
+                break;
+            }
+        }
+
         PARTITIONS = partitions;
         PARTITION_COUNT = count;
     }
@@ -4002,7 +4063,7 @@ fn shell_about() {
 
 fn shell_version() {
     uart_write(b"Perfix\n");
-    uart_write(b"OS version: 0.4.0\n");
+    uart_write(b"OS version: 0.4.1\n");
     uart_write(b"Architecture: aarch64\n");
     uart_write(b"Language: ru\n");
     uart_write(b"Status: development\n");
@@ -4100,10 +4161,10 @@ fn shell_fetch_value(row: usize, out: &mut [u8; 96]) -> usize {
     match row {
         0 => shell_push(out, &mut length, b"root"),
         1 => {
-            shell_push(out, &mut length, b"Perfix 0.4.0");
+            shell_push(out, &mut length, b"Perfix 0.4.1");
         }
         2 => {
-            shell_push(out, &mut length, b"Perfix Kernel 0.4.0");
+            shell_push(out, &mut length, b"Perfix Kernel 0.4.1");
         }
         3 => {
             let seconds = unsafe { core::ptr::read_volatile(core::ptr::addr_of!(TICKS)) } / 100;
@@ -4153,7 +4214,7 @@ fn shell_fetch_value(row: usize, out: &mut [u8; 96]) -> usize {
 fn shell_fetch(_memory_base: u64, _memory_size: u64) {
     const LOGO: [&[u8]; 6] = [
         b" ____   Perfix",
-        b"|  _ \\  0.4.0",
+        b"|  _ \\  0.4.1",
         b"| |_) |",
         b"|  __/",
         b"|_|",
@@ -4218,7 +4279,7 @@ pub(crate) fn fetch_summary(out: &mut [u8]) -> usize {
     let mut length = 0usize;
     let _ = mount_filesystem();
 
-    crate::shell_push(out, &mut length, b"OS: Perfix 0.4.0\n");
+    crate::shell_push(out, &mut length, b"OS: Perfix 0.4.1\n");
     crate::shell_push(out, &mut length, b"CPU: ARMv8 (QEMU virt)\n");
 
     let total = unsafe { core::ptr::read_volatile(core::ptr::addr_of!(MEMORY_SIZE_GLOBAL)) };
@@ -4903,9 +4964,31 @@ fn parse_ipv4(text: &[u8]) -> Option<[u8; 4]> {
     Some(address)
 }
 
+fn print_man(argument: &[u8]) {
+    let text = if argument.is_empty() {
+        crate::man::INDEX
+    } else {
+        match crate::man::page(argument) {
+            Some(page) => page,
+            None => {
+                uart_write(b"man: no page for this command\n");
+                uart_write(b"Try 'man' without arguments.\n");
+                print_prompt();
+                return;
+            }
+        }
+    };
+
+    for line in text.split(|&byte| byte == b'\n') {
+        uart_write(line);
+        uart_write(b"\r\n");
+    }
+}
+
 fn shell_help() {
     uart_write(b"Available commands:\n");
     uart_write(b"help      - show commands\n");
+    uart_write(b"man <cmd> - manual page for a command\n");
     uart_write(b"about     - about Perfix\n");
     uart_write(b"version   - OS information\n");
     uart_write(b"clear     - clear the screen\n");
@@ -5018,6 +5101,10 @@ fn run_command(line: &[u8], memory_base: u64, memory_size: u64) {
     // Канонические команды i386-оболочки.
     if line == b"help" {
         shell_help();
+        return;
+    } else if line == b"man" || line.starts_with(b"man ") {
+        let argument = line.strip_prefix(b"man ").unwrap_or(b"");
+        print_man(argument);
         return;
     } else if line == b"about" {
         shell_about();
@@ -5508,7 +5595,7 @@ fn run_command(line: &[u8], memory_base: u64, memory_size: u64) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn kmain(dtb: usize) -> ! {
-    uart_write(b"\nPerfix 0.4.0 (aarch64, 64-bit)\n");
+    uart_write(b"\nPerfix 0.4.1 (aarch64, 64-bit)\n");
     uart_write(b"boot: QEMU virt, PL011 UART ready\n");
 
     let dtb = if dtb != 0 { Some(dtb) } else { find_fdt() };
@@ -5621,6 +5708,10 @@ pub extern "C" fn kmain(dtb: usize) -> ! {
     let mut printed = 0u64;
 
     net_selftest();
+
+    // Учётные записи читаются до GUI: если есть /etc/users, pdesk
+    // покажет экран входа, как на i386/amd64.
+    auth::init();
 
     // Как в i386: если есть графика, pdesk запускается автоматически.
     // При выходе (Ctrl+Q) остаётся текстовая консоль.

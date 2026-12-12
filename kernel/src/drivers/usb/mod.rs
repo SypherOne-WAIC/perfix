@@ -51,6 +51,7 @@ impl DeviceInfo {
             device::Kind::Keyboard => 1,
             device::Kind::Mouse => 2,
             device::Kind::Wifi => 3,
+            device::Kind::Storage => 5,
             device::Kind::Unsupported => 4,
         }
     }
@@ -215,6 +216,44 @@ pub fn debug_interfaces(start_row: usize) -> usize {
 }
 
 /// Печатает состояние USB-контроллеров и портов.
+fn xhci_storage_count() -> usize {
+    xhci::storage_count()
+}
+
+/// Читает сектор с USB-накопителя (для блочного слоя).
+pub fn storage_read(index: usize, lba: u32, buffer: &mut [u8; 512]) -> bool {
+    if index < xhci_storage_count() {
+        xhci::storage_read(index, lba, buffer)
+    } else {
+        ehci::storage_read(index - xhci_storage_count(), lba, buffer)
+    }
+}
+
+/// Записывает сектор на USB-накопитель (для блочного слоя).
+pub fn storage_write(index: usize, lba: u32, buffer: &[u8; 512]) -> bool {
+    if index < xhci_storage_count() {
+        xhci::storage_write(index, lba, buffer)
+    } else {
+        ehci::storage_write(index - xhci_storage_count(), lba, buffer)
+    }
+}
+
+/// Размер USB-накопителя в секторах.
+pub fn storage_sectors(index: usize) -> u32 {
+    if index < xhci_storage_count() {
+        xhci::storage_sectors(index)
+    } else {
+        ehci::storage_sectors(index - xhci_storage_count())
+    }
+}
+
+/// Сводка по USB mass-storage: (количество, секторов у первого).
+pub fn storage_info() -> (usize, u32) {
+    let count = xhci_storage_count() + ehci::storage_count();
+    let sectors = if count > 0 { storage_sectors(0) } else { 0 };
+    (count, sectors)
+}
+
 pub fn print_info(start_row: usize) -> usize {
     let mut row = start_row;
     let mut any = false;

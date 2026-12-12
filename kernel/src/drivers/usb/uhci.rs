@@ -1473,6 +1473,9 @@ pub fn print_info(start_row: usize) -> usize {
                         device::name(device.identity)
                             .unwrap_or(b"Wi-Fi adapter"),
                     ),
+                    Kind::Storage => {
+                        push_bytes(&mut line, &mut len, b"mass storage")
+                    }
                     Kind::Unsupported => {
                         push_bytes(&mut line, &mut len, b"unsupported device")
                     }

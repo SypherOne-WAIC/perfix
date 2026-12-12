@@ -112,6 +112,8 @@ const COMP_SHORT_PACKET: u8 = 13;
 
 // Endpoint context types.
 const EP_TYPE_CTRL: u32 = 4;
+const EP_TYPE_BULK_OUT: u32 = 2;
+const EP_TYPE_BULK_IN: u32 = 6;
 const EP_TYPE_INT_IN: u32 = 7;
 
 const MAX_SLOTS: usize = 32;
@@ -223,6 +225,11 @@ struct Device {
     port: u8,
     speed: u8,
     ep_id: u8,
+    /// Bulk-эндпоинты mass-storage: номера DCI и максимальные пакеты.
+    bulk_in_id: u8,
+    bulk_out_id: u8,
+    bulk_in_max: u16,
+    bulk_out_max: u16,
     identity: Identity,
     previous_modifiers: u8,
     previous_keys: [u8; 6],
@@ -237,6 +244,10 @@ impl Device {
         port: 0,
         speed: 0,
         ep_id: 0,
+        bulk_in_id: 0,
+        bulk_out_id: 0,
+        bulk_in_max: 0,
+        bulk_out_max: 0,
         identity: Identity::EMPTY,
         previous_modifiers: 0,
         previous_keys: [0; 6],
@@ -256,6 +267,10 @@ static mut EP0_RINGS: [TrbArray; MAX_SLOTS + 1] =
     [TrbArray::EMPTY; MAX_SLOTS + 1];
 static mut INTR_RINGS: [TrbArray; MAX_SLOTS + 1] =
     [TrbArray::EMPTY; MAX_SLOTS + 1];
+static mut BULK_IN_RINGS: [TrbArray; MAX_SLOTS + 1] =
+    [TrbArray::EMPTY; MAX_SLOTS + 1];
+static mut BULK_OUT_RINGS: [TrbArray; MAX_SLOTS + 1] =
+    [TrbArray::EMPTY; MAX_SLOTS + 1];
 static mut REPORT_BUFFERS: [ReportBuffer; MAX_SLOTS + 1] =
     [ReportBuffer::EMPTY; MAX_SLOTS + 1];
 static mut SCRATCHPAD_ARRAY: [u64; MAX_SCRATCHPAD] = [0; MAX_SCRATCHPAD];
@@ -269,13 +284,36 @@ static mut EP0_STATES: [RingState; MAX_SLOTS + 1] =
     [RING_STATE_EMPTY; MAX_SLOTS + 1];
 static mut INTR_STATES: [RingState; MAX_SLOTS + 1] =
     [RING_STATE_EMPTY; MAX_SLOTS + 1];
+static mut BULK_IN_STATES: [RingState; MAX_SLOTS + 1] =
+    [RING_STATE_EMPTY; MAX_SLOTS + 1];
+static mut BULK_OUT_STATES: [RingState; MAX_SLOTS + 1] =
+    [RING_STATE_EMPTY; MAX_SLOTS + 1];
+
+#[derive(Clone, Copy)]
+struct Completion {
+    valid: bool,
+    slot: u8,
+    endpoint: u8,
+    code: u8,
+    length: usize,
+}
+
+const COMPLETION_EMPTY: Completion = Completion {
+    valid: false,
+    slot: 0,
+    endpoint: 0,
+    code: 0,
+    length: 0,
+};
+
+static mut LAST_COMPLETION: Completion = COMPLETION_EMPTY;
 static mut DEVICES: [Device; MAX_SLOTS + 1] =
     [Device::EMPTY; MAX_SLOTS + 1];
 
-static mut MMIO_BASE: u32 = 0;
-static mut OP_BASE: u32 = 0;
-static mut DB_BASE: u32 = 0;
-static mut RT_BASE: u32 = 0;
+static mut MMIO_BASE: usize = 0;
+static mut OP_BASE: usize = 0;
+static mut DB_BASE: usize = 0;
+static mut RT_BASE: usize = 0;
 static mut PORTS: usize = 0;
 static mut SLOTS: usize = 0;
 static mut READY: bool = false;
@@ -283,23 +321,23 @@ static mut FOUND: bool = false;
 static mut NEXT_SCAN: u64 = 0;
 static mut SCAN_PENDING: bool = false;
 
-unsafe fn read32(address: u32) -> u32 {
+unsafe fn read32(address: usize) -> u32 {
     unsafe { core::ptr::read_volatile(address as *const u32) }
 }
 
-unsafe fn write32(address: u32, value: u32) {
+unsafe fn write32(address: usize, value: u32) {
     unsafe { core::ptr::write_volatile(address as *mut u32, value) };
 }
 
-unsafe fn write64(address: u32, value: u64) {
+unsafe fn write64(address: usize, value: u64) {
     unsafe {
         core::ptr::write_volatile(address as *mut u32, value as u32);
         core::ptr::write_volatile((address + 4) as *mut u32, (value >> 32) as u32);
     }
 }
 
-fn op(offset: u32) -> u32 {
-    unsafe { OP_BASE + offset }
+fn op(offset: u32) -> usize {
+    unsafe { OP_BASE + offset as usize }
 }
 
 unsafe fn read_op(offset: u32) -> u32 {
@@ -310,7 +348,7 @@ unsafe fn write_op(offset: u32, value: u32) {
     unsafe { write32(op(offset), value) };
 }
 
-fn port_register(port: usize) -> u32 {
+fn port_register(port: usize) -> usize {
     op(PORT_BASE + (port as u32 - 1) * PORT_STRIDE)
 }
 
@@ -445,7 +483,7 @@ unsafe fn push_trb(
 
 fn ring_doorbell(slot: usize, target: u8) {
     unsafe {
-        write32(DB_BASE + slot as u32 * 4, target as u32);
+        write32(DB_BASE + slot as usize * 4, target as u32);
     }
 }
 
@@ -469,12 +507,28 @@ unsafe fn intr_ring_pointer(slot: usize) -> *mut Trb {
     unsafe { core::ptr::addr_of_mut!(INTR_RINGS[slot].trbs) as *mut Trb }
 }
 
+unsafe fn bulk_in_ring_pointer(slot: usize) -> *mut Trb {
+    unsafe { core::ptr::addr_of_mut!(BULK_IN_RINGS[slot].trbs) as *mut Trb }
+}
+
+unsafe fn bulk_out_ring_pointer(slot: usize) -> *mut Trb {
+    unsafe { core::ptr::addr_of_mut!(BULK_OUT_RINGS[slot].trbs) as *mut Trb }
+}
+
 unsafe fn ep0_state_pointer(slot: usize) -> *mut RingState {
     unsafe { core::ptr::addr_of_mut!(EP0_STATES[slot]) }
 }
 
 unsafe fn intr_state_pointer(slot: usize) -> *mut RingState {
     unsafe { core::ptr::addr_of_mut!(INTR_STATES[slot]) }
+}
+
+unsafe fn bulk_in_state_pointer(slot: usize) -> *mut RingState {
+    unsafe { core::ptr::addr_of_mut!(BULK_IN_STATES[slot]) }
+}
+
+unsafe fn bulk_out_state_pointer(slot: usize) -> *mut RingState {
+    unsafe { core::ptr::addr_of_mut!(BULK_OUT_STATES[slot]) }
 }
 
 unsafe fn input_context_pointer(slot: usize) -> *mut u32 {
@@ -518,7 +572,7 @@ unsafe fn next_event() -> Option<Trb> {
 
         // Сообщаем контроллеру, что событие обработано.
         let address = event_ring_address() + EVENT_INDEX as u32 * 16;
-        write64(RT_BASE + IR_BASE + IR_ERDP, (address | 8) as u64);
+        write64(RT_BASE + IR_BASE as usize + IR_ERDP as usize, (address | 8) as u64);
 
         Some(trb)
     }
@@ -664,7 +718,7 @@ fn configure_endpoint(
     clear_context(slot);
     set_add_flags(slot, 0x1 | (1 << dci));
 
-    fill_slot_context(slot, port, speed, dci);
+    fill_slot_context(slot, port, speed, dci as u32);
 
     let ep = ep_context_word(slot, dci);
     let ring = unsafe { intr_ring_pointer(slot) } as u32;
@@ -698,6 +752,393 @@ fn configure_endpoint(
     }
 }
 
+/// Настраивает bulk-эндпоинт (IN или OUT) и возвращает его DCI.
+fn configure_bulk_endpoint(
+    slot: usize,
+    port: u8,
+    speed: u8,
+    endpoint: u8,
+    max_packet: u16,
+    direction_in: bool,
+) -> Option<u8> {
+    let number = endpoint & 0x0f;
+    let dci = (number << 1) | if direction_in { 1 } else { 0 };
+
+    if dci == 0 || dci > 15 {
+        return None;
+    }
+
+    clear_context(slot);
+    set_add_flags(slot, 0x1 | (1 << dci));
+    fill_slot_context(slot, port, speed, dci as u32);
+
+    let ep = ep_context_word(slot, dci as u32);
+    let ring = if direction_in {
+        unsafe { bulk_in_ring_pointer(slot) }
+    } else {
+        unsafe { bulk_out_ring_pointer(slot) }
+    } as u32;
+
+    // Bulk: interval = 0, max burst = 0.
+    write_context_word(slot, ep, 0);
+    let ep_type = if direction_in {
+        EP_TYPE_BULK_IN
+    } else {
+        EP_TYPE_BULK_OUT
+    };
+    write_context_word(
+        slot,
+        ep + 1,
+        (ep_type << 3) | (3 << 1) | ((max_packet as u32) << 16),
+    );
+    write_context_word(slot, ep + 2, ring | 1);
+    write_context_word(slot, ep + 3, 0);
+    write_context_word(slot, ep + 4, (max_packet as u32) << 16);
+
+    fence(Ordering::SeqCst);
+
+    let input = unsafe { input_context_pointer(slot) } as u32;
+    let trb = Trb {
+        d0: input,
+        d1: 0,
+        d2: 0,
+        d3: trb_type(TRB_CONFIG_EP) | ((slot as u32) << 24),
+    };
+
+    match unsafe { command(trb) } {
+        Some(result) if result.code == COMP_SUCCESS => Some(dci),
+        _ => None,
+    }
+}
+
+/// Одна bulk-передача (до 64 КиБ) через указанный DCI.
+pub(crate) fn bulk_transfer(
+    slot: usize,
+    dci: u8,
+    buffer: &mut [u8],
+    direction_in: bool,
+) -> bool {
+    if slot == 0 || slot > MAX_SLOTS || dci == 0 || buffer.len() > 0xffff {
+        return false;
+    }
+
+    unsafe {
+        let (ring, state) = if direction_in {
+            (bulk_in_ring_pointer(slot), bulk_in_state_pointer(slot))
+        } else {
+            (bulk_out_ring_pointer(slot), bulk_out_state_pointer(slot))
+        };
+
+        reserve(ring, state, 1);
+        LAST_COMPLETION = COMPLETION_EMPTY;
+
+        let trb = Trb {
+            d0: buffer.as_mut_ptr() as u32,
+            d1: 0,
+            d2: buffer.len() as u32,
+            d3: trb_type(TRB_NORMAL)
+                | TRB_IOC
+                | if direction_in { TRB_ISP | TRB_DIR_IN } else { 0 },
+        };
+
+        push_trb(ring, state, trb);
+        fence(Ordering::SeqCst);
+        ring_doorbell(slot, dci);
+
+        let deadline = timer::deadline_millis(3000);
+
+        loop {
+            drain_events();
+
+            let completion = LAST_COMPLETION;
+
+            if completion.valid && completion.slot as usize == slot && completion.endpoint == dci {
+                return completion.code == COMP_SUCCESS || completion.code == COMP_SHORT_PACKET;
+            }
+
+            if timer::expired(deadline) {
+                return false;
+            }
+
+            core::hint::spin_loop();
+        }
+    }
+}
+
+
+// --- USB mass-storage (BOT/SCSI) на xHCI ---
+
+const MAX_STORAGE: usize = 4;
+const SECTOR: usize = 512;
+
+#[derive(Clone, Copy)]
+struct StorageDevice {
+    present: bool,
+    slot: usize,
+    in_id: u8,
+    out_id: u8,
+    sectors: u32,
+    block_size: u16,
+}
+
+impl StorageDevice {
+    const EMPTY: Self = Self {
+        present: false,
+        slot: 0,
+        in_id: 0,
+        out_id: 0,
+        sectors: 0,
+        block_size: 0,
+    };
+}
+
+#[repr(C, align(64))]
+struct AlignedBytes<const N: usize> {
+    bytes: [u8; N],
+}
+
+static mut STORAGE_DEVICES: [StorageDevice; MAX_STORAGE] = [StorageDevice::EMPTY; MAX_STORAGE];
+static mut STORAGE_COUNT: usize = 0;
+static mut STORAGE_TAG: u32 = 1;
+static mut BOT_CBW: AlignedBytes<64> = AlignedBytes { bytes: [0; 64] };
+static mut BOT_CSW: AlignedBytes<64> = AlignedBytes { bytes: [0; 64] };
+static mut BOT_DATA: AlignedBytes<4096> = AlignedBytes { bytes: [0; 4096] };
+
+/// Выполняет BOT-команду: CBW -> (данные) -> CSW.
+///
+/// `cdb` — SCSI CDB (до 16 байт), `direction_in` задаёт направление
+/// стадии данных, `data_length` — её длину (не больше 4096).
+unsafe fn bot_command(
+    storage: StorageDevice,
+    cdb: &[u8],
+    data_length: u32,
+    direction_in: bool,
+) -> Option<&'static [u8]> {
+    unsafe {
+        let cbw = core::slice::from_raw_parts_mut(
+            core::ptr::addr_of_mut!(BOT_CBW.bytes) as *mut u8,
+            64,
+        );
+        for byte in cbw.iter_mut() {
+            *byte = 0;
+        }
+
+        let tag = STORAGE_TAG;
+        STORAGE_TAG = STORAGE_TAG.wrapping_add(1).max(1);
+
+        cbw[0..4].copy_from_slice(&0x4342_5355u32.to_le_bytes());
+        cbw[4..8].copy_from_slice(&tag.to_le_bytes());
+        cbw[8..12].copy_from_slice(&data_length.to_le_bytes());
+        cbw[12] = if direction_in { 0x80 } else { 0x00 };
+        cbw[13] = 0; // LUN
+        cbw[14] = cdb.len().min(16) as u8;
+        let length = (cdb.len() as usize).min(16);
+        cbw[15..15 + length].copy_from_slice(&cdb[..length]);
+
+        if !bulk_transfer(storage.slot, storage.out_id, &mut cbw[..31], false) {
+            return None;
+        }
+
+        if data_length > 0 {
+            let data = core::slice::from_raw_parts_mut(
+                core::ptr::addr_of_mut!(BOT_DATA.bytes) as *mut u8,
+                data_length as usize,
+            );
+
+            if !bulk_transfer(storage.slot, if direction_in { storage.in_id } else { storage.out_id }, data, direction_in) {
+                return None;
+            }
+        }
+
+        let csw = core::slice::from_raw_parts_mut(
+            core::ptr::addr_of_mut!(BOT_CSW.bytes) as *mut u8,
+            64,
+        );
+
+        if !bulk_transfer(storage.slot, storage.in_id, &mut csw[..13], true) {
+            return None;
+        }
+
+        if &csw[0..4] != b"USBS" {
+            return None;
+        }
+
+        if csw[12] != 0 {
+            return None;
+        }
+
+        let data = core::slice::from_raw_parts(
+            core::ptr::addr_of!(BOT_DATA.bytes) as *const u8,
+            data_length as usize,
+        );
+        Some(data)
+    }
+}
+
+fn storage_read_capacity(slot: usize) -> Option<(u32, u16)> {
+    let storage = unsafe {
+        let mut found = None;
+
+        for index in 0..STORAGE_COUNT {
+            if STORAGE_DEVICES[index].present && STORAGE_DEVICES[index].slot == slot {
+                found = Some(STORAGE_DEVICES[index]);
+            }
+        }
+
+        found?
+    };
+
+    let cdb = [0x25u8, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let data = unsafe { bot_command(storage, &cdb, 8, true)? };
+
+    if data.len() < 8 {
+        return None;
+    }
+
+    let last_lba = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+    let block = u16::from_be_bytes([data[6], data[7]]);
+
+    Some((last_lba.saturating_add(1), block))
+}
+
+/// Определяет подключённые mass-storage устройства и их размеры.
+pub(crate) fn storage_probe() {
+    unsafe {
+        for slot in 1..=MAX_SLOTS {
+            let device = DEVICES[slot];
+
+            if !device.present || device.kind != Kind::Storage || device.bulk_in_id == 0 {
+                continue;
+            }
+
+            if STORAGE_DEVICES[..STORAGE_COUNT]
+                .iter()
+                .any(|storage| storage.present && storage.slot == slot)
+            {
+                continue;
+            }
+
+            if STORAGE_COUNT >= MAX_STORAGE {
+                break;
+            }
+
+            let mut storage = StorageDevice {
+                present: true,
+                slot,
+                in_id: device.bulk_in_id,
+                out_id: device.bulk_out_id,
+                sectors: 0,
+                block_size: SECTOR as u16,
+            };
+
+            STORAGE_DEVICES[STORAGE_COUNT] = storage;
+            STORAGE_COUNT += 1;
+
+            // INQUIRY проверяет, что устройство отвечает на BOT.
+            let inquiry = [0x12u8, 0, 0, 0, 36, 0];
+            let _ = bot_command(storage, &inquiry, 36, true);
+
+            if let Some((sectors, block)) = storage_read_capacity(slot) {
+                if block == SECTOR as u16 && sectors > 0 {
+                    storage.sectors = sectors;
+                    storage.block_size = block;
+                    STORAGE_DEVICES[STORAGE_COUNT - 1] = storage;
+                }
+            }
+        }
+    }
+}
+
+/// Сколько USB mass-storage устройств найдено.
+pub(crate) fn storage_count() -> usize {
+    unsafe { STORAGE_COUNT }
+}
+
+/// Размер USB-накопителя в секторах 512 байт.
+pub(crate) fn storage_sectors(index: usize) -> u32 {
+    unsafe {
+        if index < STORAGE_COUNT {
+            STORAGE_DEVICES[index].sectors
+        } else {
+            0
+        }
+    }
+}
+
+/// Читает сектор 512 байт с USB-накопителя.
+pub(crate) fn storage_read(index: usize, lba: u32, buffer: &mut [u8; SECTOR]) -> bool {
+    unsafe {
+        if index >= STORAGE_COUNT || !STORAGE_DEVICES[index].present {
+            return false;
+        }
+
+        let storage = STORAGE_DEVICES[index];
+
+        if lba >= storage.sectors {
+            return false;
+        }
+
+        let cdb = [
+            0x28u8,
+            0,
+            (lba >> 24) as u8,
+            (lba >> 16) as u8,
+            (lba >> 8) as u8,
+            lba as u8,
+            0,
+            0,
+            1,
+            0,
+        ];
+
+        let Some(data) = bot_command(storage, &cdb, SECTOR as u32, true) else {
+            return false;
+        };
+
+        if data.len() < SECTOR {
+            return false;
+        }
+
+        buffer.copy_from_slice(&data[..SECTOR]);
+        true
+    }
+}
+
+/// Записывает сектор 512 байт на USB-накопитель.
+pub(crate) fn storage_write(index: usize, lba: u32, buffer: &[u8; SECTOR]) -> bool {
+    unsafe {
+        if index >= STORAGE_COUNT || !STORAGE_DEVICES[index].present {
+            return false;
+        }
+
+        let storage = STORAGE_DEVICES[index];
+
+        if lba >= storage.sectors {
+            return false;
+        }
+
+        let data = core::slice::from_raw_parts_mut(
+            core::ptr::addr_of_mut!(BOT_DATA.bytes) as *mut u8,
+            SECTOR,
+        );
+        data.copy_from_slice(&buffer[..SECTOR]);
+
+        let cdb = [
+            0x2Au8,
+            0,
+            (lba >> 24) as u8,
+            (lba >> 16) as u8,
+            (lba >> 8) as u8,
+            lba as u8,
+            0,
+            0,
+            1,
+            0,
+        ];
+
+        bot_command(storage, &cdb, SECTOR as u32, false).is_some()
+    }
+}
 /// Управляющая передача на EP0 указанного слота.
 fn control_transfer(
     slot: usize,
@@ -962,6 +1403,16 @@ fn handle_transfer(event: &Trb) {
     let code = completion_code(event);
 
     unsafe {
+        LAST_COMPLETION = Completion {
+            valid: true,
+            slot: slot as u8,
+            endpoint,
+            code,
+            length: transfer_length(event),
+        };
+    }
+
+    unsafe {
         if !DEVICES[slot].present || DEVICES[slot].ep_id != endpoint {
             return;
         }
@@ -1017,6 +1468,8 @@ fn disable_slot(slot: usize) {
         DEVICES[slot].retry_at = timer::deadline_millis(500);
         EP0_STATES[slot] = RING_STATE_EMPTY;
         INTR_STATES[slot] = RING_STATE_EMPTY;
+        BULK_IN_STATES[slot] = RING_STATE_EMPTY;
+        BULK_OUT_STATES[slot] = RING_STATE_EMPTY;
     }
 }
 
@@ -1189,10 +1642,51 @@ fn enumerate(slot: usize, port: usize, speed: u8) -> bool {
         };
 
         let endpoint = hid::find(&configuration[..configuration_length]);
+        let storage = device::find_storage(&configuration[..configuration_length]);
 
         // SET_CONFIGURATION нужен даже неподдерживаемому устройству.
         if control_write(slot, 0x00, 9, 1, 0, &[]).is_none() {
             return false;
+        }
+
+        if let Some(storage) = storage {
+            let in_id = configure_bulk_endpoint(
+                slot,
+                port as u8,
+                speed,
+                storage.bulk_in.address,
+                storage.bulk_in.max_packet,
+                true,
+            );
+            let out_id = configure_bulk_endpoint(
+                slot,
+                port as u8,
+                speed,
+                storage.bulk_out.address,
+                storage.bulk_out.max_packet,
+                false,
+            );
+
+            if let (Some(in_id), Some(out_id)) = (in_id, out_id) {
+                DEVICES[slot] = Device {
+                    present: true,
+                    kind: Kind::Storage,
+                    slot: slot as u8,
+                    port: port as u8,
+                    speed,
+                    ep_id: 0,
+                    bulk_in_id: in_id,
+                    bulk_out_id: out_id,
+                    bulk_in_max: storage.bulk_in.max_packet,
+                    bulk_out_max: storage.bulk_out.max_packet,
+                    identity,
+                    previous_modifiers: 0,
+                    previous_keys: [0; 6],
+                    retry_at: 0,
+                };
+
+                return true;
+            }
         }
 
         let Some(endpoint) = endpoint else {
@@ -1203,6 +1697,10 @@ fn enumerate(slot: usize, port: usize, speed: u8) -> bool {
                 port: port as u8,
                 speed,
                 ep_id: 0,
+                bulk_in_id: 0,
+                bulk_out_id: 0,
+                bulk_in_max: 0,
+                bulk_out_max: 0,
                 identity,
                 previous_modifiers: 0,
                 previous_keys: [0; 6],
@@ -1258,6 +1756,10 @@ fn enumerate(slot: usize, port: usize, speed: u8) -> bool {
             port: port as u8,
             speed,
             ep_id: endpoint_id,
+            bulk_in_id: 0,
+            bulk_out_id: 0,
+            bulk_in_max: 0,
+            bulk_out_max: 0,
             identity,
             previous_modifiers: 0,
             previous_keys: [0; 6],
@@ -1343,6 +1845,8 @@ fn scan_ports() {
             INTR_STATES[slot] = RING_STATE_EMPTY;
             write_link(ep0_ring_pointer(slot), 1);
             write_link(intr_ring_pointer(slot), 1);
+            write_link(bulk_in_ring_pointer(slot), 1);
+            write_link(bulk_out_ring_pointer(slot), 1);
 
             if !address_device(slot, port as u8, speed)
                 || !enumerate(slot, port, speed)
@@ -1400,26 +1904,41 @@ pub fn init() -> bool {
         SLOTS = 0;
     }
 
-    let bar = device.bar[0];
+    let bar = (device.bar[0] as u64) | ((device.bar[1] as u64) << 32);
 
     if bar & 1 != 0 || bar == 0 {
         return false;
     }
 
-    let high = device.bar[1];
-
-    if high != 0 {
-        // 32-битное ядро не умеет адресовать MMIO выше 4 ГиБ.
+    #[cfg(target_pointer_width = "32")]
+    if device.bar[1] != 0 {
+        // 32-битное ядро не адресует MMIO выше 4 ГиБ.
         return false;
     }
 
-    let base = bar & !0x0f;
+    let base_address = bar & !0x0f_u64;
 
-    if base == 0 || !paging::map_identity_large(base) {
+    if base_address == 0 {
         return false;
     }
 
-    let _ = paging::map_identity_large(base.wrapping_add(0x10000));
+    #[cfg(target_pointer_width = "64")]
+    if !paging::map_identity_64(base_address) {
+        return false;
+    }
+
+    #[cfg(target_pointer_width = "32")]
+    if !paging::map_identity_large(base_address as u32) {
+        return false;
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    let _ = paging::map_identity_64(base_address.wrapping_add(0x10000));
+
+    #[cfg(target_pointer_width = "32")]
+    let _ = paging::map_identity_large((base_address as u32).wrapping_add(0x10000));
+
+    let base = base_address as usize;
 
     let command = pci::read_u16(device.bus, device.slot, device.func, 0x04);
     pci::write_u16(
@@ -1433,19 +1952,19 @@ pub fn init() -> bool {
     unsafe {
         MMIO_BASE = base;
 
-        let cap_length = read32(base + CAPLENGTH) & 0xff;
-        let hcs1 = read32(base + HCSPARAMS1);
-        let hcc1 = read32(base + HCCPARAMS1);
-        let dboff = read32(base + DBOFF);
-        let rtsoff = read32(base + RTSOFF);
+        let cap_length = read32(base + CAPLENGTH as usize) & 0xff;
+        let hcs1 = read32(base + HCSPARAMS1 as usize);
+        let hcc1 = read32(base + HCCPARAMS1 as usize);
+        let dboff = read32(base + DBOFF as usize);
+        let rtsoff = read32(base + RTSOFF as usize);
 
         if cap_length == 0 || cap_length > 0x40 {
             return false;
         }
 
-        OP_BASE = base + cap_length;
-        DB_BASE = base + (dboff & !3);
-        RT_BASE = base + (rtsoff & !0x1f);
+        OP_BASE = base + cap_length as usize;
+        DB_BASE = base + (dboff & !3) as usize;
+        RT_BASE = base + (rtsoff & !0x1f) as usize;
 
         let max_slots = (hcs1 & 0xff) as usize;
         let max_ports = ((hcs1 >> 24) & 0xff) as usize;
@@ -1467,6 +1986,7 @@ pub fn init() -> bool {
     }
 
     scan_ports();
+    storage_probe();
 
     true
 }
@@ -1489,7 +2009,7 @@ fn find_controller() -> Option<pci::Device> {
 }
 
 /// Забирает управление у BIOS через extended capability USB Legacy Support.
-fn bios_handoff(base: u32, hcc_params: u32) {
+fn bios_handoff(base: usize, hcc_params: u32) {
     let mut offset = ((hcc_params & 0xffff) as usize) << 2;
 
     for _ in 0..16 {
@@ -1497,20 +2017,20 @@ fn bios_handoff(base: u32, hcc_params: u32) {
             return;
         }
 
-        let capability = unsafe { read32(base + offset as u32) };
+        let capability = unsafe { read32(base + offset) };
         let id = capability & 0xff;
         let next = ((capability >> 8) & 0xff) as usize;
 
         // USB Legacy Support.
         if id == 2 && capability & (1 << 16) != 0 {
             unsafe {
-                write32(base + offset as u32, capability | (1 << 24));
+                write32(base + offset, capability | (1 << 24));
             }
 
             let deadline = timer::deadline_millis(1000);
 
             loop {
-                let value = unsafe { read32(base + offset as u32) };
+                let value = unsafe { read32(base + offset) };
 
                 if value & (1 << 16) == 0 {
                     break;
@@ -1600,10 +2120,10 @@ fn reset_controller() {
             reserved: 0,
         };
 
-        write32(RT_BASE + IR_BASE + IR_ERSTSZ, 1);
-        write64(RT_BASE + IR_BASE + IR_ERSTBA, core::ptr::addr_of!(ERST) as u32 as u64);
-        write64(RT_BASE + IR_BASE + IR_ERDP, (event_ring_address() | 8) as u64);
-        write32(RT_BASE + IR_BASE + IR_IMAN, 0);
+        write32(RT_BASE + IR_BASE as usize + IR_ERSTSZ as usize, 1);
+        write64(RT_BASE + IR_BASE as usize + IR_ERSTBA as usize, core::ptr::addr_of!(ERST) as u32 as u64);
+        write64(RT_BASE + IR_BASE as usize + IR_ERDP as usize, (event_ring_address() | 8) as u64);
+        write32(RT_BASE + IR_BASE as usize + IR_IMAN as usize, 0);
 
         // DCBAA.
         for index in 0..=MAX_SLOTS {
@@ -1613,7 +2133,7 @@ fn reset_controller() {
             );
         }
 
-        let hcs2 = read32(MMIO_BASE + HCSPARAMS2);
+        let hcs2 = read32(MMIO_BASE + HCSPARAMS2 as usize);
         let scratchpad = (((hcs2 >> 21) & 0x1f) | (((hcs2 >> 27) & 0x1f) << 5))
             as usize;
 
@@ -1669,6 +2189,7 @@ pub fn poll() {
     }
 
     drain_events();
+    storage_probe();
 
     let pending = unsafe { SCAN_PENDING };
 
@@ -1824,6 +2345,7 @@ pub fn print_info(start_row: usize) -> usize {
                 Kind::Keyboard => push_bytes(&mut line, &mut len, b"keyboard"),
                 Kind::Mouse => push_bytes(&mut line, &mut len, b"mouse"),
                 Kind::Wifi => push_bytes(&mut line, &mut len, b"Wi-Fi adapter"),
+                Kind::Storage => push_bytes(&mut line, &mut len, b"mass storage"),
                 Kind::Unsupported => {
                     push_bytes(&mut line, &mut len, b"unsupported device")
                 }
