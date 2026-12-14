@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Загрузка и запуск статических ELF64-программ.
 //!
 //! Программа работает в ring 0, но со своим стеком. Ядро тождественно

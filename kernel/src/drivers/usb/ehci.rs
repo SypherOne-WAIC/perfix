@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Драйвер контроллера EHCI (USB 2.0).
 //!
 //! EHCI отвечает за высокоскоростные устройства (high speed, 480 Мбит/с).

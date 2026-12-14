@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Низкоуровневые системные вызовы Perfix (`int 0x80`).
 //!
 //! Соглашение об именах и номерах совпадает с Linux i386.

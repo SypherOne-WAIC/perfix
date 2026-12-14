@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Миллисекундный таймер на TSC.
 //!
 //! Частота TSC измеряется по каналу 2 PIT (1,193182 МГц): это быстро и

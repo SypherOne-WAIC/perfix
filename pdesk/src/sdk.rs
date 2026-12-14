@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! SDK для сторонних приложений PDesk.
 //!
 //! Perfix не имеет планировщика процессов: сторонняя ELF-программа

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Коды ошибок и глобальная переменная `errno`.
 
 use core::ffi::c_int;

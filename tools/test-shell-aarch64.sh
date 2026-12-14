@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 SypherOne WAIC
+
 # Проверка паритета shell aarch64 с i386: help, calc, исключения, fs.
 set -euo pipefail
 

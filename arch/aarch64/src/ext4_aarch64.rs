@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! ext4-драйвер и mkfs, переиспользуемые из 32-битного ядра.
 //!
 //! `fs.rs` и `mkfs.rs` лежат рядом в kernel/src/fs/ext4, поэтому их

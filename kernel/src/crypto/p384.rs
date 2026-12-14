@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Проверка подписей ECDSA на кривой P-384 (secp384r1).
 //!
 //! Нужна для цепочек сертификатов, где корневой или промежуточный ключ —

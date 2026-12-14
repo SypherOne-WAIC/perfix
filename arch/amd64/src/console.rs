@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Консоль amd64-порта: VGA-текст или линейный framebuffer.
 //!
 //! В текстовом режиме используется память 0xB8000, в графическом —

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! DNS: разрешение имён через A-записи.
 //!
 //! Используется DNS-сервер из user-mode сети QEMU (`10.0.2.3`).

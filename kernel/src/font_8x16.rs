@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Полный шрифт CP866 8x16.
 //!
 //! Источник: kbd consolefonts/cp866-8x16.psf (256 глифов по 16 байт).

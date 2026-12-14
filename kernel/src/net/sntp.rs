@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! SNTP-клиент: синхронизация часов с сервером времени.
 //!
 //! Использует тот же UDP-стек, что DNS: отправляет один 48-байтный

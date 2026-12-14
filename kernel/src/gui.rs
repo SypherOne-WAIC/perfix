@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Запуск графической оболочки pdesk.
 //!
 //! pdesk собирается как отдельный crate и работает только через трейт

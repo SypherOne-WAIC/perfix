@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 #ifndef PLIBC_ERRNO_H
 #define PLIBC_ERRNO_H
 

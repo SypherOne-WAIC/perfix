@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Форматированный вывод (`stdio.h`).
 //!
 //! Ядро Perfix не предоставляет `FILE` и буферизованных потоков, поэтому

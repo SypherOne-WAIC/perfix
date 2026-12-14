@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 SypherOne WAIC
+
 # UEFI-ISO для aarch64: El Torito с ESP (BOOTAA64.EFI + PERFIX.IMG).
 set -euo pipefail
 

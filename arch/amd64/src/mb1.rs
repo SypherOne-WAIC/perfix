@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Мост Multiboot 2 → Multiboot 1 для установщика.
 //!
 //! `kernel/src/installer.rs` писался под Multiboot 1: он читает список

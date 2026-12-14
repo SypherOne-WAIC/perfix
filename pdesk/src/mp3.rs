@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Декодирование MP3 через компактный minimp3.
 //!
 //! minimp3 собирается из `pdesk/c/mp3.c` в freestanding-режиме и не

@@ -1,3 +1,8 @@
+<!--
+  SPDX-License-Identifier: GPL-3.0-or-later
+  Copyright (C) 2026 SypherOne WAIC
+-->
+
 # Perfix для aarch64
 
 Порт 64-битной no_std Perfix на AArch64. Целевая машина для разработки —

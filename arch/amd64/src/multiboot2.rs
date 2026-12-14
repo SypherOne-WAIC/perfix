@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Разбор Multiboot 2 information structure.
 //!
 //! Формат: заголовок `total_size` + `reserved`, затем теги, выровненные

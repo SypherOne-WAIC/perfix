@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Сведения о памяти, полученные из Multiboot info.
 
 static mut RAM_KB: u64 = 0;

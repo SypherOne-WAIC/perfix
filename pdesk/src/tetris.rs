@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Тетрис в окне pdesk.
 //!
 //! Классическое поле 10x20. Падение фигур по таймеру запускает оболочка

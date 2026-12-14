@@ -1,3 +1,8 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 SypherOne WAIC
+ */
+
 // Тест: openat/read/close через SVC и вывод файла /hello.txt.
 .section .text
 .global _start

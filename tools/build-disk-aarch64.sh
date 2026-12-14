@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 SypherOne WAIC
+
 # Собирает GPT-диск с ESP и GRUB arm64-efi для Perfix aarch64.
 #
 # Модули берутся из /usr/lib/grub/arm64-efi (если установлены) или из

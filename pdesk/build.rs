@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Сборка компактного MP3-декодера minimp3 (public domain) для pdesk.
 //!
 //! Rust-цель `i686-perfix` не имеет libc, поэтому C-файл собирается в

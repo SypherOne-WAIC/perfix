@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Реализация `pdesk::Platform` для aarch64 (ramfb + UART-ввод + ext4).
 
 use super::*;

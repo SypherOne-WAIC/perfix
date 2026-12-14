@@ -1,8 +1,12 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 SypherOne WAIC
+
 [package]
 name = "pdesk"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2024"
 description = "pdesk — графическая оболочка Perfix"
+license = "GPL-3.0-or-later"
 
 [lib]
 name = "pdesk"

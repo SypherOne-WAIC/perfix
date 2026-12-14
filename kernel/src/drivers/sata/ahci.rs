@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Драйвер AHCI (SATA) без прерываний.
 //!
 //! Контроллер ищется на шине PCI, регистры управления отображаются через

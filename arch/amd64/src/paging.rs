@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Совместимость с `kernel/src/paging.rs` и динамическое отображение
 //! физических адресов выше 4 ГиБ (MMIO современных контроллеров).
 

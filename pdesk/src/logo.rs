@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Встроенный логотип Perfix для экрана входа.
 //!
 //! Данные — RGB565 без заголовка, по строкам сверху вниз. Файл

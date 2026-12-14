@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Текстовая консоль в ramfb (шрифт 8x16).
 
 #[path = "../../../kernel/src/font_8x16.rs"]

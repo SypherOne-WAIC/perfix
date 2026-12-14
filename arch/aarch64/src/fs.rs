@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Файловый фасад для `tedit`: ext4-операции над выбранным разделом.
 
 use crate::disk::FsKind;

@@ -1,3 +1,8 @@
+<!--
+  SPDX-License-Identifier: GPL-3.0-or-later
+  Copyright (C) 2026 SypherOne WAIC
+-->
+
 # Perfix PDesk SDK — разработка сторонних приложений
 
 Этот каталог содержит SDK для сторонних графических приложений Perfix,

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Perfbrowse — графический браузер pdesk.
 //!
 //! Ядро загружает ресурсы через [`Platform::fetch_resource`], а окно само

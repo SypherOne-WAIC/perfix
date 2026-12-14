@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Совместимость с `kernel/src/exec.rs` для оболочки.
 //!
 //! Полноценный `shell.rs` вызывает `exec::run_with_args`; на amd64

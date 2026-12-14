@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Полноэкранный текстовый редактор `tedit` в духе GNU nano.
 //!
 //! Редактор использует всю консоль (240x67 в framebuffer-режиме):

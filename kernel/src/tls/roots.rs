@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Корневые сертификаты для проверки цепочек TLS.
 //!
 //! Файл сгенерирован tools/gen-roots.py из системного набора CA

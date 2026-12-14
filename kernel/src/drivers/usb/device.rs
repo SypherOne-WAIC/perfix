@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Общие сведения об USB-устройствах.
 //!
 //! Разбор device/configuration descriptor'ов вынесен из контроллеров

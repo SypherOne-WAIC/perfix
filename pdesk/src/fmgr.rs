@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! fmgr — графический файловый менеджер в духе Thunar.
 //!
 //! Слева расположены разделы (`/dsk/a1`, `/dsk/a2`, `/dsk/b1`), справа —

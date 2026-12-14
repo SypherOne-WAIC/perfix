@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Серийный порт COM1 (16550 UART).
 //!
 //! Используется как отладочный канал на этапе загрузки: вывод виден в

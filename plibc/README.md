@@ -1,3 +1,8 @@
+<!--
+  SPDX-License-Identifier: GPL-3.0-or-later
+  Copyright (C) 2026 SypherOne WAIC
+-->
+
 # Plibc — стандартная C-библиотека Perfix
 
 `plibc` — отдельный `no_std`-крейт, который собирается в статическую

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Минимальное форматирование раздела в ext4.
 //!
 //! Создаётся файловая система без journal, metadata_csum, 64bit и flex_bg:

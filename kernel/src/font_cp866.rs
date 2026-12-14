@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Кириллические глифы 8x16 для кодовой страницы CP866.
 //!
 //! Источник: GNU Unifont 16.0.04 <https://unifoundry.com/unifont/>.

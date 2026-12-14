@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 SypherOne WAIC
+
 # Сравнивает набор команд и текст help i386-оболочки и aarch64.
 set -euo pipefail
 

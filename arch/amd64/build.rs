@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Генерация тела сетевого модуля из 32-битного ядра.
 //!
 //! `kernel/src/net.rs` нельзя подключить напрямую: его подмодули

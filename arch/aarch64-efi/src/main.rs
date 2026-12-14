@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! EFI-загрузчик Perfix aarch64.
 //!
 //! Находит загрузочный раздел, читает `\PERFIX.IMG` (Linux Image) через

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Графические примитивы для pdesk.
 //!
 //! Консоль рисует текст напрямую в framebuffer, а pdesk нужны обычные

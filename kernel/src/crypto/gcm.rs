@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! AES-128-GCM (NIST SP 800-38D) с 96-битным nonce — шифр TLS 1.3
 //! `TLS_AES_128_GCM_SHA256`.
 

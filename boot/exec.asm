@@ -1,3 +1,6 @@
+; SPDX-License-Identifier: GPL-3.0-or-later
+; Copyright (C) 2026 SypherOne WAIC
+
 ; Переключение стека при запуске ELF-программы.
 ;
 ; Программа выполняется в ring 0, но со своим стеком. Перед переходом в

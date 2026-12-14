@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Чтение даты и времени из CMOS RTC.
 //!
 //! Используется для таймстампов в наборах записей exFAT. Время берётся

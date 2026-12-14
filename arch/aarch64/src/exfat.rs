@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Мини-совместимость с exFAT для `tedit`.
 //!
 //! exFAT-томов на aarch64 нет; нужны только конверсии CP866 и типы ошибок,

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Короткие man-страницы для команд оболочки.
 //!
 //! Тексты встроены в ядро: на live-ISO и на только что установленной

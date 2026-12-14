@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 pub mod exfat;
 pub mod ext4;
 
@@ -174,12 +177,12 @@ fn print_ext4_error(row: usize, error: crate::fs::ext4::Ext4Error) -> usize {
     use crate::fs::ext4::Ext4Error;
 
     let message: &[u8] = match error {
-        Ext4Error::ReadOnly => b"ext4 is read-only",
-        Ext4Error::UnsafeWrite => b"ext4 write disabled: unsafe features",
-        Ext4Error::NoSpace => b"ext4: no free space",
-        Ext4Error::UnsupportedFeature => b"ext4: operation not supported",
-        Ext4Error::InvalidGeometry => b"ext4: invalid path or inode",
-        _ => b"ext4 operation failed",
+        Ext4Error::ReadOnly => b"filesystem is read-only",
+        Ext4Error::UnsafeWrite => b"write disabled: unsafe filesystem features",
+        Ext4Error::NoSpace => b"filesystem: no free space",
+        Ext4Error::UnsupportedFeature => b"filesystem: operation not supported",
+        Ext4Error::InvalidGeometry => b"filesystem: invalid path or inode",
+        _ => b"filesystem operation failed",
     };
 
     crate::vga::print_at(row, 0, message);

@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 SypherOne WAIC
+
 # Добавляет C-часть в libplibc.a и собирает crt-объекты.
 #
 # Вызывается после `cargo build`, потому что cargo каждый раз заново

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Аудиодрайверы.
 //!
 //! Сейчас поддерживается Intel AC'97 — самая простая звуковая карта,

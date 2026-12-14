@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! ECDSA на кривой P-256 (secp256r1, prime256v1) с SHA-256.
 //!
 //! Нужен для проверки цепочек сертификатов и CertificateVerify у сайтов

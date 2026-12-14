@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Общий буфер обмена оболочки.
 //!
 //! Буфер принадлежит pdesk, а не отдельному приложению: скопированный в

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Проверка подписей RSA: PKCS#1 v1.5 и PSS с SHA-256.
 //!
 //! Используется при проверке цепочки сертификатов и сообщения

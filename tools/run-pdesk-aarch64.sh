@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 SypherOne WAIC
+
 # Интерактивный запуск PDesk на aarch64 с интернетом (QEMU user networking).
 set -euo pipefail
 

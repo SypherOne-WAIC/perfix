@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! HTTP-клиент для pfpak поверх нашего TCP-стека.
 
 pub struct Response {

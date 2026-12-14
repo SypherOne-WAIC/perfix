@@ -1,7 +1,11 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 SypherOne WAIC
+
 [package]
 name = "perfix-aarch64-efi"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2024"
+license = "GPL-3.0-or-later"
 
 [[bin]]
 name = "perfix-aarch64-efi"

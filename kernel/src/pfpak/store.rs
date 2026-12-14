@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Доступ pfpak к выбранному ext4-разделу.
 //!
 //! Пакетный менеджер работает только с ext4: установленная система живёт

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Экран входа в pdesk.
 //!
 //! Показывается при загрузке установленной системы до рабочего стола.

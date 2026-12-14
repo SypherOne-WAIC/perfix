@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 SypherOne WAIC
+
 # Проверка, что ни одна архитектура не сломана.
 #
 # Сейчас реально существуют две сборки:

@@ -1,3 +1,8 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 SypherOne WAIC
+ */
+
 // Точка входа aarch64: QEMU virt передаёт DTB в x0.
 .section .text.boot
 .global _start

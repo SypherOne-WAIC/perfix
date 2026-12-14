@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! DHCP-клиент: автоматическое получение адреса, шлюза и DNS.
 //!
 //! Клиент работает по упрощённой схеме DISCOVER → OFFER → REQUEST → ACK

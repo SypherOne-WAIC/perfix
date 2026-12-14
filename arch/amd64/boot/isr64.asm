@@ -1,3 +1,6 @@
+; SPDX-License-Identifier: GPL-3.0-or-later
+; Copyright (C) 2026 SypherOne WAIC
+
 ; Обработчики исключений x86-64.
 ;
 ; Каждая заглушка приводит стек к одному виду:

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Пользователи, пароли и права доступа на aarch64.
 //!
 //! Формат `/etc/users` совпадает с i386/amd64:

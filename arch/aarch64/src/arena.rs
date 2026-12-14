@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Bump-аллокатор для pfpak (mark/release поверх кучи ядра).
 
 static mut BASE: u64 = 0;

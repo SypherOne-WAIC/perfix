@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Постоянное TCP-соединение и DNS для TLS/HTTP (API ядра i386).
 
 pub fn ready() -> bool {

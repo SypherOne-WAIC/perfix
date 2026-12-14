@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Perfbrowse — простой текстовый браузер.
 //!
 //! Загружает страницу по HTTP/1.0 через TCP, вырезает из HTML текст и

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Проверка криптопримитивов ядра тест-векторами на хосте.
 //!
 //! Модули подключаются прямо из kernel/src/crypto, поэтому проверяется

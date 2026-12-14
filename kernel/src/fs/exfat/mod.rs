@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Интеграция драйвера exFAT с ядром: ATA-устройство и команды оболочки.
 //!
 //! Сам драйвер живёт в [`fs`] и не знает ни про ATA, ни про VGA.

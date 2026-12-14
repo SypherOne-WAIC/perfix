@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Драйвер сетевой карты Realtek RTL8139 (RTL8139D).
 //!
 //! Карта работает в классическом режиме (не C+): передача идёт через

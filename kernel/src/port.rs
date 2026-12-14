@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Доступ к портам ввода-вывода x86.
 //!
 //! Тонкая обёртка над инструкциями `in`/`out`, чтобы драйверы не

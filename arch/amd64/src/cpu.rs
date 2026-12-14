@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! CPUID-обёртки, которые ожидают `fetch` и `mtrr`.
 
 pub fn cpuid(leaf: u32) -> (u32, u32, u32, u32) {

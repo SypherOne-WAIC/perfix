@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Пользователи, пароли и права доступа.
 //!
 //! Учётные записи хранятся в обычном текстовом файле `/etc/users` на

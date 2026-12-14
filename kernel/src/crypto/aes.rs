@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! AES-128: только шифрование блока (нужно для GCM в TLS 1.3).
 //!
 //! Проверяется тест-вектором FIPS-197 на хосте (tools/crypto-check).

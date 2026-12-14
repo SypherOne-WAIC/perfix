@@ -1,16 +1,22 @@
-//! Драйвер ext4 с поддержкой чтения и записи.
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
+//! Драйвер ext2/ext3/ext4 с поддержкой чтения и записи.
 //!
 //! Поддерживается: extents, 64bit, flex_bg, metadata_csum (CRC32C),
 //! csum_seed, файлы и каталоги, создание и перезапись файлов,
-//! выделение/освобождение блоков и inode.
+//! выделение/освобождение блоков и inode. Для ext2/ext3 и старых
+//! ext4-файлов используется классическая карта блоков: 12 прямых
+//! указателей и три уровня косвенной адресации, включая ext2
+//! revision 0 без поля file_type в каталогах.
 //!
 //! Ограничения записи:
 //! - journal не обновляется. Запись разрешена только на чистой ФС
 //!   с HAS_JOURNAL без RECOVER; после аварийного завершения
 //!   целостность journal не гарантируется;
-//! - индексированные каталоги (EXT4_INDEX_FL) не поддерживаются
-//!   для добавления записей;
-//! - bigalloc, meta_bg и не-extent файлы не поддерживаются.
+//! - индексированные каталоги (EXT4_INDEX_FL) при добавлении
+//!   записей линеаризуются;
+//! - bigalloc и meta_bg не поддерживаются.
 //!
 use core::convert::TryInto;
 
@@ -60,6 +66,7 @@ const WRITE_SUPPORTED_INCOMPAT: u32 =
 const WRITE_SUPPORTED_RO_COMPAT: u32 =
     0x1 | 0x2 | 0x8 | 0x10 | 0x20 | 0x40 | 0x400;
 
+const FEATURE_INCOMPAT_FILETYPE: u32 = 0x2;
 const FEATURE_COMPAT_HAS_JOURNAL: u32 = 0x4;
 const FEATURE_COMPAT_ORPHAN_FILE: u32 = 0x1000;
 const FEATURE_INCOMPAT_RECOVER: u32 = 0x4;
@@ -272,11 +279,12 @@ impl<'a, D: BlockDevice> Ext4<'a, D> {
         )
     }
 
-    /// Подключает ext4-раздел в режиме чтения и записи.
+    /// Подключает ext2/ext3/ext4-раздел в режиме чтения и записи.
     ///
     /// Разрешается только для файловых систем, функции которых
-    /// безопасны для текущей реализации. Journal, RECOVER и
-    /// контрольные суммы ext4 пока запрещают запись.
+    /// безопасны для текущей реализации. Незавершённый journal
+    /// (RECOVER) и незнакомые функции запрещают запись. Journal
+    /// ext3/ext4 не обновляется: изменения пишутся напрямую.
     pub fn mount_read_write(
         device: &'a D,
         partition_start: u32,
@@ -547,12 +555,9 @@ if filesystem_bytes > partition_bytes {
         feature_incompat: u32,
         feature_ro_compat: u32,
     ) -> Result<(), Ext4Error> {
-        // Без EXTENTS файловая система использует классическую карту
-        // блоков ext2/ext3: читать её можно, но запись потребовала бы
-        // отдельной реализации освобождения косвенных блоков.
-        if feature_incompat & 0x40 == 0 {
-            return Err(Ext4Error::ReadOnly);
-        }
+        // Без EXTENTS используется классическая карта блоков ext2/ext3
+        // (12 прямых и три уровня косвенных указателей) — она
+        // поддерживается и для чтения, и для записи.
 
         // Незавершённое восстановление journal означает, что на диске
         // есть не применённые транзакции. Писать в таком состоянии нельзя.
@@ -2039,6 +2044,314 @@ fn inode_block_map(
     })
 }
 
+/// Возвращает указатель из классической карты блоков inode.
+fn classic_pointer(
+    &self,
+    inode: &[u8],
+    slot: usize,
+) -> Result<u32, Ext4Error> {
+    if slot >= 15 {
+        return Err(Ext4Error::InvalidGeometry);
+    }
+
+    let offset = INODE_BLOCK + slot * 4;
+    if offset + 4 > inode.len() {
+        return Err(Ext4Error::BufferTooSmall);
+    }
+
+    Self::read_u32(inode, offset)
+}
+
+/// Записывает указатель в классическую карту блоков inode.
+fn set_classic_pointer(
+    &self,
+    inode: &mut [u8],
+    slot: usize,
+    block: u64,
+) -> Result<(), Ext4Error> {
+    if slot >= 15 {
+        return Err(Ext4Error::InvalidGeometry);
+    }
+
+    if block > u32::MAX as u64 {
+        return Err(Ext4Error::OutOfBounds);
+    }
+
+    let offset = INODE_BLOCK + slot * 4;
+    if offset + 4 > inode.len() {
+        return Err(Ext4Error::BufferTooSmall);
+    }
+
+    Self::write_u32(inode, offset, block as u32);
+    Ok(())
+}
+
+/// Раскладывает логический блок на путь в классической карте:
+/// корневой слот inode, индексы внутри косвенных блоков и глубину.
+fn classic_path(
+    &self,
+    logical: u32,
+) -> Result<(usize, [u32; 3], usize), Ext4Error> {
+    let per_block = (self.block_size() as u64) / 4;
+    if per_block == 0 {
+        return Err(Ext4Error::InvalidGeometry);
+    }
+
+    if logical < 12 {
+        return Ok((logical as usize, [0, 0, 0], 0));
+    }
+
+    let mut index = (logical - 12) as u64;
+
+    if index < per_block {
+        return Ok((12, [index as u32, 0, 0], 1));
+    }
+    index -= per_block;
+
+    let per_block_squared = per_block
+        .checked_mul(per_block)
+        .ok_or(Ext4Error::InvalidGeometry)?;
+    if index < per_block_squared {
+        return Ok((
+            13,
+            [(index / per_block) as u32, (index % per_block) as u32, 0],
+            2,
+        ));
+    }
+    index -= per_block_squared;
+
+    let per_block_cubed = per_block_squared
+        .checked_mul(per_block)
+        .ok_or(Ext4Error::InvalidGeometry)?;
+    if index >= per_block_cubed {
+        return Err(Ext4Error::OutOfBounds);
+    }
+
+    Ok((
+        14,
+        [
+            (index / per_block_squared) as u32,
+            ((index / per_block) % per_block) as u32,
+            (index % per_block) as u32,
+        ],
+        3,
+    ))
+}
+
+/// Вставляет физический блок в классическую карту, выделяя
+/// недостающие косвенные блоки. Inode должен быть новым (i_block
+/// относится к строящемуся дереву), поэтому старые указатели не
+/// переиспользуются.
+fn classic_insert(
+    &self,
+    inode: &mut [u8],
+    logical: u32,
+    physical: u64,
+) -> Result<usize, Ext4Error> {
+    if physical > u32::MAX as u64 {
+        return Err(Ext4Error::OutOfBounds);
+    }
+
+    let (root_slot, indexes, depth) = self.classic_path(logical)?;
+
+    if depth == 0 {
+        if self.classic_pointer(inode, root_slot)? != 0 {
+            return Err(Ext4Error::InvalidGeometry);
+        }
+        self.set_classic_pointer(inode, root_slot, physical)?;
+        return Ok(0);
+    }
+
+    let block_size = self.block_size() as usize;
+    let mut block = self.classic_pointer(inode, root_slot)? as u64;
+    let mut allocated = 0usize;
+
+    if block == 0 {
+        block = self.allocate_block()?;
+        self.set_classic_pointer(inode, root_slot, block)?;
+        allocated += 1;
+    }
+
+    for level in 0..depth {
+        let mut buffer = [0u8; 4096];
+        self.read_block(block, &mut buffer)?;
+
+        let slot = indexes[level] as usize;
+        let offset = slot * 4;
+        if offset + 4 > block_size {
+            return Err(Ext4Error::InvalidGeometry);
+        }
+
+        let current = Self::read_u32(&buffer, offset)? as u64;
+
+        if level + 1 == depth {
+            if current != 0 {
+                return Err(Ext4Error::InvalidGeometry);
+            }
+            Self::write_u32(&mut buffer, offset, physical as u32);
+            self.write_block(block, &buffer)?;
+            return Ok(allocated);
+        }
+
+        if current == 0 {
+            let child = self.allocate_block()?;
+            Self::write_u32(&mut buffer, offset, child as u32);
+            if let Err(error) = self.write_block(block, &buffer) {
+                let _ = self.free_block(child);
+                return Err(error);
+            }
+            block = child;
+            allocated += 1;
+        } else {
+            block = current;
+        }
+    }
+
+    Err(Ext4Error::InvalidGeometry)
+}
+
+/// Освобождает косвенный блок и всё, на что он ссылается.
+fn free_classic_indirect(
+    &self,
+    block: u64,
+    level: usize,
+) -> Result<(), Ext4Error> {
+    if block == 0 {
+        return Ok(());
+    }
+    if level == 0 || level > 3 {
+        return Err(Ext4Error::InvalidGeometry);
+    }
+
+    let block_size = self.block_size() as usize;
+    let per_block = block_size / 4;
+    let mut buffer = [0u8; 4096];
+    self.read_block(block, &mut buffer)?;
+
+    for slot in 0..per_block {
+        let child = Self::read_u32(&buffer, slot * 4)? as u64;
+        if child == 0 {
+            continue;
+        }
+
+        if level == 1 {
+            self.free_block(child)?;
+        } else {
+            self.free_classic_indirect(child, level - 1)?;
+        }
+    }
+
+    self.free_block(block)
+}
+
+/// Освобождает все блоки классического inode: данные и косвенные
+/// указатели. Указатели в inode обнуляются, чтобы его можно было
+/// безопасно перезаписать.
+fn free_classic_tree(&self, inode: &mut [u8]) -> Result<(), Ext4Error> {
+    self.ensure_writable()?;
+
+    for slot in 0..12 {
+        let block = self.classic_pointer(inode, slot)? as u64;
+        if block != 0 {
+            self.free_block(block)?;
+            self.set_classic_pointer(inode, slot, 0)?;
+        }
+    }
+
+    for (slot, level) in [(12usize, 1usize), (13, 2), (14, 3)] {
+        let block = self.classic_pointer(inode, slot)? as u64;
+        if block != 0 {
+            self.free_classic_indirect(block, level)?;
+            self.set_classic_pointer(inode, slot, 0)?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Освобождает блоки inode, выбирая extent- или классический формат.
+fn free_inode_blocks(&self, inode: &mut [u8]) -> Result<(), Ext4Error> {
+    let flags = Self::read_u32(inode, INODE_FLAGS)?;
+
+    if flags & EXT4_EXTENTS_FL == 0 {
+        return self.free_classic_tree(inode);
+    }
+
+    let mut extents = [ExtentRecord {
+        logical: 0,
+        physical: 0,
+        length: 0,
+    }; MAX_EXTENTS];
+    let mut extent_count = 0usize;
+    let mut indexes = [0u64; MAX_INDEX_NODES];
+    let mut index_count = 0usize;
+
+    self.collect_inode_tree(
+        inode,
+        &mut extents,
+        &mut extent_count,
+        &mut indexes,
+        &mut index_count,
+    )?;
+
+    self.free_tree_blocks(
+        &extents[..extent_count],
+        &indexes[..index_count],
+    )
+}
+
+/// Записывает данные в новый классический inode, строя карту блоков
+/// с нуля. Возвращает число занятых блоков (данные и указатели).
+fn write_data_and_classic(
+    &self,
+    inode: &mut [u8],
+    data: &[u8],
+) -> Result<u64, Ext4Error> {
+    let block_size = self.block_size() as usize;
+    for byte in &mut inode[INODE_BLOCK..INODE_BLOCK + 60] {
+        *byte = 0;
+    }
+
+    let blocks = (data.len() + block_size - 1) / block_size;
+    if blocks > u32::MAX as usize {
+        return Err(Ext4Error::UnsupportedFeature);
+    }
+
+    let mut allocated = 0u64;
+
+    for logical in 0..blocks {
+        let block = match self.allocate_block() {
+            Ok(block) => block,
+            Err(error) => {
+                let _ = self.free_classic_tree(inode);
+                return Err(error);
+            }
+        };
+
+        let mut buffer = [0u8; 4096];
+        let start = logical * block_size;
+        let count = core::cmp::min(block_size, data.len() - start);
+        buffer[..count].copy_from_slice(&data[start..start + count]);
+
+        if let Err(error) = self.write_block(block, &buffer) {
+            let _ = self.free_block(block);
+            let _ = self.free_classic_tree(inode);
+            return Err(error);
+        }
+
+        match self.classic_insert(inode, logical as u32, block) {
+            Ok(metadata) => allocated += 1 + metadata as u64,
+            Err(error) => {
+                let _ = self.free_block(block);
+                let _ = self.free_classic_tree(inode);
+                return Err(error);
+            }
+        }
+    }
+
+    Ok(allocated)
+}
+
 fn collect_extent_node(
     &self,
     node: &[u8],
@@ -2570,8 +2883,8 @@ where
             block[offset + 5],
         ]) as usize;
 
-        let name_len = block[offset + 6] as usize;
-        let file_type = block[offset + 7];
+        let name_len = self.dir_name_len(block, offset);
+        let file_type = self.dir_file_type(block, offset);
 
         if rec_len < 8 || offset + rec_len > limit {
             return Err(Ext4Error::InvalidGeometry);
@@ -2720,6 +3033,45 @@ pub fn find_directory_entry(
     Ok(found)
 }
 
+/// Есть ли в каталоге поле file_type (ext2 revision 0 его не имеет).
+fn has_dir_filetype(&self) -> bool {
+    self.superblock.feature_incompat & FEATURE_INCOMPAT_FILETYPE != 0
+}
+
+/// Длина имени записи каталога с учётом формата ext2 revision 0.
+fn dir_name_len(&self, block: &[u8], offset: usize) -> usize {
+    if self.has_dir_filetype() {
+        block[offset + 6] as usize
+    } else {
+        u16::from_le_bytes([block[offset + 6], block[offset + 7]]) as usize
+    }
+}
+
+/// Тип записи каталога; в ext2 revision 0 поля типа нет.
+fn dir_file_type(&self, block: &[u8], offset: usize) -> u8 {
+    if self.has_dir_filetype() {
+        block[offset + 7]
+    } else {
+        0
+    }
+}
+
+/// Записывает имя и тип записи каталога в нужном формате.
+fn set_dir_entry_name(
+    &self,
+    block: &mut [u8],
+    offset: usize,
+    name_len: usize,
+    file_type: u8,
+) {
+    block[offset + 6] = name_len as u8;
+    block[offset + 7] = if self.has_dir_filetype() {
+        file_type
+    } else {
+        0
+    };
+}
+
 fn dir_data_limit(&self) -> usize {
     let block_size = self.block_size() as usize;
     if self.superblock.has_metadata_csum {
@@ -2790,7 +3142,7 @@ fn insert_dirent(
             block[offset + 5],
         ]) as usize;
 
-        let name_len = block[offset + 6] as usize;
+        let name_len = self.dir_name_len(block, offset);
 
         if rec_len < 8 || offset + rec_len > limit {
             return Err(Ext4Error::InvalidGeometry);
@@ -2804,8 +3156,12 @@ fn insert_dirent(
             if rec_len >= needed {
                 Self::write_u32(block, offset, inode_number);
                 Self::write_u16(block, offset + 4, rec_len as u16);
-                block[offset + 6] = name.len() as u8;
-                block[offset + 7] = file_type;
+                self.set_dir_entry_name(
+                    block,
+                    offset,
+                    name.len(),
+                    file_type,
+                );
                 block[offset + 8..offset + 8 + name.len()]
                     .copy_from_slice(name);
                 return Ok(true);
@@ -2819,8 +3175,12 @@ fn insert_dirent(
                 let new_rec_len = rec_len - used;
                 Self::write_u32(block, new_offset, inode_number);
                 Self::write_u16(block, new_offset + 4, new_rec_len as u16);
-                block[new_offset + 6] = name.len() as u8;
-                block[new_offset + 7] = file_type;
+                self.set_dir_entry_name(
+                    block,
+                    new_offset,
+                    name.len(),
+                    file_type,
+                );
                 block[new_offset + 8..new_offset + 8 + name.len()]
                     .copy_from_slice(name);
                 return Ok(true);
@@ -2882,6 +3242,129 @@ fn linearize_directory(
     let flags = Self::read_u32(directory, INODE_FLAGS)?;
     Self::write_u32(directory, INODE_FLAGS, flags & !EXT4_INDEX_FL);
     self.write_inode_raw(directory_inode, directory)?;
+
+    Ok(())
+}
+
+/// Добавляет блок в каталог с классической картой блоков.
+///
+/// Каталог перестраивается целиком: старые блоки копируются в новые
+/// места, новый блок дописывается в конец. Это медленнее точечной
+/// вставки, но не оставляет полуобновлённых косвенных указателей при
+/// ошибке.
+fn append_classic_directory_block(
+    &self,
+    directory_inode: u32,
+    old_inode: &[u8],
+    old_blocks: usize,
+    last_physical: u64,
+    last_data: &[u8],
+) -> Result<(), Ext4Error> {
+    self.ensure_writable()?;
+
+    let inode_size = self.superblock.inode_size as usize;
+    if inode_size > INODE_SIZE_MAX || inode_size > old_inode.len() {
+        return Err(Ext4Error::UnsupportedFeature);
+    }
+
+    let mut new_inode = [0u8; INODE_SIZE_MAX];
+    new_inode[..inode_size].copy_from_slice(&old_inode[..inode_size]);
+
+    // Новое дерево строится с нуля; htree-флаг снимается, потому что
+    // каталог после добавления остаётся линейным.
+    for byte in &mut new_inode[INODE_BLOCK..INODE_BLOCK + 60] {
+        *byte = 0;
+    }
+    let flags = Self::read_u32(&new_inode, INODE_FLAGS)?;
+    Self::write_u32(
+        &mut new_inode,
+        INODE_FLAGS,
+        flags & !(EXT4_EXTENTS_FL | EXT4_INDEX_FL),
+    );
+
+    let mut allocated = 0u64;
+
+    for logical in 0..old_blocks {
+        let old_physical = match self.inode_extent_map(
+            old_inode,
+            logical as u32,
+        )? {
+            ExtentMap::Data(block) => block,
+            ExtentMap::Zero => {
+                let _ = self.free_classic_tree(&mut new_inode);
+                let _ = self.free_block(last_physical);
+                return Err(Ext4Error::InvalidGeometry);
+            }
+        };
+
+        let mut buffer = [0u8; 4096];
+        self.read_block(old_physical, &mut buffer)?;
+
+        let block = match self.allocate_block() {
+            Ok(block) => block,
+            Err(error) => {
+                let _ = self.free_classic_tree(&mut new_inode);
+                let _ = self.free_block(last_physical);
+                return Err(error);
+            }
+        };
+
+        if let Err(error) = self.write_block(block, &buffer) {
+            let _ = self.free_block(block);
+            let _ = self.free_classic_tree(&mut new_inode);
+            let _ = self.free_block(last_physical);
+            return Err(error);
+        }
+
+        match self.classic_insert(&mut new_inode, logical as u32, block) {
+            Ok(metadata) => allocated += 1 + metadata as u64,
+            Err(error) => {
+                let _ = self.free_block(block);
+                let _ = self.free_classic_tree(&mut new_inode);
+                let _ = self.free_block(last_physical);
+                return Err(error);
+            }
+        }
+    }
+
+    if let Err(error) = self.write_block(last_physical, last_data) {
+        let _ = self.free_classic_tree(&mut new_inode);
+        let _ = self.free_block(last_physical);
+        return Err(error);
+    }
+
+    match self.classic_insert(
+        &mut new_inode,
+        old_blocks as u32,
+        last_physical,
+    ) {
+        Ok(metadata) => allocated += 1 + metadata as u64,
+        Err(error) => {
+            let _ = self.free_block(last_physical);
+            let _ = self.free_classic_tree(&mut new_inode);
+            return Err(error);
+        }
+    }
+
+    let block_size = self.block_size() as u64;
+    self.set_inode_size(
+        &mut new_inode,
+        (old_blocks as u64 + 1) * block_size,
+    )?;
+    self.set_inode_blocks(
+        &mut new_inode,
+        allocated * self.inode_blocks_sectors(),
+    )?;
+    self.touch_inode_times(&mut new_inode);
+
+    if let Err(error) = self.write_inode_raw(directory_inode, &mut new_inode) {
+        let _ = self.free_classic_tree(&mut new_inode);
+        return Err(error);
+    }
+
+    let mut old_copy = [0u8; INODE_SIZE_MAX];
+    old_copy[..inode_size].copy_from_slice(&old_inode[..inode_size]);
+    self.free_classic_tree(&mut old_copy)?;
 
     Ok(())
 }
@@ -2961,6 +3444,16 @@ fn add_directory_entry(
     }
 
     self.set_dir_tail_checksum(directory_inode, generation, &mut block);
+
+    if Self::read_u32(&directory, INODE_FLAGS)? & EXT4_EXTENTS_FL == 0 {
+        return self.append_classic_directory_block(
+            directory_inode,
+            &directory[..inode_size],
+            blocks,
+            physical,
+            &block,
+        );
+    }
 
     let mut old_extents = [ExtentRecord {
         logical: 0,
@@ -3065,6 +3558,7 @@ fn create_inode(&self, data: &[u8]) -> Result<u32, Ext4Error> {
 
     let inode_number = self.allocate_inode(false)?;
     let mut inode = [0u8; INODE_SIZE_MAX];
+    let use_extents = self.superblock.feature_incompat & 0x40 != 0;
 
     let mut extents = [ExtentRecord {
         logical: 0,
@@ -3073,21 +3567,36 @@ fn create_inode(&self, data: &[u8]) -> Result<u32, Ext4Error> {
     }; MAX_EXTENTS];
     let mut extent_count = 0usize;
 
-    let data_blocks = match self.write_data_and_extents(
-        data,
-        &mut extents,
-        &mut extent_count,
-    ) {
-        Ok(blocks) => blocks,
-        Err(error) => {
-            let _ = self.free_inode(inode_number, false);
-            return Err(error);
+    let allocated_blocks = if use_extents {
+        let data_blocks = match self.write_data_and_extents(
+            data,
+            &mut extents,
+            &mut extent_count,
+        ) {
+            Ok(blocks) => blocks,
+            Err(error) => {
+                let _ = self.free_inode(inode_number, false);
+                return Err(error);
+            }
+        };
+        data_blocks as u64
+    } else {
+        match self.write_data_and_classic(&mut inode, data) {
+            Ok(blocks) => blocks,
+            Err(error) => {
+                let _ = self.free_inode(inode_number, false);
+                return Err(error);
+            }
         }
     };
 
     Self::write_u16(&mut inode, INODE_MODE, 0x81A4);
     Self::write_u16(&mut inode, INODE_LINKS, 1);
-    Self::write_u32(&mut inode, INODE_FLAGS, EXT4_EXTENTS_FL);
+    Self::write_u32(
+        &mut inode,
+        INODE_FLAGS,
+        if use_extents { EXT4_EXTENTS_FL } else { 0 },
+    );
     Self::write_u32(&mut inode, INODE_DTIME, 0);
 
     if inode_size > 128 {
@@ -3102,27 +3611,35 @@ fn create_inode(&self, data: &[u8]) -> Result<u32, Ext4Error> {
         Self::write_u16(&mut inode, INODE_EXTRA_ISIZE, extra as u16);
     }
 
-    let tree_blocks = match self.build_extent_tree(
-        &mut inode,
-        &extents[..extent_count],
-        inode_number,
-    ) {
-        Ok(blocks) => blocks,
-        Err(error) => {
-            let _ = self.free_tree_blocks(&extents[..extent_count], &[]);
-            let _ = self.free_inode(inode_number, false);
-            return Err(error);
+    let tree_blocks = if use_extents {
+        match self.build_extent_tree(
+            &mut inode,
+            &extents[..extent_count],
+            inode_number,
+        ) {
+            Ok(blocks) => blocks,
+            Err(error) => {
+                let _ = self.free_tree_blocks(&extents[..extent_count], &[]);
+                let _ = self.free_inode(inode_number, false);
+                return Err(error);
+            }
         }
+    } else {
+        0
     };
 
     self.set_inode_size(&mut inode, data.len() as u64)?;
-    let blocks = (data_blocks + tree_blocks) as u64
+    let blocks = (allocated_blocks + tree_blocks as u64)
         * self.inode_blocks_sectors();
     self.set_inode_blocks(&mut inode, blocks)?;
     self.touch_inode_times(&mut inode);
 
     if let Err(error) = self.write_inode_raw(inode_number, &mut inode) {
-        let _ = self.free_tree_blocks(&extents[..extent_count], &[]);
+        if use_extents {
+            let _ = self.free_tree_blocks(&extents[..extent_count], &[]);
+        } else {
+            let _ = self.free_classic_tree(&mut inode);
+        }
         let _ = self.free_inode(inode_number, false);
         return Err(error);
     }
@@ -3156,30 +3673,12 @@ pub fn create_file(
     if let Err(error) =
         self.add_directory_entry(parent_inode, name, inode_number, 1)
     {
-        if let Ok(raw) = {
+        if let Ok(mut raw) = {
             let mut buffer = [0u8; INODE_SIZE_MAX];
             self.read_inode_raw(inode_number, &mut buffer).map(|_| buffer)
         } {
-            let mut extents = [ExtentRecord {
-                logical: 0,
-                physical: 0,
-                length: 0,
-            }; MAX_EXTENTS];
-            let mut extent_count = 0usize;
-            let mut indexes = [0u64; MAX_INDEX_NODES];
-            let mut index_count = 0usize;
-            if self.collect_inode_tree(
-                &raw[..self.superblock.inode_size as usize],
-                &mut extents,
-                &mut extent_count,
-                &mut indexes,
-                &mut index_count,
-            ).is_ok() {
-                let _ = self.free_tree_blocks(
-                    &extents[..extent_count],
-                    &indexes[..index_count],
-                );
-            }
+            let inode_size = self.superblock.inode_size as usize;
+            let _ = self.free_inode_blocks(&mut raw[..inode_size]);
         }
         let _ = self.free_inode(inode_number, false);
         return Err(error);
@@ -3261,14 +3760,18 @@ pub fn create_directory(
     Self::write_u32(&mut data, 0, inode_number);
     Self::write_u16(&mut data, 4, 12);
     data[6] = 1;
-    data[7] = 2;
+    if self.has_dir_filetype() {
+        data[7] = 2;
+    }
     data[8] = b'.';
 
     // Запись ".." указывает на родительский каталог.
     Self::write_u32(&mut data, 12, parent_inode);
     Self::write_u16(&mut data, 16, (limit - 12) as u16);
     data[18] = 2;
-    data[19] = 2;
+    if self.has_dir_filetype() {
+        data[19] = 2;
+    }
     data[20] = b'.';
     data[21] = b'.';
 
@@ -3289,6 +3792,7 @@ pub fn create_directory(
 
     let inode_size = self.superblock.inode_size as usize;
     let mut inode = [0u8; INODE_SIZE_MAX];
+    let use_extents = self.superblock.feature_incompat & 0x40 != 0;
     let mut extents = [ExtentRecord {
         logical: 0,
         physical: 0,
@@ -3302,7 +3806,11 @@ pub fn create_directory(
 
     Self::write_u16(&mut inode, INODE_MODE, 0x41ED);
     Self::write_u16(&mut inode, INODE_LINKS, 2);
-    Self::write_u32(&mut inode, INODE_FLAGS, EXT4_EXTENTS_FL);
+    Self::write_u32(
+        &mut inode,
+        INODE_FLAGS,
+        if use_extents { EXT4_EXTENTS_FL } else { 0 },
+    );
     Self::write_u32(&mut inode, INODE_DTIME, 0);
 
     if inode_size > 128 {
@@ -3317,17 +3825,26 @@ pub fn create_directory(
         Self::write_u16(&mut inode, INODE_EXTRA_ISIZE, extra as u16);
     }
 
-    let tree_blocks = match self.build_extent_tree(
-        &mut inode,
-        &extents[..1],
-        inode_number,
-    ) {
-        Ok(blocks) => blocks,
-        Err(error) => {
-            let _ = self.free_tree_blocks(&extents[..1], &[]);
+    let tree_blocks = if use_extents {
+        match self.build_extent_tree(
+            &mut inode,
+            &extents[..1],
+            inode_number,
+        ) {
+            Ok(blocks) => blocks,
+            Err(error) => {
+                let _ = self.free_tree_blocks(&extents[..1], &[]);
+                let _ = self.free_inode(inode_number, true);
+                return Err(error);
+            }
+        }
+    } else {
+        if let Err(error) = self.set_classic_pointer(&mut inode, 0, block) {
+            let _ = self.free_block(block);
             let _ = self.free_inode(inode_number, true);
             return Err(error);
         }
+        0
     };
 
     self.set_inode_size(&mut inode, block_size as u64)?;
@@ -3336,13 +3853,13 @@ pub fn create_directory(
     self.touch_inode_times(&mut inode);
 
     if let Err(error) = self.write_inode_raw(inode_number, &mut inode) {
-        let _ = self.free_tree_blocks(&extents[..1], &[]);
+        let _ = self.free_inode_blocks(&mut inode[..inode_size]);
         let _ = self.free_inode(inode_number, true);
         return Err(error);
     }
 
     if let Err(error) = self.add_directory_entry(parent_inode, name, inode_number, 2) {
-        let _ = self.free_tree_blocks(&extents[..1], &[]);
+        let _ = self.free_inode_blocks(&mut inode[..inode_size]);
         let _ = self.free_inode(inode_number, true);
         return Err(error);
     }
@@ -3452,6 +3969,40 @@ pub fn write_file_contents(
         return Err(Ext4Error::InvalidGeometry);
     }
 
+    let old_flags = Self::read_u32(&old_inode, INODE_FLAGS)?;
+    let use_extents = old_flags & EXT4_EXTENTS_FL != 0;
+
+    let mut inode = [0u8; INODE_SIZE_MAX];
+    inode[..inode_size].copy_from_slice(&old_inode[..inode_size]);
+
+    if !use_extents {
+        Self::write_u32(
+            &mut inode,
+            INODE_FLAGS,
+            old_flags & !EXT4_EXTENTS_FL,
+        );
+
+        let allocated = match self.write_data_and_classic(&mut inode, data) {
+            Ok(blocks) => blocks,
+            Err(error) => return Err(error),
+        };
+
+        self.set_inode_size(&mut inode, data.len() as u64)?;
+        self.set_inode_blocks(
+            &mut inode,
+            allocated * self.inode_blocks_sectors(),
+        )?;
+        self.touch_inode_times(&mut inode);
+
+        if let Err(error) = self.write_inode_raw(inode_number, &mut inode) {
+            let _ = self.free_classic_tree(&mut inode);
+            return Err(error);
+        }
+
+        self.free_classic_tree(&mut old_inode[..inode_size])?;
+        return Ok(());
+    }
+
     let mut old_extents = [ExtentRecord {
         logical: 0,
         physical: 0,
@@ -3485,11 +4036,7 @@ pub fn write_file_contents(
         Err(error) => return Err(error),
     };
 
-    let mut inode = [0u8; INODE_SIZE_MAX];
-    inode[..inode_size].copy_from_slice(&old_inode[..inode_size]);
-
-    let current_flags = Self::read_u32(&inode, INODE_FLAGS)?;
-    Self::write_u32(&mut inode, INODE_FLAGS, current_flags | EXT4_EXTENTS_FL);
+    Self::write_u32(&mut inode, INODE_FLAGS, old_flags | EXT4_EXTENTS_FL);
 
     let tree_blocks = match self.build_extent_tree(
         &mut inode,
@@ -3619,7 +4166,7 @@ fn clear_directory_entry(
                 block[offset + 5],
             ]) as usize;
 
-            let name_len = block[offset + 6] as usize;
+            let name_len = self.dir_name_len(&block, offset);
 
             if rec_len < 8 || offset + rec_len > limit {
                 return Err(Ext4Error::InvalidGeometry);
@@ -3704,31 +4251,11 @@ pub fn remove_file_path(&self, path: &[u8]) -> Result<(), Ext4Error> {
     let mut raw = [0u8; INODE_SIZE_MAX];
     self.read_inode_raw(inode_number, &mut raw)?;
 
-    let mut extents = [ExtentRecord {
-        logical: 0,
-        physical: 0,
-        length: 0,
-    }; MAX_EXTENTS];
-    let mut extent_count = 0usize;
-    let mut indexes = [0u64; MAX_INDEX_NODES];
-    let mut index_count = 0usize;
-
-    self.collect_inode_tree(
-        &raw[..inode_size],
-        &mut extents,
-        &mut extent_count,
-        &mut indexes,
-        &mut index_count,
-    )?;
-
     // Сначала убираем запись из каталога: если дальнейшая операция
     // прервётся, файл хотя бы перестанет быть видимым, а e2fsck
     // сможет освободить осиротевшие блоки.
     self.clear_directory_entry(parent, name)?;
-    self.free_tree_blocks(
-        &extents[..extent_count],
-        &indexes[..index_count],
-    )?;
+    self.free_inode_blocks(&mut raw[..inode_size])?;
 
     // Обнуляем inode и пересчитываем checksum, затем освобождаем
     // его в bitmap.
@@ -3808,28 +4335,8 @@ pub fn remove_directory_path(&self, path: &[u8]) -> Result<(), Ext4Error> {
     let mut raw = [0u8; INODE_SIZE_MAX];
     self.read_inode_raw(inode_number, &mut raw)?;
 
-    let mut extents = [ExtentRecord {
-        logical: 0,
-        physical: 0,
-        length: 0,
-    }; MAX_EXTENTS];
-    let mut extent_count = 0usize;
-    let mut indexes = [0u64; MAX_INDEX_NODES];
-    let mut index_count = 0usize;
-
-    self.collect_inode_tree(
-        &raw[..inode_size],
-        &mut extents,
-        &mut extent_count,
-        &mut indexes,
-        &mut index_count,
-    )?;
-
     self.clear_directory_entry(parent, name)?;
-    self.free_tree_blocks(
-        &extents[..extent_count],
-        &indexes[..index_count],
-    )?;
+    self.free_inode_blocks(&mut raw[..inode_size])?;
 
     for byte in &mut raw[..inode_size] {
         *byte = 0;

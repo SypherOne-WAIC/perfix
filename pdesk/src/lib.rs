@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! pdesk — графическая оболочка Perfix.
 //!
 //! Оболочка собирается как отдельный crate `pdesk` и ничего не знает о
@@ -264,7 +267,7 @@ pub const BUTTON_RIGHT: u8 = 0x02;
 pub const BUTTON_MIDDLE: u8 = 0x04;
 
 /// Версия графической оболочки.
-pub const VERSION: &str = "0.4.1";
+pub const VERSION: &str = "0.4.2";
 
 /// Цвета рабочего стола и окон в формате 0x00RRGGBB.
 pub const DESKTOP_COLOR: u32 = 0x001b2b38;

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Драйвер PS/2-мыши через контроллер i8042.
 //!
 //! Прерывания в Perfix не используются, поэтому мышь работает в режиме

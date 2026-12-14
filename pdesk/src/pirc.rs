@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! pIRC — клиент Internet Relay Chat.
 //!
 //! На первом экране выбирается сервер (или вводятся свои хост и порт),

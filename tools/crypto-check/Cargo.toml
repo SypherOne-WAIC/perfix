@@ -1,7 +1,11 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 SypherOne WAIC
+
 [package]
 name = "crypto-check"
 version = "0.1.0"
 edition = "2021"
+license = "GPL-3.0-or-later"
 
 [[bin]]
 name = "crypto-check"

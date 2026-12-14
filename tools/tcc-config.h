@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 /* Конфигурация TCC для Perfix (i386, статический ELF, plibc). */
 
 #define TCC_VERSION "0.9.28rc"

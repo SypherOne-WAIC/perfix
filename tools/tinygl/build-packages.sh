@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 SypherOne WAIC
+
 # Собирает пакеты tinygl и gears-tinygl для репозитория pfpak.
 #
 # Запуск:

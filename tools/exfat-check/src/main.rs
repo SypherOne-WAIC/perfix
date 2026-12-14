@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Хост-проверка драйвера exFAT из ядра Perfix.
 //!
 //! Тесты работают с тем же файлом `kernel/src/exfat/fs.rs`, который

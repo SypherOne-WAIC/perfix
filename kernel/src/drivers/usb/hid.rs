@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Разбор HID-отчётов клавиатуры и мыши.
 //!
 //! Boot-клавиатура отдаёт eight-byte отчёт: байт модификаторов и до шести

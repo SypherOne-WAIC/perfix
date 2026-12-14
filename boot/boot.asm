@@ -1,3 +1,6 @@
+; SPDX-License-Identifier: GPL-3.0-or-later
+; Copyright (C) 2026 SypherOne WAIC
+
 ; Perfix boot entry
 ; Architecture: 32-bit x86
 ; Boot protocol: Multiboot 1

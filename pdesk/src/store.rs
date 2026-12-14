@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Данные PfPak Store: repo.list → INDEX → MANIFEST.
 //!
 //! Модуль не рисует интерфейс: он загружает каталог пакетов через

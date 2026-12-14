@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Снимок экрана по Print Screen.
 //!
 //! Кадр читается из уже собранного буфера оболочки, поэтому на снимок

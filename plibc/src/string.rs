@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Функции `string.h`.
 //!
 //! Байтовые циклы намеренно используют `read_volatile`/`write_volatile`:

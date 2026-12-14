@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Драйвер IDE/ATA в режиме PIO.
 //!
 //! Поддерживаются оба канала (primary и secondary) и оба устройства на

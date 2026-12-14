@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Virtio-input: клавиатура и планшет для pdesk.
 
 const QUEUE_SIZE: u16 = 64;

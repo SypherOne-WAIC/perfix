@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Минимальное ядро Perfix для aarch64 (QEMU virt).
 //!
 //! Первый этап: загрузка ELF через `-kernel`, PL011 UART, очистка BSS,
@@ -3848,7 +3851,7 @@ fn shell_listpart() {
         uart_write(b"  ");
 
         match partition.kind {
-            1 => uart_write(b"ext4"),
+            1 => uart_write(b"ext2/3/4"),
             2 => uart_write(b"EFI System"),
             _ => uart_write(b"Other"),
         }
@@ -4063,7 +4066,7 @@ fn shell_about() {
 
 fn shell_version() {
     uart_write(b"Perfix\n");
-    uart_write(b"OS version: 0.4.1\n");
+    uart_write(b"OS version: 0.4.2\n");
     uart_write(b"Architecture: aarch64\n");
     uart_write(b"Language: ru\n");
     uart_write(b"Status: development\n");
@@ -4161,10 +4164,10 @@ fn shell_fetch_value(row: usize, out: &mut [u8; 96]) -> usize {
     match row {
         0 => shell_push(out, &mut length, b"root"),
         1 => {
-            shell_push(out, &mut length, b"Perfix 0.4.1");
+            shell_push(out, &mut length, b"Perfix 0.4.2");
         }
         2 => {
-            shell_push(out, &mut length, b"Perfix Kernel 0.4.1");
+            shell_push(out, &mut length, b"Perfix Kernel 0.4.2");
         }
         3 => {
             let seconds = unsafe { core::ptr::read_volatile(core::ptr::addr_of!(TICKS)) } / 100;
@@ -4214,7 +4217,7 @@ fn shell_fetch_value(row: usize, out: &mut [u8; 96]) -> usize {
 fn shell_fetch(_memory_base: u64, _memory_size: u64) {
     const LOGO: [&[u8]; 6] = [
         b" ____   Perfix",
-        b"|  _ \\  0.4.1",
+        b"|  _ \\  0.4.2",
         b"| |_) |",
         b"|  __/",
         b"|_|",
@@ -4279,7 +4282,7 @@ pub(crate) fn fetch_summary(out: &mut [u8]) -> usize {
     let mut length = 0usize;
     let _ = mount_filesystem();
 
-    crate::shell_push(out, &mut length, b"OS: Perfix 0.4.1\n");
+    crate::shell_push(out, &mut length, b"OS: Perfix 0.4.2\n");
     crate::shell_push(out, &mut length, b"CPU: ARMv8 (QEMU virt)\n");
 
     let total = unsafe { core::ptr::read_volatile(core::ptr::addr_of!(MEMORY_SIZE_GLOBAL)) };
@@ -5595,7 +5598,7 @@ fn run_command(line: &[u8], memory_base: u64, memory_size: u64) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn kmain(dtb: usize) -> ! {
-    uart_write(b"\nPerfix 0.4.1 (aarch64, 64-bit)\n");
+    uart_write(b"\nPerfix 0.4.2 (aarch64, 64-bit)\n");
     uart_write(b"boot: QEMU virt, PL011 UART ready\n");
 
     let dtb = if dtb != 0 { Some(dtb) } else { find_fdt() };

@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 SypherOne WAIC
+
 # Дымовой тест 64-битного ISO: загружает build/perfix-min-amd64.iso в QEMU
 # и проверяет, что ядро загрузилось и дошло до оболочки (вывод в COM1).
 #

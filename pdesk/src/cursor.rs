@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Указатель мыши.
 //!
 //! Указатель нельзя просто закрасить пиксели: под ним находится рабочий

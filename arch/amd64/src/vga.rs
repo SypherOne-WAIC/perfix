@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Совместимость с API `kernel/src/vga.rs`.
 //!
 //! Оболочка, `tedit` и другие модули 32-битного ядра рисуют по абсолютным

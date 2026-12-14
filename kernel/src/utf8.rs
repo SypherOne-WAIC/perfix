@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Декодирование UTF-8 в CP866 для вывода в VGA text mode.
 //!
 //! Файлы на exFAT обычно создаются в UTF-8, а знакогенератор VGA у нас

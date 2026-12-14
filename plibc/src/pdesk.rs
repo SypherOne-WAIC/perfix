@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! C-интерфейс SDK сторонних приложений PDesk (`pdesk.h`).
 //!
 //! Каждая функция упаковывает аргументы в [`Call`] и выполняет

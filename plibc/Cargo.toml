@@ -1,8 +1,12 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 SypherOne WAIC
+
 [package]
 name = "plibc"
-version = "0.3.3"
+version = "0.4.2"
 edition = "2024"
 description = "Perfix Standard C Library"
+license = "GPL-3.0-or-later"
 
 [lib]
 crate-type = ["staticlib"]

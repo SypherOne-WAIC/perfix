@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Обнаружение устройств на шине PCI.
 //!
 //! Конфигурационное пространство читается через пару портов `0xCF8`/`0xCFC`

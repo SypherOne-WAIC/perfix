@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! RAM framebuffer QEMU (`-device ramfb`) через fw_cfg.
 
 pub const WIDTH: usize = 1024;

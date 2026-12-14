@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 SypherOne WAIC
+
 """Рисует icon.bmp 48x48 с какодемоном для пакета doom.
 
 Какодемон — узнаваемый монстр из DOOM: красный шар с одним глазом,

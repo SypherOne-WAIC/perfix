@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Установщик Perfix на раздел ext4.
 //!
 //! Установочный ISO загружает в память три Multiboot-модуля:
@@ -249,7 +252,7 @@ const PERFIX_MANIFEST_PATH: &[u8] = b"/etc/pfpak/InstalledPaks/perfix/MANIFEST";
 /// `/perfix.elf`. Версия должна совпадать с версией собираемого образа.
 #[cfg(target_arch = "x86_64")]
 const PERFIX_MANIFEST: &[u8] = b"name: perfix\n\
-version: 0.4.1\n\
+version: 0.4.2\n\
 maintainer: Densikasrv\n\
 description: Perfix operating system kernel and boot files\n\
 size: 0\n\
@@ -259,7 +262,7 @@ files:\n\
 
 #[cfg(not(target_arch = "x86_64"))]
 const PERFIX_MANIFEST: &[u8] = b"name: perfix\n\
-version: 0.4.1\n\
+version: 0.4.2\n\
 maintainer: Densikasrv\n\
 description: Perfix operating system kernel and boot files\n\
 size: 0\n\
@@ -862,7 +865,7 @@ pub fn install_with_format(
         .map_err(|_| InstallError::SystemFilesWriteFailed)?;
 
     // Базовый пакет perfix: установленная система сразу знает, что ядро
-    // /perfix.elf принадлежит пакету perfix 0.4.1 от Densikasrv.
+    // /perfix.elf принадлежит пакету perfix 0.4.2 от Densikasrv.
     filesystem
         .ensure_directory_path(PERFIX_PACKAGE_DIR)
         .map_err(|_| InstallError::SystemFilesWriteFailed)?;

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! GUI-редактор `tedit` в стиле «Блокнота» Windows.
 //!
 //! Окно повторяет привычный вид: строка меню, белое поле текста, строка

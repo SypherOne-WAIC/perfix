@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Декодирование PNG, BMP и GIF для pview, браузера и фона рабочего стола.
 //!
 //! Декодер читает файл кусками через [`Platform::read_file_range`] и

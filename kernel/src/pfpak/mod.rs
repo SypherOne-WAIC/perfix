@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! pfpak — пакетный менеджер Perfix.
 //!
 //! Пакеты — `.tar.gz`, метаданные — `MANIFEST`, репозитории перечислены в

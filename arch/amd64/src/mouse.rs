@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Мышь PS/2 для pdesk.
 //!
 //! Как и клавиатура, мышь опрашивается из главного цикла: прерывания не

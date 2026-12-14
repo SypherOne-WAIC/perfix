@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! X25519 (RFC 7748) — обмен ключами ECDHE для TLS 1.3.
 //!
 //! Портировано с компактной эталонной реализации TweetNaCl: поле

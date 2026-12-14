@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Драйверы, переиспользуемые из 32-битного ядра.
 
 pub mod sata;

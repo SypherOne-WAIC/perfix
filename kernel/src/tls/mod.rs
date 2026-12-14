@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Минимальный TLS 1.3 клиент (RFC 8446) для HTTPS в Perfix.
 //!
 //! Реализовано: ClientHello с SNI и key_share X25519/P-256, разбор ServerHello,

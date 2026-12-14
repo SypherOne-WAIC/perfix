@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Файловые системные вызовы для сторонних программ.
 //!
 //! Программы, собранные с plibc, работают с обычными POSIX-дескрипторами:

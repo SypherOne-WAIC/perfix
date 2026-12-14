@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Змейка в стиле Nokia 3310.
 //!
 //! Поле 20x20, шаг игры запускает оболочка по таймеру. Управление:

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Драйвер контроллера xHCI (USB 3.x).
 //!
 //! xHCI — единый контроллер для устройств всех скоростей. В отличие от

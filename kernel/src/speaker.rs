@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Управление PC Speaker через канал 2 таймера PIT.
 //!
 //! Динамик не занимает отдельного таймера: звук формирует канал 2 PIT в

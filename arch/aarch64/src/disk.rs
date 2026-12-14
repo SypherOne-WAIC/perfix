@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Совместимость с i386 `disk` для `tedit`.
 
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Часовой пояс в графических приложениях pdesk.
 //!
 //! Ядро поддерживает смещение относительно UTC, поэтому выбор идёт

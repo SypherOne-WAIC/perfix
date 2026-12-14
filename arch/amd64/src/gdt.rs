@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! GDT и TSS.
 //!
 //! Трамплин загружает минимальную GDT в ассемблере; здесь она

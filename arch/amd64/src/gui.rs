@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Минимальная интеграция pdesk на amd64.
 //!
 //! Пока реализована графическая часть: рабочий стол, окна, док, мышь и

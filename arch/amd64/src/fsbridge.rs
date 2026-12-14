@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Мост между pdesk и файловыми системами.
 //!
 //! pdesk адресует разделы путями `/dsk/<буква><номер>/...`. Пока в порте

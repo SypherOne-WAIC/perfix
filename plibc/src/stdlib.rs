@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Базовые функции `stdlib.h`.
 //!
 //! `malloc`/`calloc`/`realloc`/`free` живут в модуле [`crate::alloc`], а

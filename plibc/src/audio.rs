@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! C-интерфейс аудиовыхода Perfix (`audio.h`).
 //!
 //! Звук передаётся в ядро неблокирующим системным вызовом: программа

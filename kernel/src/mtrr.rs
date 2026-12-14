@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Настройка MTRR для линейного framebuffer.
 //!
 //! На реальном железе (например, на ноутбуках с Intel 915GM) BIOS

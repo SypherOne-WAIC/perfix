@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 SypherOne WAIC
+
 # Готовит тестовый удостоверяющий центр для локальной проверки TLS.
 #
 # Создаёт корневой и серверный сертификаты (RSA-2048/SHA-256) с SAN

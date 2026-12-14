@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Драйвер Intel AC'97 (82801AA и совместимые контроллеры).
 //!
 //! Устройство занимает два диапазона портов ввода-вывода:

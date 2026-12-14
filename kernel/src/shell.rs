@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 use crate::fs::{self, FileLocation, FileSystem, CAT_LINES};
 use crate::power;
 use crate::vga;
@@ -1767,7 +1770,7 @@ pub fn execute(input: &[u8], row: &mut usize) {
         for (i, p) in partitions[..count].iter().enumerate() {
             let kind_name = match p.kind {
                 crate::disk::FsKind::Exfat => b"exFAT".as_slice(),
-                crate::disk::FsKind::Ext4 => b"ext4".as_slice(),
+                crate::disk::FsKind::Ext4 => b"ext2/3/4".as_slice(),
                 crate::disk::FsKind::Other => b"Other".as_slice(),
             };
 

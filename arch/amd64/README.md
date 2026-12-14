@@ -1,3 +1,8 @@
+<!--
+  SPDX-License-Identifier: GPL-3.0-or-later
+  Copyright (C) 2026 SypherOne WAIC
+-->
+
 # Perfix amd64 — 64-битный порт
 
 Отдельный порт ядра Perfix под x86-64 (long mode). 32-битное ядро в

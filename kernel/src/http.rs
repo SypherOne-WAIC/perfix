@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Минимальный HTTP/1.0-клиент для Perfbrowse и pfpak.
 //!
 //! Поддерживаются `http://`, `https://`, имена без схемы, DNS A-записи и
@@ -186,7 +189,7 @@ fn build_request(url: &Url, body: Option<&[u8]>) -> ([u8; 2048], usize) {
     push(
         &mut request,
         &mut length,
-        b"\r\nUser-Agent: Perfix/0.4.1\r\nConnection: close\r\n",
+        b"\r\nUser-Agent: Perfix/0.4.2\r\nConnection: close\r\n",
     );
 
     if let Some(body) = body {

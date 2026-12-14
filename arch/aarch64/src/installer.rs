@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Установщик Perfix на aarch64: GPT + ESP (FAT16) с EFI-загрузчиком
 //! и образом ядра.
 
@@ -657,7 +660,7 @@ fn write_root_files(
         let _ = filesystem.write_file_path(b"/etc/ssl/certs/ca-certificates.crt", &bundle[..length]);
     }
 
-    let manifest = b"name: perfix\nversion: 0.4.1\nmaintainer: Densikasrv\ndescription: Perfix kernel\nsize: 0\ndepends:\nfiles:\n/PERFIX.IMG\n";
+    let manifest = b"name: perfix\nversion: 0.4.2\nmaintainer: Densikasrv\ndescription: Perfix kernel\nsize: 0\ndepends:\nfiles:\n/PERFIX.IMG\n";
     let _ = filesystem.mkdir_path(b"/etc/pfpak/InstalledPaks");
     let _ = filesystem.mkdir_path(b"/etc/pfpak/InstalledPaks/perfix");
     let _ = filesystem.write_file_path(

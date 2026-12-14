@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Файловые операции для графического менеджера `fmgr`.
 //!
 //! В отличие от команд оболочки эти функции не печатают текст в VGA, а

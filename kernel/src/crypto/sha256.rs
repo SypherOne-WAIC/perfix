@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! SHA-256, HMAC-SHA256 и HKDF (RFC 6234, RFC 2104, RFC 5869).
 //!
 //! Реализация без аллокатора и без внешних крейтов: нужна ядру для TLS 1.3

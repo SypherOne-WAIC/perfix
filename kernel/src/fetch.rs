@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Команда `fetch`: краткая сводка о системе.
 //!
 //! [`summary`] собирает те же данные в виде строк `label: value`, которые
@@ -24,7 +27,7 @@ const LABEL_WIDTH: usize = 21;
 /// Логотип Perfix: крупная буква P и название с версией.
 const LOGO: [&[u8]; 6] = [
     b" ____   Perfix",
-    b"|  _ \\  0.4.1",
+    b"|  _ \\  0.4.2",
     b"| |_) |",
     b"|  __/",
     b"|_|",

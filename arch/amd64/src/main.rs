@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Perfix amd64 — 64-битное ядро.
 //!
 //! Отдельный порт: 32-битное ядро в `kernel/` продолжает собираться как

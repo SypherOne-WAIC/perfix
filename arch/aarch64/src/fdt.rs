@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Минимальный разбор плоского дерева устройств (FDT/DTB).
 
 fn be32(data: &[u8], offset: usize) -> Option<u32> {

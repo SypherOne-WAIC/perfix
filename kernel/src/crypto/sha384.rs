@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! SHA-384 (FIPS 180-4) на общем ядре SHA-512.
 //!
 //! Нужен для проверки цепочек TLS, где промежуточные сертификаты подписаны

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Память: карта Multiboot 2, арена и кадры страниц.
 //!
 //! Тождественно отображены первые 4 ГиБ, поэтому и арена, и кадры живут

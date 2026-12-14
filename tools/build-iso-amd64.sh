@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 SypherOne WAIC
+
 # Сборка загрузочного ISO 64-битного порта Perfix (amd64).
 #
 # Запуск (из любого каталога):

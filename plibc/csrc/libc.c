@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 /*
  * plibc: FILE-потоки, форматированный вывод и небольшие функции libc,
  * которым нужен C (varargs, double, qsort).

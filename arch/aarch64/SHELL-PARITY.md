@@ -1,3 +1,8 @@
+<!--
+  SPDX-License-Identifier: GPL-3.0-or-later
+  Copyright (C) 2026 SypherOne WAIC
+-->
+
 # Паритет команд оболочки: i386 → amd64 → aarch64
 
 Эталон — i386 (`kernel/src/shell.rs`). amd64 переиспользует этот файл целиком

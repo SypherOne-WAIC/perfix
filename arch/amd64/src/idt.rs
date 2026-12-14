@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Таблица прерываний x86-64 и обработчик исключений.
 //!
 //! Аппаратные прерывания, как и в 32-битном Perfix, не используются:

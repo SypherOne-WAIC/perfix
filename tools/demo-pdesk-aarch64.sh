@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 SypherOne WAIC
+
 # Демонстрация PDesk на aarch64 в headless-QEMU:
 # запускает pdesk, набирает "help" virtio-клавиатурой и снимает скриншот.
 set -euo pipefail

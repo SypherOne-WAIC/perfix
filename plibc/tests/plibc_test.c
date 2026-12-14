@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 // Тестовая программа для plibc.
 //
 // Проверяет строки и память, форматированный вывод, динамическое

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Проверка путей пакета.
 //!
 //! Пакет не должен уметь записывать файлы вне системных каталогов и

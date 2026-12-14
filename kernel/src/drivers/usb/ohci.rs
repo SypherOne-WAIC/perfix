@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Драйвер контроллера OHCI (USB 1.1).
 //!
 //! OHCI используют многие машины на чипсетах NVIDIA, в том числе

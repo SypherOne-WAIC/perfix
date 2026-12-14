@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Выполнение команд консольной оболочки для окна pterm.
 //!
 //! pdesk — отдельный crate и не имеет доступа к файловой системе, поэтому

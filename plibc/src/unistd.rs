@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Файловый ввод-вывод (`unistd.h`).
 
 use core::ffi::{c_int, c_long, c_void};

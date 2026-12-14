@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! PMusic — проигрыватель MP3 на PC Speaker.
 //!
 //! MP3 декодируется компактным minimp3, а из PCM выбирается основной

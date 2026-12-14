@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Поддержка USB-контроллеров, HID-клавиатур и мышей.
 //!
 //! Первый этап — контроллер UHCI (USB 1.1), который есть на типичных

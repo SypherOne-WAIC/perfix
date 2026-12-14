@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Запуск сторонних статических ELF32-программ.
 //!
 //! Поддерживаются только `ET_EXEC`, `EM_386`, little-endian, без
@@ -176,7 +179,7 @@ pub fn uname_output(pointer: u32) -> i32 {
         b"Linux",
         b"perfix",
         b"6.1.0",
-        b"Perfix 0.4.1",
+        b"Perfix 0.4.2",
         b"i686",
         b"(none)",
     ];

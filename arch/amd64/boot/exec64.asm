@@ -1,3 +1,6 @@
+; SPDX-License-Identifier: GPL-3.0-or-later
+; Copyright (C) 2026 SypherOne WAIC
+
 ; Переход в 64-битную ELF-программу и возврат в ядро.
 ;
 ; Программа выполняется в ring 0 со своим стеком, как и в 32-битном

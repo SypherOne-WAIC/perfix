@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Загрузка и запуск статических 32-битных ELF (Linux i386 ABI).
 //!
 //! Программа выполняется в режиме совместимости IA-32e: 32-битный код

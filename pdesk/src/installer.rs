@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! GUI-установщик Perfix на разделы ext4.
 //!
 //! Окно показывает только разделы ext4: остальные файловые системы

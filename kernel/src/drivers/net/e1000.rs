@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Драйвер сетевой карты Intel e1000 (82540EM и совместимые).
 //!
 //! Карта работает через MMIO: BAR0 отображается в память, приём и

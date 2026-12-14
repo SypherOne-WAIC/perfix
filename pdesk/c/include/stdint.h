@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 /* Минимальные заголовки для сборки minimp3 без libc.
  * Ядро Perfix не использует стандартную библиотеку, поэтому компилятору
  * C достаточно знать размеры целых типов и прототипы memcpy/memset. */

@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 SypherOne WAIC
+
 """Собирает pdesk/src/logo.bin из исходного PNG с логотипом Perfix.
 
 Логотип обрезается по содержимому, масштабируется и сохраняется как

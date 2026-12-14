@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Ядро файловой системы exFAT.
 //!
 //! Модуль не зависит от остального ядра: весь доступ к диску выполняется

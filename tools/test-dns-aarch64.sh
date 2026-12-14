@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 SypherOne WAIC
+
 # Проверка UDP/DNS: dns example.com через QEMU user-net.
 set -euo pipefail
 

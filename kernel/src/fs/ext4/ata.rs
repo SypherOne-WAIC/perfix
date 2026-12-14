@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 use super::fs::{BlockDevice, Ext4Error, SECTOR_SIZE};
 
 /// Адаптер выбранного блочного устройства (IDE или SATA) для ext4.

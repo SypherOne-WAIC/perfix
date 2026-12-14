@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Ввод с UART в формате клавиш, ожидаемом `tedit`.
 
 pub enum Key {

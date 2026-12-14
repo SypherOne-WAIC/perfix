@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Приложение preferences: настройки внешнего вида рабочего стола.
 //!
 //! Вкладка Look and Feel позволяет выбрать цвет фона рабочего стола:

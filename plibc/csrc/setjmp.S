@@ -1,3 +1,8 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 SypherOne WAIC
+ */
+
 /* plibc: setjmp/longjmp для i386 SysV ABI. */
 
     .text

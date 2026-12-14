@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Мини-совместимость с VGA-консолью для переиспользуемого `tedit`.
 //!
 //! Экран эмулируется ANSI-последовательностями в UART; в framebuffer-режиме

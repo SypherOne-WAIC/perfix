@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 SypherOne WAIC
+
 # Сборка минимального aarch64-ядра Perfix.
 #
 # Результат: build/perfix-aarch64.elf, запуск:

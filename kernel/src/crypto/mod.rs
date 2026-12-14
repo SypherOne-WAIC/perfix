@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Криптографические примитивы для TLS 1.3 (no_std, без аллокатора).
 //!
 //! Каждый модуль проверяется тест-векторами на хосте:

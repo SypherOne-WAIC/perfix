@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 SypherOne WAIC
+
 """Собирает kernel/src/tls/roots.rs из системного набора корневых CA.
 
 Оставляются сертификаты с ключами RSA (2048/3072/4096 бит) и ECDSA

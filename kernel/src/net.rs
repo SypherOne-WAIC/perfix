@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Сетевой стек: Ethernet, ARP, IPv4, ICMP, UDP, DHCP и TCP.
 //!
 //! Адрес, маска, шлюз и DNS получаются по DHCP. Если DHCP-сервер не

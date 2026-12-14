@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 /* Сборка minimp3 для ядра Perfix.
  *
  * Декодер не зависит от libc и malloc: используется только базовый

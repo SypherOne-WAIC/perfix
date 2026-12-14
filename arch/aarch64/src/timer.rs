@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Таймер для TLS/HTTP: дедлайны в тиках CNTPCT.
 
 pub fn now() -> u64 {

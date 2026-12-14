@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! Язык интерфейса Perfix.
 //!
 //! Выбранный при установке язык хранится одной строкой в `/etc/locale`:

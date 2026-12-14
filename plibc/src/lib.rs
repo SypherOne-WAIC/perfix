@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 SypherOne WAIC
+
 //! plibc — стандартная C-библиотека Perfix.
 //!
 //! Крейт собирается в статическую библиотеку и предоставляет C-программам
