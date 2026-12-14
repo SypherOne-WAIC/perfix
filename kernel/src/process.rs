@@ -87,6 +87,8 @@ static mut KERNEL_ESP_SCRATCH: u32 = 0;
 unsafe extern "C" {
     /// Сохраняет контекст и переключается на другой стек ядра.
     fn context_switch(old_esp: *mut u32, new_esp: u32);
+    /// Восстанавливает сохранённые регистры и возвращается в ring 3.
+    fn fork_child_restore();
 }
 
 fn slot(index: usize) -> *mut Process {
@@ -284,6 +286,18 @@ pub fn set_heap_state(pid: u32, program_break: u32, mapped_end: u32) {
     }
 }
 
+pub fn heap_state_of(pid: u32) -> (u32, u32) {
+    unsafe {
+        match find(pid) {
+            Some(index) => {
+                let process = slot(index);
+                ((*process).program_break, (*process).heap_mapped_end)
+            }
+            None => (0, 0),
+        }
+    }
+}
+
 pub fn current_heap_state() -> (u32, u32) {
     unsafe {
         match find(CURRENT) {
@@ -309,6 +323,47 @@ pub fn set_current_heap_mapped(mapped_end: u32) {
         if let Some(index) = find(CURRENT) {
             (*slot(index)).heap_mapped_end = mapped_end;
         }
+    }
+}
+
+/// Готовит контекст ребёнка `fork`.
+///
+/// `saved` — регистры пользователя в порядке
+/// `EDI, ESI, EBP, EBX, EDX, ECX, EIP, CS, EFLAGS, user ESP, SS`.
+/// Ребёнок попадёт в ту же точку программы, что и родитель, но с `EAX=0`.
+pub fn prepare_forked(pid: u32, saved: [u32; 11]) -> bool {
+    unsafe {
+        let Some(index) = find(pid) else {
+            return false;
+        };
+
+        let process = slot(index);
+        let stack_top = (*process).stack_top;
+
+        if stack_top == 0 {
+            return false;
+        }
+
+        // 4 регистра для context_switch + адрес возврата + 11 слов
+        // пользовательского состояния = 16 слов (64 байта).
+        let esp = stack_top - 64;
+        let frame = esp as *mut u32;
+
+        frame.add(0).write_volatile(0);
+        frame.add(1).write_volatile(0);
+        frame.add(2).write_volatile(0);
+        frame.add(3).write_volatile(0);
+        frame
+            .add(4)
+            .write_volatile(fork_child_restore as *const () as u32);
+
+        for (offset, value) in saved.iter().enumerate() {
+            frame.add(5 + offset).write_volatile(*value);
+        }
+
+        (*process).kernel_esp = esp;
+        (*process).state = State::Ready;
+        true
     }
 }
 

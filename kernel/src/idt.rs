@@ -111,6 +111,10 @@ pub extern "C" fn syscall_handler(frame: *mut u32) {
     match number {
         // exit / exit_group
         0 | 1 | 252 => crate::exec::exit_program(registers[4]),
+        // fork: родитель получает PID ребёнка, ребёнок — 0.
+        2 => {
+            registers[7] = crate::exec::fork_user(frame) as u32;
+        }
         // read(fd, buf, count)
         3 => {
             registers[7] =

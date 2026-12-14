@@ -650,6 +650,90 @@ pub fn spawn_async(path: &[u8]) -> i32 {
     }
 }
 
+/// Реализация `fork` (номер 2).
+///
+/// Копирует адресное пространство и пользовательские регистры текущего
+/// процесса. Ребёнок создаётся готовым к запуску и получает `EAX=0`;
+/// родитель продолжает работу и получает PID ребёнка.
+pub fn fork_user(frame: *mut u32) -> i32 {
+    if frame.is_null() {
+        return -22;
+    }
+
+    let parent_pid = crate::process::current_pid();
+    let parent_space = crate::process::space_of(parent_pid);
+
+    if parent_space < 0 {
+        return -22; // EINVAL: у процесса нет пользовательского адресного пространства
+    }
+
+    let (parent_break, parent_heap_end) = crate::process::heap_state_of(parent_pid);
+
+    // pusha-кадр: EDI, ESI, EBP, ESP, EBX, EDX, ECX, EAX;
+    // сразу за ним — iret-кадр: EIP, CS, EFLAGS, user ESP, SS.
+    let saved = unsafe {
+        let p = frame;
+        [
+            *p.add(0),  // EDI
+            *p.add(1),  // ESI
+            *p.add(2),  // EBP
+            *p.add(4),  // EBX
+            *p.add(5),  // EDX
+            *p.add(6),  // ECX
+            *p.add(8),  // EIP
+            *p.add(9),  // CS
+            *p.add(10), // EFLAGS
+            *p.add(11), // user ESP
+            *p.add(12), // SS
+        ]
+    };
+
+    let space = match paging::clone_address_space(
+        parent_space as usize,
+        allocate_frame,
+        release_address_space,
+    ) {
+        Some(space) => space,
+        None => return -12, // ENOMEM
+    };
+
+    let kernel_stack = match crate::gdt::allocate_kernel_stack() {
+        Some(top) => top,
+        None => {
+            release_address_space(space);
+            return -12;
+        }
+    };
+
+    let child = match crate::process::create(
+        parent_pid,
+        crate::process::Style::Scheduled,
+    ) {
+        Some(pid) => pid,
+        None => {
+            crate::gdt::release_kernel_stack(kernel_stack);
+            release_address_space(space);
+            return -12;
+        }
+    };
+
+    crate::process::set_space(child, space as i32);
+    crate::process::set_stack(child, kernel_stack);
+    crate::process::set_entry(child, saved[6], saved[9]);
+    crate::process::set_heap_state(child, parent_break, parent_heap_end);
+
+    if !crate::process::prepare_forked(child, saved) {
+        crate::process::reap(child);
+        crate::gdt::release_kernel_stack(kernel_stack);
+        release_address_space(space);
+        return -12;
+    }
+
+    // Копирование шло в адресном пространстве ребёнка.
+    paging::activate_space(parent_space as usize);
+    child as i32
+}
+
 struct Header {
     entry: u32,
     phoff: usize,
