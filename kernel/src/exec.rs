@@ -135,7 +135,7 @@ pub fn exit_program(code: u32) -> ! {
 }
 
 /// Выводит буфер программы в консоль (в pterm — в виртуальный экран).
-pub fn write_output(pointer: u32, length: u32) -> u32 {
+pub fn write_output(pointer: u32, length: u32) -> i32 {
     if pointer == 0 || length == 0 {
         return 0;
     }
@@ -145,7 +145,7 @@ pub fn write_output(pointer: u32, length: u32) -> u32 {
     let length = length.min(1024 * 1024) as usize;
 
     if !usercopy::access(pointer, length, false) {
-        return u32::MAX;
+        return -crate::errno::EFAULT;
     }
 
     let bytes = unsafe {
@@ -153,39 +153,43 @@ pub fn write_output(pointer: u32, length: u32) -> u32 {
     };
 
     emit(bytes);
-    length as u32
+    length as i32
 }
 
 /// Реализация `writev(fd, iovec *iov, iovcnt)` (номер 146).
 ///
 /// glibc использует его для сообщений об ошибках на старте. Каждый элемент
 /// `iovec` — пара `{ base: u32, len: u32 }`. Возвращает число байт.
-pub fn writev_output(vector: u32, count: u32) -> u32 {
-    if vector == 0 || count == 0 {
+pub fn writev_output(vector: u32, count: u32) -> i32 {
+    if count == 0 {
         return 0;
     }
 
+    if vector == 0 {
+        return -crate::errno::EFAULT;
+    }
+
     let count = count.min(64);
-    let mut total = 0u32;
+    let mut total = 0i32;
 
     if !usercopy::access(vector, count as usize * 8, false) {
-        return u32::MAX;
+        return -crate::errno::EFAULT;
     }
 
     for index in 0..count {
         let entry = vector.wrapping_add(index * 8);
         let Some(base) = usercopy::read_u32(entry) else {
-            return u32::MAX;
+            return -crate::errno::EFAULT;
         };
         let Some(length) = usercopy::read_u32(entry.wrapping_add(4)) else {
-            return u32::MAX;
+            return -crate::errno::EFAULT;
         };
 
         if base != 0 && length != 0 {
             let written = write_output(base, length);
 
-            if written == u32::MAX {
-                return u32::MAX;
+            if written < 0 {
+                return written;
             }
 
             total = total.saturating_add(written);
@@ -201,13 +205,13 @@ pub fn writev_output(vector: u32, count: u32) -> u32 {
 /// разумного ответа печатают «kernel too old» и завершаются с кодом 127.
 pub fn uname_output(pointer: u32) -> i32 {
     if pointer == 0 {
-        return -1;
+        return -crate::errno::EFAULT;
     }
 
     const FIELD: usize = 65;
 
     if !usercopy::access(pointer, FIELD * 6, true) {
-        return -1;
+        return -crate::errno::EFAULT;
     }
 
     let fields: [&[u8]; 6] = [
@@ -882,20 +886,22 @@ fn map_heap_page(page: u32) -> Result<(), &'static [u8]> {
 /// `seconds` и `micros` — отдельные адреса (см. `__plibc_gettimeofday`).
 /// Doom и другие порты используют это время для таймера; RTC здесь не
 /// подходит, потому что время должно идти монотонно.
-pub fn write_timeval(seconds: u32, micros: u32) {
+pub fn write_timeval(seconds: u32, micros: u32) -> i32 {
     let frequency = crate::timer::frequency();
     let ticks = crate::timer::ticks();
     let whole = ticks / frequency;
     let remainder = ticks % frequency;
     let fraction = remainder.saturating_mul(1_000_000) / frequency;
 
-    if seconds != 0 {
-        usercopy::write_u32(seconds, whole as u32);
+    if seconds != 0 && !usercopy::write_u32(seconds, whole as u32) {
+        return -crate::errno::EFAULT;
     }
 
-    if micros != 0 {
-        usercopy::write_u32(micros, fraction as u32);
+    if micros != 0 && !usercopy::write_u32(micros, fraction as u32) {
+        return -crate::errno::EFAULT;
     }
+
+    0
 }
 
 /// Реализация Linux-вызова `brk` (номер 45) для запущенной программы.

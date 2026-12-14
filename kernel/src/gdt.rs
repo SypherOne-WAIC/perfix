@@ -213,23 +213,23 @@ pub unsafe fn init() {
 /// под TLS и загрузить в GS сегмент с базой блока TLS.
 pub fn set_thread_area(pointer: u32) -> i32 {
     let Some(requested) = crate::usercopy::read_u32(pointer) else {
-        return -1;
+        return -crate::errno::EFAULT;
     };
     let Some(base) = crate::usercopy::read_u32(pointer.wrapping_add(4)) else {
-        return -1;
+        return -crate::errno::EFAULT;
     };
     let Some(limit) = crate::usercopy::read_u32(pointer.wrapping_add(8)) else {
-        return -1;
+        return -crate::errno::EFAULT;
     };
     let Some(flags) = crate::usercopy::read_u32(pointer.wrapping_add(12)) else {
-        return -1;
+        return -crate::errno::EFAULT;
     };
 
     let index = if requested == u32::MAX {
         let index = unsafe { NEXT_TLS_ENTRY };
 
         if index >= GDT_ENTRIES {
-            return -1;
+            return -crate::errno::EINVAL;
         }
 
         unsafe {
@@ -241,7 +241,7 @@ pub fn set_thread_area(pointer: u32) -> i32 {
         let index = requested as usize;
 
         if index < FIRST_TLS_ENTRY || index >= GDT_ENTRIES {
-            return -1;
+            return -crate::errno::EINVAL;
         }
 
         index
@@ -265,7 +265,7 @@ pub fn set_thread_area(pointer: u32) -> i32 {
     }
 
     if !crate::usercopy::write_u32(pointer, index as u32) {
-        return -1;
+        return -crate::errno::EFAULT;
     }
 
     0

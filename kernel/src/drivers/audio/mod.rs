@@ -33,7 +33,7 @@ pub fn write(pointer: u32, bytes: u32) -> i32 {
     let bytes = (bytes as usize) & !3;
 
     if !crate::usercopy::access(pointer, bytes, false) {
-        return -1;
+        return -crate::errno::EFAULT;
     }
 
     let samples = unsafe {

@@ -136,7 +136,8 @@ pub extern "C" fn syscall_handler(frame: *mut u32) {
         }
         // writev(fd, iovec *, iovcnt)
         146 => {
-            registers[7] = crate::exec::writev_output(registers[6], registers[5]);
+            registers[7] =
+                crate::exec::writev_output(registers[6], registers[5]) as u32;
         }
         // uname(struct utsname *)
         122 => {
@@ -163,8 +164,10 @@ pub extern "C" fn syscall_handler(frame: *mut u32) {
         // определённой только в C-части.
         78 => {
             // Второй аргумент Linux-вызова лежит в ECX (frame[6]).
-            crate::exec::write_timeval(registers[4], registers[6]);
-            registers[7] = 0;
+            registers[7] = crate::exec::write_timeval(
+                registers[4],
+                registers[6],
+            ) as u32;
         }
         // set_thread_area(user_desc *)
         243 => {

@@ -5,7 +5,7 @@
 
 use core::ffi::{c_int, c_long, c_void};
 
-use crate::errno::{fail, EBADF, EIO};
+use crate::errno::{fail, from_syscall, EIO};
 use crate::syscall::{
     syscall2, syscall3, SYS_CLOSE, SYS_GETTIMEOFDAY, SYS_LSEEK, SYS_READ,
     SYS_WRITE,
@@ -26,12 +26,7 @@ pub unsafe extern "C" fn read(
         syscall3(SYS_READ, fd as usize, buffer as usize, count as usize)
     };
 
-    if result < 0 {
-        fail(EBADF);
-        return -1;
-    }
-
-    result as isize
+    from_syscall(result)
 }
 
 /// Записывает до `count` байт в дескриптор.
@@ -45,12 +40,7 @@ pub unsafe extern "C" fn write(
         syscall3(SYS_WRITE, fd as usize, buffer as usize, count as usize)
     };
 
-    if result < 0 {
-        fail(EIO);
-        return -1;
-    }
-
-    result as isize
+    from_syscall(result)
 }
 
 /// Закрывает дескриптор.
@@ -59,7 +49,7 @@ pub unsafe extern "C" fn close(fd: c_int) -> c_int {
     let result = unsafe { syscall3(SYS_CLOSE, fd as usize, 0, 0) };
 
     if result < 0 {
-        return fail(EBADF);
+        return from_syscall(result) as c_int;
     }
 
     0
@@ -77,7 +67,7 @@ pub unsafe extern "C" fn lseek(
     };
 
     if result < 0 {
-        return fail(EBADF) as c_long;
+        return from_syscall(result) as c_long;
     }
 
     result as c_long

@@ -26,3 +26,17 @@ pub fn fail(code: c_int) -> c_int {
 
     -1
 }
+
+/// Преобразует результат системного вызова `-errno` в соглашение libc:
+/// сохраняет код в `errno` и возвращает `-1`.
+pub fn from_syscall(result: isize) -> isize {
+    if result < 0 && result >= -4095 {
+        unsafe {
+            errno = (-result) as c_int;
+        }
+
+        -1
+    } else {
+        result
+    }
+}
