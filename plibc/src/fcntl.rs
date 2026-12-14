@@ -5,7 +5,7 @@
 
 use core::ffi::{c_char, c_int};
 
-use crate::errno::{fail, EBADF, EIO};
+use crate::errno::from_syscall;
 use crate::syscall::open_call;
 
 pub const O_RDONLY: c_int = 0o0;
@@ -33,9 +33,5 @@ pub unsafe extern "C" fn open(
         open_call(path as usize, flags as usize, mode as usize)
     };
 
-    if result < 0 {
-        return fail(if path.is_null() { EBADF } else { EIO });
-    }
-
-    result as c_int
+    from_syscall(result) as c_int
 }

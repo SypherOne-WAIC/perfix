@@ -14,6 +14,7 @@
 
 use crate::arena;
 use crate::disk::FsKind;
+use crate::errno;
 use crate::fs::{self, FileLocation};
 use crate::shell;
 use crate::usercopy;
@@ -40,6 +41,26 @@ const O_APPEND: u32 = 0o2000;
 const SEEK_SET: u32 = 0;
 const SEEK_CUR: u32 = 1;
 const SEEK_END: u32 = 2;
+
+/// Переводит ошибку файловой системы в отрицательный `errno`.
+fn transfer_errno(error: fs::TransferError) -> i32 {
+    use crate::fs::TransferError;
+
+    -match error {
+        TransferError::NotFound => errno::ENOENT,
+        TransferError::IsDirectory => errno::EISDIR,
+        TransferError::NotFile => errno::ENOTDIR,
+        TransferError::TooLarge => errno::EFBIG,
+        TransferError::NoSpace => errno::ENOSPC,
+        TransferError::ReadOnly | TransferError::UnsafeWrite => errno::EROFS,
+        TransferError::Unsupported => errno::EOPNOTSUPP,
+        TransferError::AlreadyExists => errno::EEXIST,
+        TransferError::DirectoryNotEmpty => errno::ENOTEMPTY,
+        TransferError::InvalidName => errno::EINVAL,
+        TransferError::PartitionNotFound | TransferError::NotExfat => errno::ENODEV,
+        _ => errno::EIO,
+    }
+}
 
 /// Описание открытого файла.
 #[derive(Clone, Copy)]
@@ -130,13 +151,21 @@ pub fn open(path_pointer: u32, flags: u32) -> i32 {
     let mut path = [0u8; PATH_MAX];
     let length = match usercopy::copy_c_string(&mut path, path_pointer) {
         Some(length) if length > 0 => length,
-        _ => return -1,
+        Some(_) => return -errno::EINVAL,
+        None => return -errno::EFAULT,
     };
 
     let mut resolved_path = [0u8; PATH_MAX];
     let location = match shell::parse_file_location(&path[..length], &mut resolved_path) {
         Ok(location) => location,
-        Err(_) => return -1,
+        Err(message) => {
+            let code = if message == b"Path is too long" {
+                errno::ENAMETOOLONG
+            } else {
+                errno::ENOENT
+            };
+            return -code;
+        }
     };
 
     let access = flags & 0o3;
@@ -148,28 +177,28 @@ pub fn open(path_pointer: u32, flags: u32) -> i32 {
     let mut size = match fs::file_size(&location) {
         Ok(size) => size,
         Err(fs::TransferError::NotFound) if create => {
-            if fs::write_file(&location, &[]).is_err() {
-                return -1;
+            if let Err(error) = fs::write_file(&location, &[]) {
+                return transfer_errno(error);
             }
             0
         }
-        Err(_) => return -1,
+        Err(error) => return transfer_errno(error),
     };
 
     if truncate && writable {
-        if fs::write_file(&location, &[]).is_err() {
-            return -1;
+        if let Err(error) = fs::write_file(&location, &[]) {
+            return transfer_errno(error);
         }
         size = 0;
     }
 
     if size as usize > FILE_BUFFER_SIZE && writable {
-        return -1;
+        return -errno::EFBIG;
     }
 
     let index = match allocate_file() {
         Some(index) => index,
-        None => return -1,
+        None => return -errno::EMFILE,
     };
 
     let file = slot(index);
@@ -196,14 +225,14 @@ pub fn open(path_pointer: u32, flags: u32) -> i32 {
             Some(buffer) => buffer,
             None => {
                 file.used = false;
-                return -1;
+                return -errno::ENOMEM;
             }
         };
 
         if size > 0 {
-            if fs::read_file(&location, &mut buffer[..size as usize]).is_err() {
+            if let Err(error) = fs::read_file(&location, &mut buffer[..size as usize]) {
                 file.used = false;
-                return -1;
+                return transfer_errno(error);
             }
         }
 
@@ -223,13 +252,13 @@ pub fn close(fd: u32) -> i32 {
     let index = fd as usize;
 
     if index >= MAX_FILES {
-        return -1;
+        return -errno::EBADF;
     }
 
     let file = slot(index);
 
     if !file.used {
-        return -1;
+        return -errno::EBADF;
     }
 
     let mut result = 0;
@@ -239,18 +268,18 @@ pub fn close(fd: u32) -> i32 {
             let length = file.length as usize;
 
             if length > file.capacity {
-                result = -1;
+                result = -errno::EFBIG;
             } else {
                 let data = unsafe {
                     core::slice::from_raw_parts(file.buffer, length)
                 };
 
-                if fs::write_file(&location, data).is_err() {
-                    result = -1;
+                if let Err(error) = fs::write_file(&location, data) {
+                    result = transfer_errno(error);
                 }
             }
         } else {
-            result = -1;
+            result = -errno::EIO;
         }
     }
 
@@ -266,8 +295,12 @@ pub fn close(fd: u32) -> i32 {
 /// терминал VT100, чтобы readline MicroPython понимал стрелки, Home/End
 /// и Delete.
 fn read_console(pointer: u32, count: u32) -> i32 {
-    if pointer == 0 || count == 0 {
+    if count == 0 {
         return 0;
+    }
+
+    if pointer == 0 {
+        return -errno::EFAULT;
     }
 
     // Хвост escape-последовательности, не поместившийся в текущий read().
@@ -278,7 +311,7 @@ fn read_console(pointer: u32, count: u32) -> i32 {
     let count = count as usize;
 
     if !usercopy::access(pointer, count, true) {
-        return -1;
+        return -errno::EFAULT;
     }
 
     let output = unsafe { core::slice::from_raw_parts_mut(pointer as *mut u8, count) };
@@ -398,10 +431,6 @@ fn key_bytes(key: crate::keyboard::Key) -> ([u8; 8], usize) {
 
 /// `read(fd, buffer, count)`.
 pub fn read(fd: u32, pointer: u32, count: u32) -> i32 {
-    if pointer == 0 {
-        return -1;
-    }
-
     // Стандартный ввод подключён к клавиатуре.
     if fd == 0 {
         return read_console(pointer, count);
@@ -410,19 +439,27 @@ pub fn read(fd: u32, pointer: u32, count: u32) -> i32 {
     let index = fd as usize;
 
     if index >= MAX_FILES {
-        return -1;
+        return -errno::EBADF;
     }
 
     let file = slot(index);
 
     if !file.used || !file.readable {
-        return -1;
+        return -errno::EBADF;
+    }
+
+    if count == 0 {
+        return 0;
+    }
+
+    if pointer == 0 {
+        return -errno::EFAULT;
     }
 
     let count = count as usize;
 
     if !usercopy::access(pointer, count, true) {
-        return -1;
+        return -errno::EFAULT;
     }
 
     let output = unsafe {
@@ -448,12 +485,12 @@ pub fn read(fd: u32, pointer: u32, count: u32) -> i32 {
         wanted
     } else {
         let Some(location) = file.location() else {
-            return -1;
+            return -errno::EIO;
         };
 
         match fs::read_file_at(&location, file.offset, &mut output[..wanted]) {
             Ok(read) => read,
-            Err(_) => return -1,
+            Err(error) => return transfer_errno(error),
         }
     };
 
@@ -463,32 +500,40 @@ pub fn read(fd: u32, pointer: u32, count: u32) -> i32 {
 
 /// `write(fd, buffer, count)`.
 pub fn write(fd: u32, pointer: u32, count: u32) -> i32 {
-    if pointer == 0 && count != 0 {
-        return -1;
-    }
-
-    if !usercopy::access(pointer, count as usize, false) {
-        return -1;
-    }
-
     if fd == 1 || fd == 2 {
-        if crate::exec::write_output(pointer, count) == u32::MAX {
-            return -1;
+        if count == 0 {
+            return 0;
         }
 
-        return count as i32;
+        if pointer == 0 {
+            return -errno::EFAULT;
+        }
+
+        return crate::exec::write_output(pointer, count);
     }
 
     let index = fd as usize;
 
     if index >= MAX_FILES {
-        return -1;
+        return -errno::EBADF;
     }
 
     let file = slot(index);
 
     if !file.used || !file.writable || file.buffer.is_null() {
-        return -1;
+        return -errno::EBADF;
+    }
+
+    if count == 0 {
+        return 0;
+    }
+
+    if pointer == 0 {
+        return -errno::EFAULT;
+    }
+
+    if !usercopy::access(pointer, count as usize, false) {
+        return -errno::EFAULT;
     }
 
     let count = count as usize;
@@ -497,7 +542,7 @@ pub fn write(fd: u32, pointer: u32, count: u32) -> i32 {
         || count > file.capacity
         || file.offset as usize + count > file.capacity
     {
-        return -1;
+        return -errno::EFBIG;
     }
 
     if file.append {
@@ -538,20 +583,20 @@ pub fn lseek(fd: u32, offset: i32, whence: u32) -> i32 {
     let index = fd as usize;
 
     if index >= MAX_FILES {
-        return -1;
+        return -errno::EBADF;
     }
 
     let file = slot(index);
 
     if !file.used {
-        return -1;
+        return -errno::EBADF;
     }
 
     let base = match whence {
         SEEK_SET => 0i64,
         SEEK_CUR => file.offset as i64,
         SEEK_END => file.length as i64,
-        _ => return -1,
+        _ => return -errno::EINVAL,
     };
 
     let position = base + offset as i64;
@@ -564,7 +609,7 @@ pub fn lseek(fd: u32, offset: i32, whence: u32) -> i32 {
     };
 
     if position < 0 || position > limit {
-        return -1;
+        return -errno::EINVAL;
     }
 
     file.offset = position as u64;

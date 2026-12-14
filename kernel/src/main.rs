@@ -40,6 +40,7 @@ mod man;
 mod pterm;
 mod auth;
 mod arena;
+mod errno;
 mod exec;
 mod sysfile;
 mod usercopy;
