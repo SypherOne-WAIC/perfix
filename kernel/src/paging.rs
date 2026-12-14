@@ -6,6 +6,7 @@ use core::arch::asm;
 
 const PAGE_SIZE: u32 = 4096;
 const PAGE_PRESENT_WRITABLE: u32 = 0x003;
+const PAGE_USER: u32 = 0x004;
 const PAGE_LARGE: u32 = 0x083; // Present | Writable | Page Size (4 MiB)
 const LARGE_PAGE_SIZE: u32 = 0x0040_0000;
 const PAGE_COUNT: usize = 1024;
@@ -292,11 +293,13 @@ fn reload_cr3() {
     }
 }
 
-/// Отображает одну 4 KiB страницу программы на физический кадр.
+/// Отображает одну 4 KiB user-страницу программы на физический кадр.
 ///
 /// Тождественное отображение в этом диапазоне заменяется таблицей страниц;
 /// исходные записи каталога запоминаются и восстанавливаются в
-/// [`restore_program_pages`]. Возвращает `false`, если закончились таблицы.
+/// [`restore_program_pages`]. Страницы помечаются как доступные из ring 3,
+/// но не дают доступа к остальной памяти ядра. Возвращает `false`, если
+/// закончились таблицы.
 pub fn map_program_page(virt: u32, phys: u32) -> bool {
     let dir_index = (virt >> 22) as usize;
 
@@ -341,7 +344,7 @@ pub fn map_program_page(virt: u32, phys: u32) -> bool {
                 }
 
                 directory.add(dir_index).write_volatile(
-                    (table as u32) | PAGE_PRESENT_WRITABLE,
+                    (table as u32) | PAGE_PRESENT_WRITABLE | PAGE_USER,
                 );
 
                 PROGRAM_TABLE_COUNT += 1;
@@ -354,7 +357,9 @@ pub fn map_program_page(virt: u32, phys: u32) -> bool {
         let pte_index = ((virt >> 12) & 0x3FF) as usize;
 
         table.add(pte_index).write_volatile(
-            (phys & !(PAGE_SIZE - 1)) | PAGE_PRESENT_WRITABLE,
+            (phys & !(PAGE_SIZE - 1))
+                | PAGE_PRESENT_WRITABLE
+                | PAGE_USER,
         );
     }
 

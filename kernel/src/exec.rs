@@ -35,6 +35,18 @@ const PROGRAM_STACK_SIZE: usize = 256 * 1024;
 
 const PAGE_SIZE: u32 = 4096;
 
+/// Запускать ELF-программы в ring 3.
+///
+/// На время перехода POSIX-ветки это отдельный переключатель: legacy-код
+/// (shell, PDesk, Doom) продолжает работать в ring 0, а загруженные ELF —
+/// в user mode. После появления процессов переключатель станет лишним.
+const USER_MODE: bool = true;
+
+/// Верх user-стека. Адрес выбран вне кучи (`0x4000_0000`), сегментов
+/// типичного статического ELF и области MMIO.
+const USER_STACK_TOP: u32 = 0xB000_0000;
+const USER_STACK_BASE: u32 = USER_STACK_TOP - PROGRAM_STACK_SIZE as u32;
+
 /// Программа не должна занимать первые мегабайты, где живут ядро,
 /// загрузочные модули и статические буферы.
 const PROGRAM_MIN_VADDR: u32 = 0x0100_0000; // 16 MiB
@@ -79,6 +91,8 @@ static mut HEAP_MAPPED_END: u32 = 0;
 unsafe extern "C" {
     /// Переключает стек и передаёт управление точке входа программы.
     fn elf_enter(entry: u32, stack_top: u32);
+    /// Переходит в ring 3 через `iret` и передаёт управление программе.
+    fn elf_enter_user(entry: u32, stack_top: u32);
     /// Восстанавливает стек ядра и возвращает управление в [`run`].
     fn elf_restore_kernel() -> !;
 }
@@ -364,9 +378,13 @@ fn run_loaded(
         return fail(start_row, message);
     }
 
-    let stack_base = match arena::allocate(PROGRAM_STACK_SIZE, 16) {
-        Some(stack) => stack.as_mut_ptr() as u32,
-        None => return fail(start_row, b"not enough memory to load program"),
+    let stack_base = if USER_MODE {
+        USER_STACK_BASE
+    } else {
+        match arena::allocate(PROGRAM_STACK_SIZE, 16) {
+            Some(stack) => stack.as_mut_ptr() as u32,
+            None => return fail(start_row, b"not enough memory to load program"),
+        }
     };
 
     // Вложенный запуск не должен сбрасывать аллокатор кадров к верху
@@ -395,12 +413,25 @@ fn run_loaded(
         return fail(start_row, message);
     }
 
+    if USER_MODE {
+        if let Err(message) = map_user_stack() {
+            paging::restore_program_pages();
+            return fail(start_row, message);
+        }
+    }
+
     let stack = build_stack(location.path(), &header, data, stack_base, args);
 
     unsafe {
         RUNNING = true;
         SPAWN_ENTERED = true;
-        elf_enter(header.entry, stack);
+
+        if USER_MODE {
+            elf_enter_user(header.entry, stack);
+        } else {
+            elf_enter(header.entry, stack);
+        }
+
         RUNNING = false;
     }
 
@@ -567,6 +598,13 @@ fn validate_segments(
 
             if (p_vaddr as u64) < heap_end && heap_start < memory_end {
                 return Err(b"ELF segment overlaps program heap area");
+            }
+
+            if USER_MODE
+                && (p_vaddr as u64) < USER_STACK_TOP as u64
+                && (USER_STACK_BASE as u64) < memory_end
+            {
+                return Err(b"ELF segment overlaps user stack");
             }
         }
 
@@ -743,6 +781,36 @@ fn load_segments(
                 return Err(b"failed to load program into memory");
             }
         }
+    }
+
+    Ok(())
+}
+
+/// Отображает user-стек программы.
+///
+/// В отличие от legacy-режима, стек нельзя брать из арены ядра: страницы
+/// арены доступны только supervisor. Поэтому под стек выделяются обычные
+/// физические кадры и отображаются по фиксированному user-адресу.
+fn map_user_stack() -> Result<(), &'static [u8]> {
+    let mut page = USER_STACK_BASE;
+
+    while page < USER_STACK_TOP {
+        let frame = allocate_frame()
+            .ok_or(b"not enough memory to load program" as &'static [u8])?;
+
+        if !paging::map_program_page(page, frame) {
+            return Err(b"program uses too many 4 MiB regions");
+        }
+
+        unsafe {
+            let destination = page as *mut u8;
+
+            for byte in 0..PAGE_SIZE as usize {
+                destination.add(byte).write_volatile(0);
+            }
+        }
+
+        page += PAGE_SIZE;
     }
 
     Ok(())

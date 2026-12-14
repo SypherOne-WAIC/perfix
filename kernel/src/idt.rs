@@ -28,11 +28,20 @@ impl IdtEntry {
     }
 
     fn new(handler: u32) -> Self {
+        Self::with_flags(handler, 0x8E)
+    }
+
+    /// Interrupt gate, доступная из ring 3 (DPL=3).
+    fn new_user(handler: u32) -> Self {
+        Self::with_flags(handler, 0xEE)
+    }
+
+    fn with_flags(handler: u32, flags: u8) -> Self {
         Self {
             offset_low: handler as u16,
             selector: 0x08,
             zero: 0,
-            flags: 0x8E,
+            flags,
             offset_high: (handler >> 16) as u16,
         }
     }
@@ -63,10 +72,11 @@ pub unsafe fn init() {
         }
     }
 
-    // Системный вызов для запущенных ELF-программ.
+    // Системный вызов для запущенных ELF-программ. DPL=3 нужен, чтобы
+    // `int 0x80` работал из user mode.
     unsafe {
         idt.add(0x80)
-            .write(IdtEntry::new(isr128 as *const () as usize as u32));
+            .write(IdtEntry::new_user(isr128 as *const () as usize as u32));
     }
 
     let pointer = IdtPointer {
