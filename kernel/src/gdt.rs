@@ -212,52 +212,60 @@ pub unsafe fn init() {
 /// Статические glibc-программы используют её, чтобы получить запись GDT
 /// под TLS и загрузить в GS сегмент с базой блока TLS.
 pub fn set_thread_area(pointer: u32) -> i32 {
-    if pointer == 0 {
+    let Some(requested) = crate::usercopy::read_u32(pointer) else {
         return -1;
-    }
+    };
+    let Some(base) = crate::usercopy::read_u32(pointer.wrapping_add(4)) else {
+        return -1;
+    };
+    let Some(limit) = crate::usercopy::read_u32(pointer.wrapping_add(8)) else {
+        return -1;
+    };
+    let Some(flags) = crate::usercopy::read_u32(pointer.wrapping_add(12)) else {
+        return -1;
+    };
+
+    let index = if requested == u32::MAX {
+        let index = unsafe { NEXT_TLS_ENTRY };
+
+        if index >= GDT_ENTRIES {
+            return -1;
+        }
+
+        unsafe {
+            NEXT_TLS_ENTRY += 1;
+        }
+
+        index
+    } else {
+        let index = requested as usize;
+
+        if index < FIRST_TLS_ENTRY || index >= GDT_ENTRIES {
+            return -1;
+        }
+
+        index
+    };
+
+    let limit = limit & 0x000F_FFFF;
+    let seg_32bit = flags & 1 != 0;
+    let limit_in_pages = flags & (1 << 4) != 0;
+    let not_present = flags & (1 << 5) != 0;
+
+    // Present | DPL=3 | S=1 | тип «данные, чтение/запись».
+    let access = if not_present { 0xF2 & !0x80 } else { 0xF2 };
+    let granularity = ((if limit_in_pages { 0x8 } else { 0 })
+        | (if seg_32bit { 0x4 } else { 0 }))
+        << 4;
 
     unsafe {
-        let info = pointer as *mut u32;
-        let requested = info.read_volatile();
-
-        let index = if requested == u32::MAX {
-            let index = NEXT_TLS_ENTRY;
-
-            if index >= GDT_ENTRIES {
-                return -1;
-            }
-
-            NEXT_TLS_ENTRY += 1;
-            index
-        } else {
-            let index = requested as usize;
-
-            if index < FIRST_TLS_ENTRY || index >= GDT_ENTRIES {
-                return -1;
-            }
-
-            index
-        };
-
-        let base = info.add(1).read_volatile();
-        let limit = info.add(2).read_volatile() & 0x000F_FFFF;
-        let flags = info.add(3).read_volatile();
-
-        let seg_32bit = flags & 1 != 0;
-        let limit_in_pages = flags & (1 << 4) != 0;
-        let not_present = flags & (1 << 5) != 0;
-
-        // Present | DPL=3 | S=1 | тип «данные, чтение/запись».
-        let access = if not_present { 0xF2 & !0x80 } else { 0xF2 };
-        let granularity = ((if limit_in_pages { 0x8 } else { 0 })
-            | (if seg_32bit { 0x4 } else { 0 }))
-            << 4;
-
         let gdt = core::ptr::addr_of_mut!(GDT).cast::<GdtEntry>();
         gdt.add(index)
             .write(GdtEntry::new(base, limit, access, granularity));
+    }
 
-        info.write_volatile(index as u32);
+    if !crate::usercopy::write_u32(pointer, index as u32) {
+        return -1;
     }
 
     0

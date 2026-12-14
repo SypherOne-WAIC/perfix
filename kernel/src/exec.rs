@@ -23,6 +23,7 @@ use crate::arena;
 use crate::fs::{self, FileLocation};
 use crate::paging;
 use crate::sysinfo;
+use crate::usercopy;
 use crate::vga;
 
 /// Максимальный размер ELF-файла и стека программы.
@@ -142,6 +143,11 @@ pub fn write_output(pointer: u32, length: u32) -> u32 {
     // Ограничиваем один вызов, чтобы ошибка в программе не заставила
     // ядро читать гигантский диапазон памяти.
     let length = length.min(1024 * 1024) as usize;
+
+    if !usercopy::access(pointer, length, false) {
+        return u32::MAX;
+    }
+
     let bytes = unsafe {
         core::slice::from_raw_parts(pointer as *const u8, length)
     };
@@ -162,16 +168,27 @@ pub fn writev_output(vector: u32, count: u32) -> u32 {
     let count = count.min(64);
     let mut total = 0u32;
 
-    for index in 0..count {
-        let entry = vector.wrapping_add(index * 8) as *const u32;
+    if !usercopy::access(vector, count as usize * 8, false) {
+        return u32::MAX;
+    }
 
-        let (base, length) = unsafe {
-            (entry.read_unaligned(), entry.add(1).read_unaligned())
+    for index in 0..count {
+        let entry = vector.wrapping_add(index * 8);
+        let Some(base) = usercopy::read_u32(entry) else {
+            return u32::MAX;
+        };
+        let Some(length) = usercopy::read_u32(entry.wrapping_add(4)) else {
+            return u32::MAX;
         };
 
         if base != 0 && length != 0 {
-            write_output(base, length);
-            total = total.saturating_add(length.min(1024 * 1024));
+            let written = write_output(base, length);
+
+            if written == u32::MAX {
+                return u32::MAX;
+            }
+
+            total = total.saturating_add(written);
         }
     }
 
@@ -188,6 +205,10 @@ pub fn uname_output(pointer: u32) -> i32 {
     }
 
     const FIELD: usize = 65;
+
+    if !usercopy::access(pointer, FIELD * 6, true) {
+        return -1;
+    }
 
     let fields: [&[u8]; 6] = [
         b"Linux",
@@ -334,10 +355,10 @@ pub fn spawn(path: &[u8], exit_out: *mut i32) -> i32 {
         return -8;
     }
 
-    if !exit_out.is_null() {
-        unsafe {
-            core::ptr::write_volatile(exit_out, code);
-        }
+    if !exit_out.is_null()
+        && !usercopy::write_u32(exit_out as u32, code as u32)
+    {
+        return -14; // EFAULT
     }
 
     0
@@ -868,14 +889,12 @@ pub fn write_timeval(seconds: u32, micros: u32) {
     let remainder = ticks % frequency;
     let fraction = remainder.saturating_mul(1_000_000) / frequency;
 
-    unsafe {
-        if seconds != 0 {
-            (seconds as *mut u32).write_volatile(whole as u32);
-        }
+    if seconds != 0 {
+        usercopy::write_u32(seconds, whole as u32);
+    }
 
-        if micros != 0 {
-            (micros as *mut u32).write_volatile(fraction as u32);
-        }
+    if micros != 0 {
+        usercopy::write_u32(micros, fraction as u32);
     }
 }
 

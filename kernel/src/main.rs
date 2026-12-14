@@ -42,6 +42,7 @@ mod auth;
 mod arena;
 mod exec;
 mod sysfile;
+mod usercopy;
 mod pci;
 mod port;
 mod speaker;

@@ -182,23 +182,15 @@ pub extern "C" fn syscall_handler(frame: *mut u32) {
         // ESI — flags, EDI — указатель на код возврата.
         0x501 => {
             let mut path = [0u8; 512];
-            let pointer = registers[4] as *const u8;
-            let mut length = 0usize;
-
-            if !pointer.is_null() {
-                while length < path.len() {
-                    let byte = unsafe { core::ptr::read_volatile(pointer.add(length)) };
-                    if byte == 0 {
-                        break;
-                    }
-                    path[length] = byte;
-                    length += 1;
-                }
-            }
+            let length = crate::usercopy::copy_c_string(
+                &mut path,
+                registers[4],
+            )
+            .unwrap_or(0);
 
             let flags = registers[1];
             let exit_pointer = registers[0] as *mut i32;
-            let result = if flags != 0 {
+            let result = if flags != 0 || length == 0 {
                 -22
             } else {
                 crate::exec::spawn(&path[..length], exit_pointer)

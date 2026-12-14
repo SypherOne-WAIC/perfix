@@ -367,6 +367,77 @@ pub fn map_program_page(virt: u32, phys: u32) -> bool {
     true
 }
 
+/// Проверяет, что диапазон памяти принадлежит user mode.
+///
+/// Нужен системным вызовам до копирования: ядро не должно читать или
+/// писать произвольные адреса, которые передала программа. Проверка идёт
+/// по текущим таблицам страниц; гонок с изменением отображения пока нет,
+/// потому что программы выполняются синхронно.
+pub fn user_access_ok(address: u32, length: usize, write: bool) -> bool {
+    if length == 0 {
+        return true;
+    }
+
+    let end = match (address as u64).checked_add(length as u64) {
+        Some(end) if end <= 0x1_0000_0000 => end,
+        _ => return false,
+    };
+
+    let last_page = ((end - 1) as u32) & !(PAGE_SIZE - 1);
+    let mut page = address & !(PAGE_SIZE - 1);
+
+    loop {
+        if !user_page_ok(page, write) {
+            return false;
+        }
+
+        if page == last_page {
+            return true;
+        }
+
+        page = page.wrapping_add(PAGE_SIZE);
+
+        if page == 0 {
+            return false;
+        }
+    }
+}
+
+fn user_page_ok(virt: u32, write: bool) -> bool {
+    let dir_index = (virt >> 22) as usize;
+
+    if dir_index >= PAGE_COUNT {
+        return false;
+    }
+
+    unsafe {
+        let directory =
+            core::ptr::addr_of_mut!(PAGE_DIRECTORY).cast::<u32>();
+        let pde = directory.add(dir_index).read_volatile();
+
+        if pde & PAGE_PRESENT_WRITABLE == 0 || pde & PAGE_USER == 0 {
+            return false;
+        }
+
+        if write && pde & 0x002 == 0 {
+            return false;
+        }
+
+        // 4 MiB-страница (PSE): отдельной таблицы нет.
+        if pde & 0x080 != 0 {
+            return true;
+        }
+
+        let table = (pde & !(PAGE_SIZE - 1)) as *const u32;
+        let pte_index = ((virt >> 12) & 0x3FF) as usize;
+        let pte = table.add(pte_index).read_volatile();
+
+        pte & PAGE_PRESENT_WRITABLE != 0
+            && pte & PAGE_USER != 0
+            && (!write || pte & 0x002 != 0)
+    }
+}
+
 /// Восстанавливает исходное тождественное отображение после программы.
 pub fn restore_program_pages() {
     unsafe {

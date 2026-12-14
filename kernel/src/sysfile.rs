@@ -16,6 +16,7 @@ use crate::arena;
 use crate::disk::FsKind;
 use crate::fs::{self, FileLocation};
 use crate::shell;
+use crate::usercopy;
 
 /// Максимальное число одновременно открытых файлов.
 ///
@@ -124,30 +125,10 @@ fn allocate_file() -> Option<usize> {
     None
 }
 
-/// Копирует строку из памяти программы, ограничивая длину.
-unsafe fn read_c_string(pointer: u32, output: &mut [u8]) -> Option<usize> {
-    if pointer == 0 {
-        return None;
-    }
-
-    let bytes = unsafe {
-        core::slice::from_raw_parts(pointer as *const u8, output.len())
-    };
-
-    for (index, &byte) in bytes.iter().enumerate() {
-        if byte == 0 {
-            output[..index].copy_from_slice(&bytes[..index]);
-            return Some(index);
-        }
-    }
-
-    None
-}
-
 /// `open(path, flags, mode)`.
 pub fn open(path_pointer: u32, flags: u32) -> i32 {
     let mut path = [0u8; PATH_MAX];
-    let length = match unsafe { read_c_string(path_pointer, &mut path) } {
+    let length = match usercopy::copy_c_string(&mut path, path_pointer) {
         Some(length) if length > 0 => length,
         _ => return -1,
     };
@@ -295,6 +276,11 @@ fn read_console(pointer: u32, count: u32) -> i32 {
     static mut QUEUE_POS: usize = 0;
 
     let count = count as usize;
+
+    if !usercopy::access(pointer, count, true) {
+        return -1;
+    }
+
     let output = unsafe { core::slice::from_raw_parts_mut(pointer as *mut u8, count) };
 
     // Сначала отдаём то, что осталось от предыдущей специальной клавиши.
@@ -434,6 +420,11 @@ pub fn read(fd: u32, pointer: u32, count: u32) -> i32 {
     }
 
     let count = count as usize;
+
+    if !usercopy::access(pointer, count, true) {
+        return -1;
+    }
+
     let output = unsafe {
         core::slice::from_raw_parts_mut(pointer as *mut u8, count)
     };
@@ -476,8 +467,15 @@ pub fn write(fd: u32, pointer: u32, count: u32) -> i32 {
         return -1;
     }
 
+    if !usercopy::access(pointer, count as usize, false) {
+        return -1;
+    }
+
     if fd == 1 || fd == 2 {
-        crate::exec::write_output(pointer, count);
+        if crate::exec::write_output(pointer, count) == u32::MAX {
+            return -1;
+        }
+
         return count as i32;
     }
 

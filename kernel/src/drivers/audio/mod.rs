@@ -31,6 +31,11 @@ pub fn write(pointer: u32, bytes: u32) -> i32 {
     }
 
     let bytes = (bytes as usize) & !3;
+
+    if !crate::usercopy::access(pointer, bytes, false) {
+        return -1;
+    }
+
     let samples = unsafe {
         core::slice::from_raw_parts(pointer as *const i16, bytes / 2)
     };
