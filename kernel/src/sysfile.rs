@@ -19,12 +19,22 @@ use crate::fs::{self, FileLocation};
 use crate::shell;
 use crate::usercopy;
 
-/// Максимальное число одновременно открытых файлов.
+/// Максимальное число дескрипторов у одного процесса.
 ///
-/// Дескрипторы 0/1/2 зарезервированы за консолью, поэтому таблица
-/// начинается с индекса 3.
-pub const MAX_FILES: usize = 11;
+/// Дескрипторы 0/1/2 зарезервированы за консолью, поэтому файлы
+/// начинаются с индекса 3.
+pub const MAX_FDS: usize = 16;
+
+/// Максимальное число открытых описаний файлов во всей системе.
+///
+/// Описание общее для всех дескрипторов, полученных через `fork`, поэтому
+/// оно хранит счётчик ссылок и единый offset.
+const MAX_OPEN_FILES: usize = 64;
+
 const FIRST_FILE_FD: usize = 3;
+
+/// Число записей в таблице процессов (совпадает с `process::MAX_PROCESSES`).
+const PROCESS_SLOTS: usize = 16;
 
 /// Максимальный размер файла, открытого на запись.
 pub const FILE_BUFFER_SIZE: usize = 512 * 1024;
@@ -66,6 +76,7 @@ fn transfer_errno(error: fs::TransferError) -> i32 {
 #[derive(Clone, Copy)]
 struct File {
     used: bool,
+    refs: u16,
     readable: bool,
     writable: bool,
     append: bool,
@@ -84,6 +95,7 @@ struct File {
 
 const EMPTY_FILE: File = File {
     used: false,
+    refs: 0,
     readable: false,
     writable: false,
     append: false,
@@ -100,7 +112,11 @@ const EMPTY_FILE: File = File {
     capacity: 0,
 };
 
-static mut FILES: [File; MAX_FILES] = [EMPTY_FILE; MAX_FILES];
+static mut FILES: [File; MAX_OPEN_FILES] = [EMPTY_FILE; MAX_OPEN_FILES];
+
+/// Таблица дескрипторов каждого процесса: индекс описания или -1.
+static mut FD_TABLES: [[i16; MAX_FDS]; PROCESS_SLOTS] =
+    [[-1; MAX_FDS]; PROCESS_SLOTS];
 
 impl File {
     fn location(&self) -> Option<FileLocation> {
@@ -114,36 +130,209 @@ impl File {
     }
 }
 
-/// Сбрасывает таблицу дескрипторов. Вызывается перед запуском программы.
+/// Сбрасывает все описания и таблицы дескрипторов.
+///
+/// Используется legacy-ветками, где процессы ещё не разделены. В i386
+/// POSIX-ветке таблица принадлежит процессу и очищается через
+/// [`initialize_process`]/[`close_process`].
+#[allow(dead_code)]
 pub fn reset() {
     unsafe {
-        for index in 0..MAX_FILES {
+        for index in 0..MAX_OPEN_FILES {
             FILES[index] = EMPTY_FILE;
+        }
+
+        for table in 0..PROCESS_SLOTS {
+            for fd in 0..MAX_FDS {
+                FD_TABLES[table][fd] = -1;
+            }
         }
     }
 }
 
-/// Сбрасывает изменённые файлы и закрывает все дескрипторы.
-pub fn close_all() {
-    for index in 0..MAX_FILES {
-        close(index as u32);
+/// Слот таблицы дескрипторов текущего процесса.
+#[cfg(target_arch = "x86")]
+fn current_slot() -> usize {
+    crate::process::current_index().unwrap_or(0)
+}
+
+#[cfg(not(target_arch = "x86"))]
+fn current_slot() -> usize {
+    0
+}
+
+/// Готовит таблицу дескрипторов нового процесса.
+///
+/// Если передан родитель, дескрипторы копируются, а общие описания
+/// получают ещё одну ссылку: `fork` не должен закрывать файлы родителя.
+#[cfg(target_arch = "x86")]
+pub fn initialize_process(pid: u32, parent: Option<u32>) {
+    let Some(slot_index) = crate::process::index_of(pid) else {
+        return;
+    };
+
+    unsafe {
+        FD_TABLES[slot_index] = [-1; MAX_FDS];
+
+        if let Some(parent_pid) = parent {
+            if let Some(parent_index) = crate::process::index_of(parent_pid) {
+                if parent_index != slot_index {
+                    FD_TABLES[slot_index] = FD_TABLES[parent_index];
+
+                    for fd in FIRST_FILE_FD..MAX_FDS {
+                        let description = FD_TABLES[slot_index][fd];
+
+                        if description >= 0 {
+                            let file = &mut FILES[description as usize];
+
+                            if file.used {
+                                file.refs = file.refs.saturating_add(1);
+                            } else {
+                                FD_TABLES[slot_index][fd] = -1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "x86"))]
+pub fn initialize_process(_pid: u32, _parent: Option<u32>) {}
+
+/// Наследует дескрипторы родителя при `fork`.
+#[cfg(target_arch = "x86")]
+pub fn inherit_process(parent_pid: u32, child_pid: u32) {
+    initialize_process(child_pid, Some(parent_pid));
+}
+
+#[cfg(not(target_arch = "x86"))]
+pub fn inherit_process(_parent_pid: u32, _child_pid: u32) {}
+
+fn fd_description(fd: u32) -> Option<usize> {
+    let index = fd as usize;
+
+    if index >= MAX_FDS {
+        return None;
     }
 
-    reset();
+    unsafe {
+        let description = FD_TABLES[current_slot()][index];
+
+        if description >= 0 {
+            Some(description as usize)
+        } else {
+            None
+        }
+    }
+}
+
+fn set_fd(fd: usize, description: i16) {
+    unsafe {
+        FD_TABLES[current_slot()][fd] = description;
+    }
+}
+
+fn allocate_fd() -> Option<usize> {
+    let slot_index = current_slot();
+
+    unsafe {
+        for fd in FIRST_FILE_FD..MAX_FDS {
+            if FD_TABLES[slot_index][fd] < 0 {
+                return Some(fd);
+            }
+        }
+    }
+
+    None
+}
+
+fn allocate_file() -> Option<usize> {
+    unsafe {
+        for index in 0..MAX_OPEN_FILES {
+            if !FILES[index].used {
+                return Some(index);
+            }
+        }
+    }
+
+    None
 }
 
 fn slot(index: usize) -> &'static mut File {
     unsafe { &mut FILES[index] }
 }
 
-fn allocate_file() -> Option<usize> {
-    for index in FIRST_FILE_FD..MAX_FILES {
-        if !slot(index).used {
-            return Some(index);
+/// Закрывает все дескрипторы одного слота таблицы.
+fn close_slot(slot_index: usize) {
+    unsafe {
+        for fd in 0..MAX_FDS {
+            let description = FD_TABLES[slot_index][fd];
+
+            if description >= 0 {
+                FD_TABLES[slot_index][fd] = -1;
+                release_description(description as usize);
+            }
         }
     }
+}
 
-    None
+/// Закрывает все дескрипторы процесса.
+#[cfg(target_arch = "x86")]
+pub fn close_process(pid: u32) {
+    if let Some(slot_index) = crate::process::index_of(pid) {
+        close_slot(slot_index);
+    }
+}
+
+#[cfg(not(target_arch = "x86"))]
+pub fn close_process(_pid: u32) {
+    close_slot(0);
+}
+
+/// Сбрасывает изменённый файл на диск.
+fn flush_file(file: &File) -> i32 {
+    if !file.writable || !file.dirty {
+        return 0;
+    }
+
+    let Some(location) = file.location() else {
+        return -errno::EIO;
+    };
+
+    let length = file.length as usize;
+
+    if length > file.capacity {
+        return -errno::EFBIG;
+    }
+
+    let data = unsafe {
+        core::slice::from_raw_parts(file.buffer, length)
+    };
+
+    match fs::write_file(&location, data) {
+        Ok(()) => 0,
+        Err(error) => transfer_errno(error),
+    }
+}
+
+/// Убирает одну ссылку на описание; последняя ссылка сбрасывает файл.
+fn release_description(index: usize) -> i32 {
+    let file = slot(index);
+
+    if !file.used {
+        return -errno::EBADF;
+    }
+
+    if file.refs > 1 {
+        file.refs -= 1;
+        return 0;
+    }
+
+    let result = flush_file(file);
+    *file = EMPTY_FILE;
+    result
 }
 
 /// `open(path, flags, mode)`.
@@ -166,6 +355,13 @@ pub fn open(path_pointer: u32, flags: u32) -> i32 {
             };
             return -code;
         }
+    };
+
+    // Дескриптор проверяем до создания/усечения файла: при EMFILE
+    // побочных изменений на диске быть не должно.
+    let fd = match allocate_fd() {
+        Some(fd) => fd,
+        None => return -errno::EMFILE,
     };
 
     let access = flags & 0o3;
@@ -203,6 +399,7 @@ pub fn open(path_pointer: u32, flags: u32) -> i32 {
 
     let file = slot(index);
     file.used = true;
+    file.refs = 1;
     file.readable = readable;
     file.writable = writable;
     file.append = flags & O_APPEND != 0;
@@ -244,47 +441,24 @@ pub fn open(path_pointer: u32, flags: u32) -> i32 {
         file.offset = size;
     }
 
-    index as i32
+    set_fd(fd, index as i16);
+    fd as i32
 }
 
 /// `close(fd)`.
 pub fn close(fd: u32) -> i32 {
     let index = fd as usize;
 
-    if index >= MAX_FILES {
+    if index >= MAX_FDS {
         return -errno::EBADF;
     }
 
-    let file = slot(index);
-
-    if !file.used {
+    let Some(description) = fd_description(fd) else {
         return -errno::EBADF;
-    }
+    };
 
-    let mut result = 0;
-
-    if file.writable && file.dirty {
-        if let Some(location) = file.location() {
-            let length = file.length as usize;
-
-            if length > file.capacity {
-                result = -errno::EFBIG;
-            } else {
-                let data = unsafe {
-                    core::slice::from_raw_parts(file.buffer, length)
-                };
-
-                if let Err(error) = fs::write_file(&location, data) {
-                    result = transfer_errno(error);
-                }
-            }
-        } else {
-            result = -errno::EIO;
-        }
-    }
-
-    *file = EMPTY_FILE;
-    result
+    set_fd(index, -1);
+    release_description(description)
 }
 
 /// Читает один байт с клавиатуры консоли.
@@ -436,13 +610,11 @@ pub fn read(fd: u32, pointer: u32, count: u32) -> i32 {
         return read_console(pointer, count);
     }
 
-    let index = fd as usize;
-
-    if index >= MAX_FILES {
+    let Some(description) = fd_description(fd) else {
         return -errno::EBADF;
-    }
+    };
 
-    let file = slot(index);
+    let file = slot(description);
 
     if !file.used || !file.readable {
         return -errno::EBADF;
@@ -509,16 +681,14 @@ pub fn write(fd: u32, pointer: u32, count: u32) -> i32 {
             return -errno::EFAULT;
         }
 
-        return crate::exec::write_output(pointer, count);
+        return crate::exec::write_output(pointer, count) as i32;
     }
 
-    let index = fd as usize;
-
-    if index >= MAX_FILES {
+    let Some(description) = fd_description(fd) else {
         return -errno::EBADF;
-    }
+    };
 
-    let file = slot(index);
+    let file = slot(description);
 
     if !file.used || !file.writable || file.buffer.is_null() {
         return -errno::EBADF;
@@ -580,13 +750,11 @@ pub fn write(fd: u32, pointer: u32, count: u32) -> i32 {
 
 /// `lseek(fd, offset, whence)`.
 pub fn lseek(fd: u32, offset: i32, whence: u32) -> i32 {
-    let index = fd as usize;
-
-    if index >= MAX_FILES {
+    let Some(description) = fd_description(fd) else {
         return -errno::EBADF;
-    }
+    };
 
-    let file = slot(index);
+    let file = slot(description);
 
     if !file.used {
         return -errno::EBADF;

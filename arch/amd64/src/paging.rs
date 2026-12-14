@@ -88,3 +88,20 @@ pub fn map_identity_64(address: u64) -> bool {
     write_cr3(read_cr3());
     true
 }
+
+/// Проверяет, что диапазон находится в тождественно отображённой
+/// низкой памяти, доступной 32-битным программам.
+///
+/// Полноценного ring 3 на amd64 пока нет, поэтому права страниц не
+/// проверяются; важно не дать общему `usercopy` выйти за 4 ГиБ и
+/// переполнить 32-битный адрес.
+pub fn user_access_ok(address: u32, length: usize, _write: bool) -> bool {
+    if length == 0 {
+        return true;
+    }
+
+    match (address as u64).checked_add(length as u64) {
+        Some(end) => end <= crate::memory::IDENTITY_LIMIT,
+        None => false,
+    }
+}
