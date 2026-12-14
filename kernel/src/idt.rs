@@ -115,6 +115,23 @@ pub extern "C" fn syscall_handler(frame: *mut u32) {
         2 => {
             registers[7] = crate::exec::fork_user(frame) as u32;
         }
+        // execve(path, argv, envp): заменяет образ текущего процесса.
+        // При успехе не возвращается.
+        11 => {
+            let mut path = [0u8; 512];
+            let result = match crate::usercopy::copy_c_string(
+                &mut path,
+                registers[4],
+            ) {
+                Some(length) if length > 0 => crate::exec::execve_user(
+                    &path[..length],
+                    registers[6],
+                    registers[5],
+                ),
+                _ => -crate::errno::EFAULT,
+            };
+            registers[7] = result as u32;
+        }
         // read(fd, buf, count)
         3 => {
             registers[7] =

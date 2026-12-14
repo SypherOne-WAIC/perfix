@@ -264,6 +264,48 @@ pub fn uname_output(pointer: u32) -> i32 {
     0
 }
 
+/// Строит `argv` для запуска из оболочки: `argv[0]` — путь, далее
+/// аргументы командной строки, разделённые пробелами.
+fn split_program_argv<'a>(
+    path: &'a [u8],
+    args: &'a [u8],
+    out: &mut [&'a [u8]; 64],
+) -> usize {
+    if out.is_empty() {
+        return 0;
+    }
+
+    out[0] = path;
+    let mut count = 1usize;
+    let mut source = 0usize;
+
+    while source < args.len() && count < out.len() {
+        while source < args.len()
+            && (args[source] == b' ' || args[source] == b'\t')
+        {
+            source += 1;
+        }
+
+        if source >= args.len() {
+            break;
+        }
+
+        let start = source;
+
+        while source < args.len()
+            && args[source] != b' '
+            && args[source] != b'\t'
+        {
+            source += 1;
+        }
+
+        out[count] = &args[start..source];
+        count += 1;
+    }
+
+    count
+}
+
 /// Загружает и запускает ELF-файл. Возвращает строку, на которой нужно
 /// показать следующее приглашение.
 pub fn run(location: &FileLocation, start_row: usize) -> usize {
@@ -281,7 +323,14 @@ pub fn run_with_args(location: &FileLocation, start_row: usize, args: &[u8]) -> 
     // позволяет вернуть всю арену одним вызовом при любом исходе.
     crate::sysfile::reset();
     let mark = arena::mark();
-    let result = run_loaded(location, start_row, args, false);
+    let mut argv_storage: [&[u8]; 64] = [&[]; 64];
+    let argv_count = split_program_argv(location.path(), args, &mut argv_storage);
+    let result = run_loaded(
+        location,
+        start_row,
+        &argv_storage[..argv_count],
+        false,
+    );
     // Программа могла не закрыть файлы: сохраняем изменения, пока буферы
     // ещё живы, и только затем освобождаем арену.
     crate::sysfile::close_all();
@@ -358,7 +407,7 @@ pub fn spawn(path: &[u8], exit_out: *mut i32) -> i32 {
         LAST_EXIT_CODE = 0;
     }
 
-    let _ = run_loaded(&location, 0, b"", true);
+    let _ = run_loaded(&location, 0, &[], true);
 
     let entered = unsafe { SPAWN_ENTERED };
     let code = unsafe { LAST_EXIT_CODE };
@@ -393,7 +442,6 @@ pub fn spawn(path: &[u8], exit_out: *mut i32) -> i32 {
 /// Результат загрузки ELF: процесс уже создан, но ещё не запущен.
 struct LoadedProgram {
     pid: u32,
-    space: usize,
     kernel_stack: u32,
     entry: u32,
     user_stack: u32,
@@ -419,12 +467,13 @@ fn out_of_memory() -> LoadError {
 fn run_loaded(
     location: &FileLocation,
     start_row: usize,
-    args: &[u8],
+    argv: &[&[u8]],
     nested: bool,
 ) -> usize {
     let loaded = match load_program(
         location,
-        args,
+        argv,
+        &[],
         nested,
         crate::process::Style::Sync,
     ) {
@@ -453,6 +502,11 @@ fn run_loaded(
     crate::gdt::set_kernel_stack(previous_esp0);
     crate::gdt::release_kernel_stack(loaded.kernel_stack);
 
+    // `execve` мог заменить адресное пространство процесса, поэтому
+    // освобождаем то, которое записано в таблице процессов сейчас, а не
+    // индекс, полученный при первом запуске.
+    let actual_space = crate::process::take_space(loaded.pid);
+
     // Верхнеуровневый запуск не ждёт через `wait4` — забираем запись сами.
     // При вложенном `spawn` зомби забирает вызвавший родитель.
     if !nested {
@@ -460,7 +514,9 @@ fn run_loaded(
     }
 
     // Возврат к предыдущему адресному пространству (ядру или родителю).
-    release_address_space(loaded.space);
+    if actual_space >= 0 {
+        release_address_space(actual_space as usize);
+    }
 
     if !nested && unsafe { OUT_COL } > 0 {
         advance_line();
@@ -469,17 +525,23 @@ fn run_loaded(
     unsafe { OUT_ROW }
 }
 
-/// Загружает ELF в отдельное адресное пространство и создаёт процесс.
+/// Образ ELF, загруженный в новое адресное пространство.
+struct LoadedImage {
+    space: usize,
+    entry: u32,
+    user_stack: u32,
+}
+
+/// Загружает ELF-образ в новое адресное пространство.
 ///
-/// Адресное пространство ребёнка остаётся активным при успехе: так
-/// синхронный запуск сразу входит в программу. Асинхронный запуск сам
-/// возвращает `CR3` родителя.
-fn load_program(
+/// Новое пространство остаётся активным при успехе. На ошибке кадры и
+/// пространство освобождаются, а активным снова становится прежний каталог.
+fn load_image(
     location: &FileLocation,
-    args: &[u8],
+    argv: &[&[u8]],
+    envp: &[&[u8]],
     nested: bool,
-    style: crate::process::Style,
-) -> Result<LoadedProgram, LoadError> {
+) -> Result<LoadedImage, LoadError> {
     let size = fs::file_size(location)
         .map_err(|error| bad_program(error.message()))?;
 
@@ -540,12 +602,40 @@ fn load_program(
         }
     }
 
-    let user_stack = build_stack(location.path(), &header, data, stack_base, args);
+    let user_stack = build_stack(
+        location.path(),
+        &header,
+        data,
+        stack_base,
+        argv,
+        envp,
+    );
+
+    Ok(LoadedImage {
+        space,
+        entry: header.entry,
+        user_stack,
+    })
+}
+
+/// Загружает ELF в отдельное адресное пространство и создаёт процесс.
+///
+/// Адресное пространство ребёнка остаётся активным при успехе: так
+/// синхронный запуск сразу входит в программу. Асинхронный запуск сам
+/// возвращает `CR3` родителя.
+fn load_program(
+    location: &FileLocation,
+    argv: &[&[u8]],
+    envp: &[&[u8]],
+    nested: bool,
+    style: crate::process::Style,
+) -> Result<LoadedProgram, LoadError> {
+    let image = load_image(location, argv, envp, nested)?;
 
     let kernel_stack = match crate::gdt::allocate_kernel_stack() {
         Some(top) => top,
         None => {
-            release_address_space(space);
+            release_address_space(image.space);
             return Err(out_of_memory());
         }
     };
@@ -554,14 +644,14 @@ fn load_program(
         Some(pid) => pid,
         None => {
             crate::gdt::release_kernel_stack(kernel_stack);
-            release_address_space(space);
+            release_address_space(image.space);
             return Err(out_of_memory());
         }
     };
 
-    crate::process::set_space(pid, space as i32);
+    crate::process::set_space(pid, image.space as i32);
     crate::process::set_stack(pid, kernel_stack);
-    crate::process::set_entry(pid, header.entry, user_stack);
+    crate::process::set_entry(pid, image.entry, image.user_stack);
     crate::process::set_heap_state(pid, HEAP_VADDR, HEAP_VADDR + PAGE_SIZE);
 
     if style == crate::process::Style::Scheduled
@@ -569,16 +659,15 @@ fn load_program(
     {
         crate::process::reap(pid);
         crate::gdt::release_kernel_stack(kernel_stack);
-        release_address_space(space);
+        release_address_space(image.space);
         return Err(out_of_memory());
     }
 
     Ok(LoadedProgram {
         pid,
-        space,
         kernel_stack,
-        entry: header.entry,
-        user_stack,
+        entry: image.entry,
+        user_stack: image.user_stack,
     })
 }
 
@@ -631,7 +720,8 @@ pub fn spawn_async(path: &[u8]) -> i32 {
     let mark = arena::mark();
     let result = load_program(
         &location,
-        b"",
+        &[],
+        &[],
         true,
         crate::process::Style::Scheduled,
     );
@@ -732,6 +822,206 @@ pub fn fork_user(frame: *mut u32) -> i32 {
     // Копирование шло в адресном пространстве ребёнка.
     paging::activate_space(parent_space as usize);
     child as i32
+}
+
+const EXEC_MAX_LIST: usize = 32;
+const EXEC_LIST_BYTES: usize = 4096;
+const EXEC_STRING_MAX: usize = 1024;
+
+/// Читает массив строк `char *const list[]` из user mode в буфер ядра.
+///
+/// Возвращает число элементов; в `offsets`/`lengths` лежат границы строк.
+fn read_user_string_list(
+    list: u32,
+    buffer: &mut [u8],
+    offsets: &mut [u32; EXEC_MAX_LIST],
+    lengths: &mut [u32; EXEC_MAX_LIST],
+) -> Result<usize, i32> {
+    if list == 0 {
+        return Ok(0);
+    }
+
+    let mut count = 0usize;
+    let mut used = 0usize;
+
+    loop {
+        let slot = list.wrapping_add((count as u32).wrapping_mul(4));
+        let pointer = usercopy::read_u32(slot)
+            .ok_or(-crate::errno::EFAULT)?;
+
+        if pointer == 0 {
+            break;
+        }
+
+        if count >= EXEC_MAX_LIST {
+            return Err(-crate::errno::E2BIG);
+        }
+
+        let start = used;
+        let mut length = 0usize;
+
+        loop {
+            if length >= EXEC_STRING_MAX || used >= buffer.len() {
+                return Err(-crate::errno::E2BIG);
+            }
+
+            let address = pointer
+                .checked_add(length as u32)
+                .ok_or(-crate::errno::EFAULT)?;
+
+            if !usercopy::access(address, 1, false) {
+                return Err(-crate::errno::EFAULT);
+            }
+
+            let byte = unsafe { *(address as *const u8) };
+
+            if byte == 0 {
+                break;
+            }
+
+            buffer[used] = byte;
+            used += 1;
+            length += 1;
+        }
+
+        offsets[count] = start as u32;
+        lengths[count] = length as u32;
+        count += 1;
+    }
+
+    Ok(count)
+}
+
+/// Реализация `execve` (номер 11).
+///
+/// Заменяет образ текущего процесса, сохраняя PID, родителя и стек
+/// ring 0. Старое адресное пространство освобождается только после
+/// успешной загрузки нового.
+pub fn execve_user(path: &[u8], argv_pointer: u32, envp_pointer: u32) -> i32 {
+    if path.is_empty() {
+        return -crate::errno::ENOENT;
+    }
+
+    let mut resolved_path = [0u8; 512];
+    let Some(path_length) =
+        crate::shell::resolve_program(path, &mut resolved_path)
+    else {
+        return -crate::errno::ENOENT;
+    };
+
+    let mut resolved = [0u8; 512];
+    let Ok(location) = crate::shell::parse_file_location(
+        &resolved_path[..path_length],
+        &mut resolved,
+    ) else {
+        return -crate::errno::ENOENT;
+    };
+
+    if fs::file_size(&location).is_err() {
+        return -crate::errno::ENOENT;
+    }
+
+    let pid = crate::process::current_pid();
+    let old_space = crate::process::space_of(pid);
+
+    if old_space < 0 {
+        return -crate::errno::EINVAL;
+    }
+
+    // Аргументы читаются из старого пространства до переключения `CR3`.
+    let mut argv_buffer = [0u8; EXEC_LIST_BYTES];
+    let mut argv_offsets = [0u32; EXEC_MAX_LIST];
+    let mut argv_lengths = [0u32; EXEC_MAX_LIST];
+    let argv_count = match read_user_string_list(
+        argv_pointer,
+        &mut argv_buffer,
+        &mut argv_offsets,
+        &mut argv_lengths,
+    ) {
+        Ok(count) => count,
+        Err(error) => return error,
+    };
+
+    let mut envp_buffer = [0u8; EXEC_LIST_BYTES];
+    let mut envp_offsets = [0u32; EXEC_MAX_LIST];
+    let mut envp_lengths = [0u32; EXEC_MAX_LIST];
+    let envp_count = match read_user_string_list(
+        envp_pointer,
+        &mut envp_buffer,
+        &mut envp_offsets,
+        &mut envp_lengths,
+    ) {
+        Ok(count) => count,
+        Err(error) => return error,
+    };
+
+    let mut argv_slices: [&[u8]; EXEC_MAX_LIST] = [&[]; EXEC_MAX_LIST];
+    for index in 0..argv_count {
+        let start = argv_offsets[index] as usize;
+        let end = start + argv_lengths[index] as usize;
+        argv_slices[index] = &argv_buffer[start..end];
+    }
+
+    let mut envp_slices: [&[u8]; EXEC_MAX_LIST] = [&[]; EXEC_MAX_LIST];
+    for index in 0..envp_count {
+        let start = envp_offsets[index] as usize;
+        let end = start + envp_lengths[index] as usize;
+        envp_slices[index] = &envp_buffer[start..end];
+    }
+
+    let mark = arena::mark();
+    let image = match load_image(
+        &location,
+        &argv_slices[..argv_count],
+        &envp_slices[..envp_count],
+        true,
+    ) {
+        Ok(image) => image,
+        Err(error) => {
+            arena::release(mark);
+
+            // На ошибке загрузчик уже вернул прежнее пространство, но
+            // подстрахуемся явно.
+            if old_space >= 0 {
+                paging::activate_space(old_space as usize);
+            }
+
+            return error.errno;
+        }
+    };
+    arena::release(mark);
+
+    crate::process::set_space(pid, image.space as i32);
+    crate::process::set_entry(pid, image.entry, image.user_stack);
+    crate::process::set_heap_state(pid, HEAP_VADDR, HEAP_VADDR + PAGE_SIZE);
+
+    // Новое пространство занимает место старого: при выходе оно должно
+    // вернуть тот же каталог, что вернуло бы старое.
+    paging::inherit_previous(image.space, old_space as usize);
+
+    // Старое пространство больше не нужно; активным остаётся новое.
+    release_address_space(old_space as usize);
+
+    unsafe {
+        RUNNING = true;
+
+        if USER_MODE {
+            // Сохранённый контекст синхронного процесса уже лежит на его
+            // стеке ring 0 с момента первого входа в user mode. Повторно
+            // сохранять его здесь нельзя: выход вернулся бы в этот вызов,
+            // а не в `run_loaded`. Планируемому процессу сохранение тоже
+            // не нужно — он выходит через планировщик.
+            elf_enter_user_async(image.entry, image.user_stack);
+        } else {
+            elf_enter(image.entry, image.user_stack);
+        }
+    }
+
+    loop {
+        unsafe {
+            core::arch::asm!("cli", "hlt", options(nomem, nostack));
+        }
+    }
 }
 
 struct Header {
@@ -1309,23 +1599,67 @@ fn program_header_vaddr(data: &[u8], header: &Header) -> Option<u32> {
 ///
 /// `auxv` нужен статическим glibc-программам: по `AT_PHDR`/`AT_PHNUM`
 /// они находят `PT_TLS` и настраивают блок TLS.
+/// Копирует строку в верхнюю часть user-стека (вниз от `cursor`) и
+/// возвращает её адрес. Строка всегда завершается NUL.
+fn push_stack_string(cursor: &mut u32, bytes: &[u8]) -> u32 {
+    let length = bytes.len().min(EXEC_STRING_MAX - 1);
+    *cursor = (*cursor).wrapping_sub(length as u32 + 1);
+    let address = *cursor;
+
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            bytes.as_ptr(),
+            address as *mut u8,
+            length,
+        );
+        (address as *mut u8).add(length).write_volatile(0);
+    }
+
+    address
+}
+
+/// Строит начальный стек программы по ELF ABI:
+/// `argc`, `argv`, `envp`, затем вспомогательный вектор `auxv`.
+///
+/// `auxv` нужен статическим glibc-программам: по `AT_PHDR`/`AT_PHNUM`
+/// они находят `PT_TLS` и настраивают блок TLS.
 fn build_stack(
     path: &[u8],
     header: &Header,
     data: &[u8],
     base: u32,
-    args: &[u8],
+    argv: &[&[u8]],
+    envp: &[&[u8]],
 ) -> u32 {
     let top = (base + PROGRAM_STACK_SIZE as u32) & !0xF;
+    let random_pointer = top - 32;
+    let mut cursor = random_pointer;
 
-    // Строки и случайные байты размещаем в верхней части стека.
-    let name_pointer = top - 1024;
-    let name_length = path.len().min(1000);
-    let args_pointer = top - 4096;
-    let max_args = 64;
+    // Строки растут вниз от верхней части стека; ниже них будет кадр
+    // argc/argv/envp/auxv.
+    let name_pointer = push_stack_string(&mut cursor, path);
+
     let mut arg_pointers = [0u32; 64];
     let mut arg_count = 0usize;
-    let random_pointer = top - 32;
+
+    if argv.is_empty() {
+        // execve(NULL) и запуск без аргументов: argv[0] — имя файла.
+        arg_pointers[0] = name_pointer;
+        arg_count = 1;
+    } else {
+        for argument in argv.iter().take(64) {
+            arg_pointers[arg_count] = push_stack_string(&mut cursor, argument);
+            arg_count += 1;
+        }
+    }
+
+    let mut env_pointers = [0u32; 64];
+    let mut env_count = 0usize;
+
+    for variable in envp.iter().take(64) {
+        env_pointers[env_count] = push_stack_string(&mut cursor, variable);
+        env_count += 1;
+    }
 
     let phdr = program_header_vaddr(data, header).unwrap_or(0);
 
@@ -1347,45 +1681,6 @@ fn build_stack(
     ];
 
     unsafe {
-        core::ptr::copy_nonoverlapping(
-            path.as_ptr(),
-            name_pointer as *mut u8,
-            name_length,
-        );
-        (name_pointer as *mut u8).add(name_length).write_volatile(0);
-
-        {
-            let mut source = 0usize;
-            let mut cursor = args_pointer;
-
-            while source < args.len() && arg_count < max_args {
-                while source < args.len()
-                    && (args[source] == b' ' || args[source] == b'\t')
-                {
-                    source += 1;
-                }
-
-                if source >= args.len() {
-                    break;
-                }
-
-                arg_pointers[arg_count] = cursor;
-                arg_count += 1;
-
-                while source < args.len()
-                    && args[source] != b' '
-                    && args[source] != b'\t'
-                {
-                    (cursor as *mut u8).write_volatile(args[source]);
-                    cursor += 1;
-                    source += 1;
-                }
-
-                (cursor as *mut u8).write_volatile(0);
-                cursor += 1;
-            }
-        }
-
         // AT_RANDOM: 16 байт для stack guard glibc. Криптостойкость
         // здесь не требуется, главное — ненулевые значения.
         for index in 0..16u32 {
@@ -1394,39 +1689,40 @@ fn build_stack(
             );
         }
 
-        // argc + argv[...] + NULL + envp NULL + auxv + AT_NULL.
-        let argc = 1 + arg_count;
-        let words = 1 + (argc + 1) + 1 + auxv.len() * 2 + 2;
-        let strings_min = if arg_count > 0 { args_pointer } else { name_pointer };
-        let frame = ((strings_min - (words as u32 * 4)) & !0xF) - 16;
-        let mut cursor = frame as *mut u32;
+        // argc + argv[...] + NULL + envp[...] + NULL + auxv + AT_NULL.
+        let words = 1 + (arg_count + 1) + (env_count + 1) + auxv.len() * 2 + 2;
+        let frame = ((cursor - (words as u32 * 4)) & !0xF) - 16;
+        let mut output = frame as *mut u32;
 
-        cursor.write_volatile(argc as u32);
-        cursor = cursor.add(1);
-        cursor.write_volatile(name_pointer);
-        cursor = cursor.add(1);
+        output.write_volatile(arg_count as u32);
+        output = output.add(1);
 
         for index in 0..arg_count {
-            cursor.write_volatile(arg_pointers[index]);
-            cursor = cursor.add(1);
+            output.write_volatile(arg_pointers[index]);
+            output = output.add(1);
         }
 
-        // Конец argv и пустой envp.
-        cursor.write_volatile(0);
-        cursor = cursor.add(1);
-        cursor.write_volatile(0);
-        cursor = cursor.add(1);
+        output.write_volatile(0);
+        output = output.add(1);
+
+        for index in 0..env_count {
+            output.write_volatile(env_pointers[index]);
+            output = output.add(1);
+        }
+
+        output.write_volatile(0);
+        output = output.add(1);
 
         for (kind, value) in auxv {
-            cursor.write_volatile(kind);
-            cursor = cursor.add(1);
-            cursor.write_volatile(value);
-            cursor = cursor.add(1);
+            output.write_volatile(kind);
+            output = output.add(1);
+            output.write_volatile(value);
+            output = output.add(1);
         }
 
-        cursor.write_volatile(AT_NULL);
-        cursor = cursor.add(1);
-        cursor.write_volatile(0);
+        output.write_volatile(AT_NULL);
+        output = output.add(1);
+        output.write_volatile(0);
 
         frame
     }
