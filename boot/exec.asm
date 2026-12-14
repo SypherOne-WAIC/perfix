@@ -13,7 +13,9 @@ section .text
 
 global elf_enter
 global elf_enter_user
+global elf_enter_user_async
 global elf_restore_kernel
+global context_switch
 
 ; void elf_enter(u32 entry, u32 stack_top)
 elf_enter:
@@ -121,6 +123,54 @@ elf_restore_kernel:
     pop ebx
     pop ebp
     ret
+
+; void context_switch(u32 *old_esp, u32 new_esp)
+;
+; Сохраняет калибр-регистры и ESP текущего процесса в *old_esp, затем
+; переключается на стек new_esp и восстанавливает регистры нового
+; процесса. Адрес возврата уже лежит на его стеке.
+context_switch:
+    mov eax, [esp + 4]
+    mov ecx, [esp + 8]
+
+    push ebp
+    push ebx
+    push esi
+    push edi
+
+    mov [eax], esp
+    mov esp, ecx
+
+    pop edi
+    pop esi
+    pop ebx
+    pop ebp
+    ret
+
+; void elf_enter_user_async(u32 entry, u32 stack_top)
+;
+; Вход в ring 3 для процесса, управляемого планировщиком: в отличие от
+; elf_enter_user не сохраняет контекст ядра, потому что выход из такой
+; программы происходит через планировщик, а не возвратом в run_loaded.
+elf_enter_user_async:
+    mov eax, [esp + 4]
+    mov ecx, [esp + 8]
+
+    mov esp, ecx
+
+    mov dx, 0x23
+    mov ds, dx
+    mov es, dx
+    mov fs, dx
+    mov gs, dx
+    cld
+
+    push dword 0x23
+    push ecx
+    push dword 0x2
+    push dword 0x1B
+    push eax
+    iret
 
 section .bss
 align 4

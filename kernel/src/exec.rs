@@ -95,15 +95,14 @@ static mut SPACE_FRAMES: [[u32; MAX_SPACE_FRAMES]; paging::MAX_ADDRESS_SPACES] =
     [[0; MAX_SPACE_FRAMES]; paging::MAX_ADDRESS_SPACES];
 static mut SPACE_FRAME_COUNT: [usize; paging::MAX_ADDRESS_SPACES] =
     [0; paging::MAX_ADDRESS_SPACES];
-static mut PROGRAM_BREAK: u32 = 0;
-/// До какого адреса куча уже отображена и обнулена.
-static mut HEAP_MAPPED_END: u32 = 0;
 
 unsafe extern "C" {
     /// Переключает стек и передаёт управление точке входа программы.
     fn elf_enter(entry: u32, stack_top: u32);
     /// Переходит в ring 3 через `iret` и передаёт управление программе.
     fn elf_enter_user(entry: u32, stack_top: u32);
+    /// Вход в ring 3 для планируемого процесса (без сохранения контекста).
+    fn elf_enter_user_async(entry: u32, stack_top: u32);
     /// Восстанавливает стек ядра и возвращает управление в [`run`].
     fn elf_restore_kernel() -> !;
 }
@@ -132,6 +131,12 @@ pub fn handle_exception(vector: u32, error: u32, eip: u32) -> ! {
     emit(b"\n");
 
     crate::process::exit_current(128 + vector as i32);
+
+    if crate::process::current_style() == crate::process::Style::Scheduled {
+        release_scheduled_space();
+        crate::process::finish_current();
+    }
+
     unsafe { elf_restore_kernel() }
 }
 
@@ -143,6 +148,12 @@ pub fn exit_program(code: u32) -> ! {
         LAST_EXIT_CODE = code as i32;
     }
     crate::process::exit_current(code as i32);
+
+    if crate::process::current_style() == crate::process::Style::Scheduled {
+        release_scheduled_space();
+        crate::process::finish_current();
+    }
+
     unsafe { elf_restore_kernel() }
 }
 
@@ -379,54 +390,124 @@ pub fn spawn(path: &[u8], exit_out: *mut i32) -> i32 {
     0
 }
 
+/// Результат загрузки ELF: процесс уже создан, но ещё не запущен.
+struct LoadedProgram {
+    pid: u32,
+    space: usize,
+    kernel_stack: u32,
+    entry: u32,
+    user_stack: u32,
+}
+
+/// Ошибка загрузки с errno для системного вызова.
+struct LoadError {
+    message: &'static [u8],
+    errno: i32,
+}
+
+fn bad_program(message: &'static [u8]) -> LoadError {
+    LoadError { message, errno: -8 } // ENOEXEC
+}
+
+fn out_of_memory() -> LoadError {
+    LoadError {
+        message: b"not enough memory to load program",
+        errno: -12, // ENOMEM
+    }
+}
+
 fn run_loaded(
     location: &FileLocation,
     start_row: usize,
     args: &[u8],
     nested: bool,
 ) -> usize {
-    let size = match fs::file_size(location) {
-        Ok(size) => size,
-        Err(error) => return fail(start_row, error.message()),
+    let loaded = match load_program(
+        location,
+        args,
+        nested,
+        crate::process::Style::Sync,
+    ) {
+        Ok(loaded) => loaded,
+        Err(error) => return fail(start_row, error.message),
     };
+
+    let parent_pid = crate::process::current_pid();
+    let previous_esp0 = crate::gdt::set_kernel_stack(loaded.kernel_stack);
+    crate::process::set_current(loaded.pid);
+
+    unsafe {
+        RUNNING = true;
+        SPAWN_ENTERED = true;
+
+        if USER_MODE {
+            elf_enter_user(loaded.entry, loaded.user_stack);
+        } else {
+            elf_enter(loaded.entry, loaded.user_stack);
+        }
+
+        RUNNING = false;
+    }
+
+    crate::process::set_current(parent_pid);
+    crate::gdt::set_kernel_stack(previous_esp0);
+    crate::gdt::release_kernel_stack(loaded.kernel_stack);
+
+    // Верхнеуровневый запуск не ждёт через `wait4` — забираем запись сами.
+    // При вложенном `spawn` зомби забирает вызвавший родитель.
+    if !nested {
+        crate::process::reap(loaded.pid);
+    }
+
+    // Возврат к предыдущему адресному пространству (ядру или родителю).
+    release_address_space(loaded.space);
+
+    if !nested && unsafe { OUT_COL } > 0 {
+        advance_line();
+    }
+
+    unsafe { OUT_ROW }
+}
+
+/// Загружает ELF в отдельное адресное пространство и создаёт процесс.
+///
+/// Адресное пространство ребёнка остаётся активным при успехе: так
+/// синхронный запуск сразу входит в программу. Асинхронный запуск сам
+/// возвращает `CR3` родителя.
+fn load_program(
+    location: &FileLocation,
+    args: &[u8],
+    nested: bool,
+    style: crate::process::Style,
+) -> Result<LoadedProgram, LoadError> {
+    let size = fs::file_size(location)
+        .map_err(|error| bad_program(error.message()))?;
 
     if size as usize > ELF_BUFFER_SIZE {
-        return fail(start_row, b"ELF file is too large (max 4 MiB)");
+        return Err(bad_program(b"ELF file is too large (max 4 MiB)"));
     }
 
-    let buffer = match arena::allocate(size as usize, 16) {
-        Some(buffer) => buffer,
-        None => return fail(start_row, b"not enough memory to load program"),
-    };
+    let buffer = arena::allocate(size as usize, 16)
+        .ok_or_else(out_of_memory)?;
 
-    let file_size = match fs::read_file(location, &mut buffer[..size as usize]) {
-        Ok(size) => size,
-        Err(error) => return fail(start_row, error.message()),
-    };
+    let file_size = fs::read_file(location, &mut buffer[..size as usize])
+        .map_err(|error| bad_program(error.message()))?;
 
     let data = &buffer[..file_size];
-    let header = match parse_header(data) {
-        Ok(header) => header,
-        Err(message) => return fail(start_row, message),
-    };
-
-    if let Err(message) = validate_segments(data, &header) {
-        return fail(start_row, message);
-    }
+    let header = parse_header(data).map_err(bad_program)?;
+    validate_segments(data, &header).map_err(bad_program)?;
 
     let stack_base = if USER_MODE {
         USER_STACK_BASE
     } else {
         match arena::allocate(PROGRAM_STACK_SIZE, 16) {
             Some(stack) => stack.as_mut_ptr() as u32,
-            None => return fail(start_row, b"not enough memory to load program"),
+            None => return Err(out_of_memory()),
         }
     };
 
     // Вложенный запуск не должен сбрасывать аллокатор кадров к верху
-    // RAM: иначе дочерний ELF получит те же кадры, что и родитель, и
-    // затрёт его код/данные. Кадры продолжают расти вниз от текущего
-    // положения, а нижняя граница поднимается до конца арены.
+    // RAM: иначе дочерний ELF получит те же кадры, что и родитель.
     if nested {
         let floor = arena::next();
 
@@ -436,90 +517,137 @@ fn run_loaded(
             }
         }
     } else if !prepare_frames() {
-        return fail(start_row, b"not enough memory to load program");
+        return Err(out_of_memory());
     }
 
-    // Программа получает собственный каталог страниц: каталог ядра
-    // остаётся нетронутым, а вложенный запуск больше не перезаписывает
-    // отображение родителя.
-    let space = match paging::create_address_space() {
-        Some(space) => space,
-        None => return fail(start_row, b"no free address space"),
-    };
+    let space = paging::create_address_space()
+        .ok_or_else(out_of_memory)?;
 
     if let Err(message) = load_segments(data, &header) {
         release_address_space(space);
-        return fail(start_row, message);
+        return Err(bad_program(message));
     }
 
     if let Err(message) = map_heap() {
         release_address_space(space);
-        return fail(start_row, message);
+        return Err(bad_program(message));
     }
 
     if USER_MODE {
         if let Err(message) = map_user_stack() {
             release_address_space(space);
-            return fail(start_row, message);
+            return Err(bad_program(message));
         }
     }
 
-    let stack = build_stack(location.path(), &header, data, stack_base, args);
+    let user_stack = build_stack(location.path(), &header, data, stack_base, args);
 
-    // Вложенный запуск идёт внутри системного вызова родителя: у каждой
-    // программы должен быть свой стек ring 0, иначе дочерний `int 0x80`
-    // перезапишет кадр возврата родителя на вершине TSS-стека.
     let kernel_stack = match crate::gdt::allocate_kernel_stack() {
         Some(top) => top,
         None => {
             release_address_space(space);
-            return fail(start_row, b"no free kernel stack");
+            return Err(out_of_memory());
         }
     };
-    let parent_pid = crate::process::current_pid();
-    let child_pid = match crate::process::create(parent_pid) {
+
+    let pid = match crate::process::create(crate::process::current_pid(), style) {
         Some(pid) => pid,
         None => {
             crate::gdt::release_kernel_stack(kernel_stack);
             release_address_space(space);
-            return fail(start_row, b"no free process slot");
+            return Err(out_of_memory());
         }
     };
 
-    let previous_esp0 = crate::gdt::set_kernel_stack(kernel_stack);
-    crate::process::set_current(child_pid);
+    crate::process::set_space(pid, space as i32);
+    crate::process::set_stack(pid, kernel_stack);
+    crate::process::set_entry(pid, header.entry, user_stack);
+    crate::process::set_heap_state(pid, HEAP_VADDR, HEAP_VADDR + PAGE_SIZE);
+
+    if style == crate::process::Style::Scheduled
+        && !crate::process::prepare_scheduled(pid)
+    {
+        crate::process::reap(pid);
+        crate::gdt::release_kernel_stack(kernel_stack);
+        release_address_space(space);
+        return Err(out_of_memory());
+    }
+
+    Ok(LoadedProgram {
+        pid,
+        space,
+        kernel_stack,
+        entry: header.entry,
+        user_stack,
+    })
+}
+
+/// Вход в ring 3 для планируемого процесса, запущенного планировщиком.
+pub fn enter_scheduled_current() -> ! {
+    let (entry, user_stack) = crate::process::current_entry_and_stack();
 
     unsafe {
         RUNNING = true;
-        SPAWN_ENTERED = true;
 
         if USER_MODE {
-            elf_enter_user(header.entry, stack);
+            elf_enter_user_async(entry, user_stack);
         } else {
-            elf_enter(header.entry, stack);
+            elf_enter(entry, user_stack);
+            RUNNING = false;
         }
-
-        RUNNING = false;
     }
 
-    crate::process::set_current(parent_pid);
-    crate::gdt::set_kernel_stack(previous_esp0);
-    crate::gdt::release_kernel_stack(kernel_stack);
+    loop {
+        unsafe {
+            core::arch::asm!("cli", "hlt", options(nomem, nostack));
+        }
+    }
+}
 
-    // Верхнеуровневый запуск не ждёт через `wait4` — забираем запись сами.
-    // При вложенном `spawn` зомби забирает вызвавший родитель.
-    if !nested {
-        crate::process::reap(child_pid);
+/// Запускает ELF асинхронно: возвращает PID, не дожидаясь завершения.
+pub fn spawn_async(path: &[u8]) -> i32 {
+    if path.is_empty() {
+        return -2;
     }
 
-    // Возврат к предыдущему адресному пространству (ядру или родителю).
-    release_address_space(space);
+    let mut resolved_path = [0u8; 512];
+    let Some(path_length) = crate::shell::resolve_program(path, &mut resolved_path) else {
+        return -2;
+    };
 
-    if !nested && unsafe { OUT_COL } > 0 {
-        advance_line();
+    let mut resolved = [0u8; 512];
+    let Ok(location) = crate::shell::parse_file_location(
+        &resolved_path[..path_length],
+        &mut resolved,
+    ) else {
+        return -2;
+    };
+
+    if fs::file_size(&location).is_err() {
+        return -2;
     }
 
-    unsafe { OUT_ROW }
+    let parent_space = crate::process::space_of(crate::process::current_pid());
+    let mark = arena::mark();
+    let result = load_program(
+        &location,
+        b"",
+        true,
+        crate::process::Style::Scheduled,
+    );
+    arena::release(mark);
+
+    // Загрузка шла в адресном пространстве ребёнка.
+    if parent_space >= 0 {
+        paging::activate_space(parent_space as usize);
+    } else {
+        paging::activate_kernel_space();
+    }
+
+    match result {
+        Ok(loaded) => loaded.pid as i32,
+        Err(error) => error.errno,
+    }
 }
 
 struct Header {
@@ -830,6 +958,16 @@ fn release_address_space(space: usize) {
     paging::destroy_address_space(space);
 }
 
+/// Освобождает адресное пространство завершившегося планируемого процесса.
+fn release_scheduled_space() {
+    let pid = crate::process::current_pid();
+    let space = crate::process::take_space(pid);
+
+    if space >= 0 {
+        release_address_space(space as usize);
+    }
+}
+
 fn load_segments(
     data: &[u8],
     header: &Header,
@@ -951,18 +1089,7 @@ fn map_user_stack() -> Result<(), &'static [u8]> {
 /// мере роста `brk`. Так glibc-программа на машине с 16 МиБ RAM не
 /// требует 8 МиБ физической памяти ещё до запуска.
 fn map_heap() -> Result<(), &'static [u8]> {
-    unsafe {
-        PROGRAM_BREAK = HEAP_VADDR;
-        HEAP_MAPPED_END = HEAP_VADDR;
-    }
-
-    map_heap_page(HEAP_VADDR)?;
-
-    unsafe {
-        HEAP_MAPPED_END = HEAP_VADDR + PAGE_SIZE;
-    }
-
-    Ok(())
+    map_heap_page(HEAP_VADDR)
 }
 
 /// Отображает одну страницу кучи на новый кадр и обнуляет её.
@@ -1016,34 +1143,32 @@ pub fn write_timeval(seconds: u32, micros: u32) -> i32 {
 /// не освобождает страницы — они будут переиспользованы при следующем
 /// запуске, потому что кадры выделяются заново.
 pub fn set_break(address: u32) -> u32 {
-    unsafe {
-        let current = PROGRAM_BREAK;
+    let (current, mapped_end) = crate::process::current_heap_state();
 
-        if address == 0 {
-            return current;
-        }
-
-        if address < HEAP_VADDR || address > HEAP_VADDR + HEAP_SIZE {
-            return current;
-        }
-
-        if address > current {
-            let end = (address + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
-            let mut page = HEAP_MAPPED_END;
-
-            while page < end {
-                if map_heap_page(page).is_err() {
-                    return current;
-                }
-
-                HEAP_MAPPED_END = page + PAGE_SIZE;
-                page += PAGE_SIZE;
-            }
-        }
-
-        PROGRAM_BREAK = address;
-        address
+    if address == 0 {
+        return current;
     }
+
+    if address < HEAP_VADDR || address > HEAP_VADDR + HEAP_SIZE {
+        return current;
+    }
+
+    if address > current {
+        let end = (address + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+        let mut page = mapped_end;
+
+        while page < end {
+            if map_heap_page(page).is_err() {
+                return current;
+            }
+
+            crate::process::set_current_heap_mapped(page + PAGE_SIZE);
+            page += PAGE_SIZE;
+        }
+    }
+
+    crate::process::set_current_break(address);
+    address
 }
 
 /// Тег вспомогательного вектора (`auxv`) для начального стека.

@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 SypherOne WAIC
 
-//! Таблица процессов.
+//! Таблица процессов и кооперативный планировщик.
 //!
-//! Пока программы выполняются синхронно, таблица хранит идентичность и
-//! код возврата, а не контексты для переключения. Она — основа для
-//! будущих `fork`/`wait4`: когда появятся планировщик и отдельные
-//! контексты, сюда добавятся сохранённые регистры и адресное
-//! пространство.
+//! PID 1 закреплён за ядром и встроенной оболочкой. Программы бывают
+//! двух видов:
 //!
-//! PID 1 закреплён за ядром и встроенной оболочкой. Каждая запущенная
-//! программа получает следующий свободный PID.
+//! * синхронные (`Sync`) — запускаются из оболочки или через `spawn` и
+//!   выполняются до завершения, как раньше;
+//! * планируемые (`Scheduled`) — создаются асинхронным запуском, имеют
+//!   собственный контекст ядра и переключаются только в системных вызовах
+//!   (блокирующий `wait4`, `sched_yield`, завершение).
+//!
+//! Аппаратных прерываний в ring 3 пока нет, поэтому планировщик
+//! кооперативный: процесс отдаёт процессор только сам.
 
 use crate::errno;
 
@@ -26,8 +29,17 @@ pub const ANY_PID: i32 = -1;
 #[derive(Clone, Copy, PartialEq)]
 pub enum State {
     Free,
+    Ready,
     Running,
+    Blocked,
     Zombie,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Style {
+    Kernel,
+    Sync,
+    Scheduled,
 }
 
 #[derive(Clone, Copy)]
@@ -35,30 +47,58 @@ pub struct Process {
     pub pid: u32,
     pub parent: u32,
     pub state: State,
+    pub style: Style,
     pub exit_code: i32,
+    /// Вершина стека ring 0 (для TSS `esp0`).
+    pub stack_top: u32,
+    /// Сохранённый ESP контекста переключения.
+    pub kernel_esp: u32,
+    /// Индекс адресного пространства или -1, если его ещё нет.
+    pub space: i32,
+    /// Точка входа ELF для первого запуска планируемого процесса.
+    pub entry: u32,
+    /// Вершина user-стека для первого запуска.
+    pub user_stack: u32,
+    /// Текущая граница `brk` и до какого адреса куча уже отображена.
+    pub program_break: u32,
+    pub heap_mapped_end: u32,
 }
 
-const FREE: Process = Process {
+const EMPTY: Process = Process {
     pid: 0,
     parent: 0,
     state: State::Free,
+    style: Style::Kernel,
     exit_code: 0,
+    stack_top: 0,
+    kernel_esp: 0,
+    space: -1,
+    entry: 0,
+    user_stack: 0,
+    program_break: 0,
+    heap_mapped_end: 0,
 };
 
-static mut TABLE: [Process; MAX_PROCESSES] = [FREE; MAX_PROCESSES];
+static mut TABLE: [Process; MAX_PROCESSES] = [EMPTY; MAX_PROCESSES];
 static mut NEXT_PID: u32 = KERNEL_PID + 1;
 static mut CURRENT: u32 = 0;
+static mut KERNEL_ESP_SCRATCH: u32 = 0;
+
+unsafe extern "C" {
+    /// Сохраняет контекст и переключается на другой стек ядра.
+    fn context_switch(old_esp: *mut u32, new_esp: u32);
+}
 
 fn slot(index: usize) -> *mut Process {
-    unsafe {
-        (core::ptr::addr_of_mut!(TABLE) as *mut Process).add(index)
-    }
+    unsafe { (core::ptr::addr_of_mut!(TABLE) as *mut Process).add(index) }
 }
 
 fn find(pid: u32) -> Option<usize> {
     unsafe {
         for index in 0..MAX_PROCESSES {
-            if (*slot(index)).pid == pid && (*slot(index)).state != State::Free {
+            let entry = slot(index);
+
+            if (*entry).pid == pid && (*entry).state != State::Free {
                 return Some(index);
             }
         }
@@ -74,7 +114,15 @@ pub fn init() {
             pid: KERNEL_PID,
             parent: 0,
             state: State::Running,
+            style: Style::Kernel,
             exit_code: 0,
+            stack_top: 0,
+            kernel_esp: 0,
+            space: -1,
+            entry: 0,
+            user_stack: 0,
+            program_break: 0,
+            heap_mapped_end: 0,
         };
 
         NEXT_PID = KERNEL_PID + 1;
@@ -97,6 +145,16 @@ pub fn current_parent() -> u32 {
     }
 }
 
+/// Стиль текущего процесса.
+pub fn current_style() -> Style {
+    unsafe {
+        match find(CURRENT) {
+            Some(index) => (*slot(index)).style,
+            None => Style::Kernel,
+        }
+    }
+}
+
 /// Делает процесс текущим.
 pub fn set_current(pid: u32) {
     unsafe {
@@ -105,7 +163,10 @@ pub fn set_current(pid: u32) {
 }
 
 /// Выделяет процесс с указанным родителем.
-pub fn create(parent: u32) -> Option<u32> {
+///
+/// Планируемый процесс создаётся готовым (`Ready`), синхронный — сразу
+/// текущим (`Running`), потому что его запускает тот же вызов.
+pub fn create(parent: u32, style: Style) -> Option<u32> {
     unsafe {
         for index in 0..MAX_PROCESSES {
             let entry = slot(index);
@@ -125,14 +186,185 @@ pub fn create(parent: u32) -> Option<u32> {
             *entry = Process {
                 pid,
                 parent,
-                state: State::Running,
+                state: if style == Style::Scheduled {
+                    State::Ready
+                } else {
+                    State::Running
+                },
+                style,
                 exit_code: 0,
+                stack_top: 0,
+                kernel_esp: 0,
+                space: -1,
+                entry: 0,
+                user_stack: 0,
+                program_break: 0,
+                heap_mapped_end: 0,
             };
 
             return Some(pid);
         }
 
         None
+    }
+}
+
+pub fn set_stack(pid: u32, top: u32) {
+    unsafe {
+        if let Some(index) = find(pid) {
+            (*slot(index)).stack_top = top;
+        }
+    }
+}
+
+pub fn set_space(pid: u32, space: i32) {
+    unsafe {
+        if let Some(index) = find(pid) {
+            (*slot(index)).space = space;
+        }
+    }
+}
+
+pub fn take_space(pid: u32) -> i32 {
+    unsafe {
+        match find(pid) {
+            Some(index) => {
+                let entry = slot(index);
+                let space = (*entry).space;
+                (*entry).space = -1;
+                space
+            }
+            None => -1,
+        }
+    }
+}
+
+/// Возвращает индекс адресного пространства процесса или -1.
+pub fn space_of(pid: u32) -> i32 {
+    unsafe {
+        match find(pid) {
+            Some(index) => (*slot(index)).space,
+            None => -1,
+        }
+    }
+}
+
+/// Запоминает точку входа и вершину user-стека.
+pub fn set_entry(pid: u32, entry: u32, user_stack: u32) {
+    unsafe {
+        if let Some(index) = find(pid) {
+            let process = slot(index);
+            (*process).entry = entry;
+            (*process).user_stack = user_stack;
+        }
+    }
+}
+
+/// Точка входа и user-стек текущего процесса.
+pub fn current_entry_and_stack() -> (u32, u32) {
+    unsafe {
+        match find(CURRENT) {
+            Some(index) => {
+                let process = slot(index);
+                ((*process).entry, (*process).user_stack)
+            }
+            None => (0, 0),
+        }
+    }
+}
+
+/// Начальное состояние кучи после загрузки ELF.
+pub fn set_heap_state(pid: u32, program_break: u32, mapped_end: u32) {
+    unsafe {
+        if let Some(index) = find(pid) {
+            let process = slot(index);
+            (*process).program_break = program_break;
+            (*process).heap_mapped_end = mapped_end;
+        }
+    }
+}
+
+pub fn current_heap_state() -> (u32, u32) {
+    unsafe {
+        match find(CURRENT) {
+            Some(index) => {
+                let process = slot(index);
+                ((*process).program_break, (*process).heap_mapped_end)
+            }
+            None => (0, 0),
+        }
+    }
+}
+
+pub fn set_current_break(program_break: u32) {
+    unsafe {
+        if let Some(index) = find(CURRENT) {
+            (*slot(index)).program_break = program_break;
+        }
+    }
+}
+
+pub fn set_current_heap_mapped(mapped_end: u32) {
+    unsafe {
+        if let Some(index) = find(CURRENT) {
+            (*slot(index)).heap_mapped_end = mapped_end;
+        }
+    }
+}
+
+extern "C" fn scheduled_entry() -> ! {
+    crate::exec::enter_scheduled_current();
+}
+
+/// Готовит стек переключения для первого запуска планируемого процесса.
+///
+/// [`context_switch`] снимает со стека четыре калибр-регистра и адрес
+/// возврата. Вместо возврата в прерванный вызов там лежит
+/// [`scheduled_entry`], который входит в ring 3.
+pub fn prepare_scheduled(pid: u32) -> bool {
+    unsafe {
+        let Some(index) = find(pid) else {
+            return false;
+        };
+
+        let process = slot(index);
+        let stack_top = (*process).stack_top;
+
+        if stack_top == 0 {
+            return false;
+        }
+
+        // Выравнивание как у обычного вызова: после `ret` ESP % 16 == 12.
+        let esp = stack_top - 24;
+        let frame = esp as *mut u32;
+        frame.add(0).write_volatile(0); // edi
+        frame.add(1).write_volatile(0); // esi
+        frame.add(2).write_volatile(0); // ebx
+        frame.add(3).write_volatile(0); // ebp
+        frame
+            .add(4)
+            .write_volatile(scheduled_entry as *const () as u32);
+
+        (*process).kernel_esp = esp;
+        (*process).state = State::Ready;
+        true
+    }
+}
+
+pub fn state_of(pid: u32) -> State {
+    unsafe {
+        match find(pid) {
+            Some(index) => (*slot(index)).state,
+            None => State::Free,
+        }
+    }
+}
+
+pub fn set_state(pid: u32, state: State) {
+    unsafe {
+        if let Some(index) = find(pid) {
+            (*slot(index)).state = state;
+        }
     }
 }
 
@@ -143,14 +375,40 @@ pub fn exit_current(code: i32) {
             let entry = slot(index);
             (*entry).state = State::Zombie;
             (*entry).exit_code = code;
+
+            let parent = (*entry).parent;
+
+            if let Some(parent_index) = find(parent) {
+                let parent_entry = slot(parent_index);
+
+                if (*parent_entry).state == State::Blocked {
+                    (*parent_entry).state = State::Ready;
+                }
+            }
         }
     }
 }
 
+/// Есть ли у процесса хотя бы один живой или зомби-ребёнок.
+fn has_children(parent: u32, target: i32) -> bool {
+    unsafe {
+        for index in 0..MAX_PROCESSES {
+            let entry = slot(index);
+
+            if (*entry).state == State::Free || (*entry).parent != parent {
+                continue;
+            }
+
+            if target == ANY_PID || (*entry).pid == target as u32 {
+                return true;
+            }
+        }
+
+        false
+    }
+}
+
 /// Забирает зомби-ребёнка и возвращает его PID и код возврата.
-///
-/// `target` — конкретный PID или [`ANY_PID`]. Возвращает `None`, если
-/// подходящего зомби нет.
 pub fn reap_child(parent: u32, target: i32) -> Option<(u32, i32)> {
     unsafe {
         for index in 0..MAX_PROCESSES {
@@ -166,8 +424,14 @@ pub fn reap_child(parent: u32, target: i32) -> Option<(u32, i32)> {
 
             let pid = (*entry).pid;
             let code = (*entry).exit_code;
-            *entry = FREE;
+            let style = (*entry).style;
+            let stack_top = (*entry).stack_top;
 
+            if style == Style::Scheduled && stack_top != 0 {
+                crate::gdt::release_kernel_stack(stack_top);
+            }
+
+            *entry = EMPTY;
             return Some((pid, code));
         }
 
@@ -179,25 +443,156 @@ pub fn reap_child(parent: u32, target: i32) -> Option<(u32, i32)> {
 pub fn reap(pid: u32) {
     unsafe {
         if let Some(index) = find(pid) {
-            *slot(index) = FREE;
+            *slot(index) = EMPTY;
         }
     }
 }
 
-/// `wait4`-подобная операция: забирает зомби-ребёнка текущего процесса.
-///
-/// `status` — адрес в user mode, куда записывается статус в кодировке
-/// Linux (`exit_code << 8`). Возвращает PID ребёнка или `-ECHILD`.
+/// Блокирует текущий процесс до повторного планирования.
+fn block_current() {
+    unsafe {
+        if let Some(index) = find(CURRENT) {
+            let entry = slot(index);
+
+            if (*entry).state == State::Running {
+                (*entry).state = State::Blocked;
+            }
+        }
+    }
+}
+
+/// Выбирает следующий готовый процесс по кругу после текущего.
+fn pick_ready(current: u32) -> Option<u32> {
+    unsafe {
+        let start = match find(current) {
+            Some(index) => index + 1,
+            None => 0,
+        };
+
+        for offset in 0..MAX_PROCESSES {
+            let index = (start + offset) % MAX_PROCESSES;
+            let entry = slot(index);
+
+            if (*entry).state == State::Ready {
+                return Some((*entry).pid);
+            }
+        }
+
+        None
+    }
+}
+
+fn switch_to(from: u32, to: u32) {
+    unsafe {
+        let to_index = match find(to) {
+            Some(index) => index,
+            None => return,
+        };
+
+        let to_entry = slot(to_index);
+        let to_esp = (*to_entry).kernel_esp;
+        let to_stack = (*to_entry).stack_top;
+        let to_space = (*to_entry).space;
+
+        set_state(to, State::Running);
+        set_current(to);
+        crate::gdt::set_kernel_stack(to_stack);
+
+        if to_space >= 0 {
+            crate::paging::activate_space(to_space as usize);
+        } else {
+            crate::paging::activate_kernel_space();
+        }
+
+        let old_slot = match find(from) {
+            Some(index) => {
+                let entry = slot(index);
+                core::ptr::addr_of_mut!((*entry).kernel_esp)
+            }
+            None => core::ptr::addr_of_mut!(KERNEL_ESP_SCRATCH),
+        };
+
+        context_switch(old_slot, to_esp);
+    }
+}
+
+fn idle() -> ! {
+    loop {
+        unsafe {
+            core::arch::asm!("sti", "hlt", options(nomem, nostack));
+        }
+    }
+}
+
+/// Кооперативное переключение на следующий готовый процесс.
+pub fn schedule() {
+    let current = current_pid();
+
+    let next = match pick_ready(current) {
+        Some(pid) => pid,
+        None => {
+            if state_of(current) == State::Running {
+                return;
+            }
+
+            idle();
+        }
+    };
+
+    if next == current {
+        set_state(current, State::Running);
+        return;
+    }
+
+    switch_to(current, next);
+}
+
+/// Отдаёт процессор другим готовым процессам.
+pub fn yield_now() {
+    let current = current_pid();
+
+    if state_of(current) == State::Running {
+        set_state(current, State::Ready);
+    }
+
+    schedule();
+}
+
+/// Завершает текущий планируемый процесс и больше в него не возвращается.
+pub fn finish_current() -> ! {
+    let current = current_pid();
+
+    if state_of(current) != State::Zombie {
+        exit_current(0);
+    }
+
+    let next = match pick_ready(current) {
+        Some(pid) => pid,
+        None => idle(),
+    };
+
+    switch_to(current, next);
+    idle()
+}
+
+/// `wait4`/`waitpid`: забирает зомби-ребёнка, при необходимости блокируясь.
 pub fn wait_child(target: i32, status: u32) -> i32 {
     let parent = current_pid();
 
-    let Some((pid, code)) = reap_child(parent, target) else {
-        return -errno::ECHILD;
-    };
+    loop {
+        if let Some((pid, code)) = reap_child(parent, target) {
+            if status != 0 && !crate::usercopy::write_u32(status, (code as u32) << 8) {
+                return -errno::EFAULT;
+            }
 
-    if status != 0 && !crate::usercopy::write_u32(status, (code as u32) << 8) {
-        return -errno::EFAULT;
+            return pid as i32;
+        }
+
+        if !has_children(parent, target) {
+            return -errno::ECHILD;
+        }
+
+        block_current();
+        schedule();
     }
-
-    pid as i32
 }
