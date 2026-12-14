@@ -233,7 +233,10 @@ pub fn destroy_address_space(index: usize) {
             return;
         }
 
-        if previous == NO_SPACE {
+        if previous == NO_SPACE
+            || previous >= MAX_ADDRESS_SPACES
+            || !ADDRESS_SPACE_USED[previous]
+        {
             activate_kernel_space();
         } else {
             ACTIVE_SPACE = previous;
@@ -317,6 +320,21 @@ pub fn clone_address_space(
         }
 
         Some(space)
+    }
+}
+
+/// Переносит ссылку на прежнее пространство со старого индекса на новый.
+///
+/// Нужен `execve`: новое пространство занимает место старого, и при его
+/// освобождении нужно вернуться туда же, куда вернулось бы старое.
+pub fn inherit_previous(space: usize, from: usize) {
+    unsafe {
+        if space < MAX_ADDRESS_SPACES
+            && from < MAX_ADDRESS_SPACES
+            && ADDRESS_SPACE_USED[space]
+        {
+            ADDRESS_SPACES[space].previous = ADDRESS_SPACES[from].previous;
+        }
     }
 }
 
