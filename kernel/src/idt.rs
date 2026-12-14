@@ -115,6 +115,27 @@ pub extern "C" fn syscall_handler(frame: *mut u32) {
         2 => {
             registers[7] = crate::exec::fork_user(frame) as u32;
         }
+        // chdir(path): меняет текущий каталог процесса.
+        12 => {
+            let mut path = [0u8; 512];
+            let result = match crate::usercopy::copy_c_string(
+                &mut path,
+                registers[4],
+            ) {
+                Some(length) if length > 0 => {
+                    crate::exec::chdir_user(&path[..length])
+                }
+                _ => -crate::errno::EFAULT,
+            };
+            registers[7] = result as u32;
+        }
+        // getcwd(buf, size): копирует абсолютный путь текущего каталога.
+        183 => {
+            registers[7] = crate::exec::getcwd_user(
+                registers[4],
+                registers[6],
+            ) as u32;
+        }
         // execve(path, argv, envp): заменяет образ текущего процесса.
         // При успехе не возвращается.
         11 => {

@@ -174,14 +174,22 @@ pub fn history_add(command: &[u8]) {
     }
 }
 
+#[cfg(not(target_arch = "x86"))]
 static mut CWD: [u8; PATH_MAX] = {
     let mut buffer = [0u8; PATH_MAX];
     buffer[0] = b'/';
     buffer
 };
+#[cfg(not(target_arch = "x86"))]
 static mut CWD_LEN: usize = 1;
 
-/// Текущий каталог оболочки в виде абсолютного пути.
+/// Текущий каталог активного процесса в виде абсолютного пути.
+#[cfg(target_arch = "x86")]
+fn cwd() -> &'static [u8] {
+    crate::process::current_cwd()
+}
+
+#[cfg(not(target_arch = "x86"))]
 fn cwd() -> &'static [u8] {
     unsafe { &CWD[..CWD_LEN] }
 }
@@ -191,9 +199,17 @@ fn set_cwd(path: &[u8]) {
         return;
     }
 
-    unsafe {
-        CWD[..path.len()].copy_from_slice(path);
-        CWD_LEN = path.len();
+    #[cfg(target_arch = "x86")]
+    {
+        crate::process::set_current_cwd(path);
+    }
+
+    #[cfg(not(target_arch = "x86"))]
+    {
+        unsafe {
+            CWD[..path.len()].copy_from_slice(path);
+            CWD_LEN = path.len();
+        }
     }
 }
 

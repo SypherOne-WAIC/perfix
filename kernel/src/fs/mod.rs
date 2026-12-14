@@ -135,6 +135,36 @@ impl FileLocation {
     }
 }
 
+/// Проверяет, что путь существует и является каталогом.
+pub fn path_is_directory(
+    location: &FileLocation,
+) -> Result<bool, TransferError> {
+    match location.kind {
+        FsKind::Exfat => {
+            let device = exfat::AtaDevice::new(location.device);
+            let volume = exfat_mount(location)?;
+            let entry = exfat::fs::resolve(
+                &device,
+                &volume,
+                location.path(),
+            )
+            .map_err(map_exfat_error)?;
+            Ok(entry.is_directory())
+        }
+        FsKind::Ext4 => {
+            let device = crate::fs::ext4::AtaDevice::new(location.device);
+            let filesystem = ext4_mount_read(&device, location)?;
+            let inode_number =
+                ext4_inode_for_path(&filesystem, location.path())?;
+            let inode = filesystem
+                .read_inode(inode_number)
+                .map_err(map_ext4_error)?;
+            Ok(inode.is_directory)
+        }
+        FsKind::Other => Err(TransferError::Unsupported),
+    }
+}
+
 fn map_exfat_error(error: FsError) -> TransferError {
     match error {
         FsError::PathNotFound | FsError::NotADirectory => {

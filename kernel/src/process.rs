@@ -26,6 +26,9 @@ pub const KERNEL_PID: u32 = 1;
 /// Специальный PID для `wait`: любой дочерний процесс.
 pub const ANY_PID: i32 = -1;
 
+/// Максимальная длина текущего каталога процесса (с завершающим NUL).
+pub const CWD_MAX: usize = 512;
+
 #[derive(Clone, Copy, PartialEq)]
 pub enum State {
     Free,
@@ -62,6 +65,9 @@ pub struct Process {
     /// Текущая граница `brk` и до какого адреса куча уже отображена.
     pub program_break: u32,
     pub heap_mapped_end: u32,
+    /// Текущий каталог процесса (абсолютный путь).
+    pub cwd: [u8; CWD_MAX],
+    pub cwd_len: usize,
 }
 
 const EMPTY: Process = Process {
@@ -77,6 +83,8 @@ const EMPTY: Process = Process {
     user_stack: 0,
     program_break: 0,
     heap_mapped_end: 0,
+    cwd: [0; CWD_MAX],
+    cwd_len: 0,
 };
 
 static mut TABLE: [Process; MAX_PROCESSES] = [EMPTY; MAX_PROCESSES];
@@ -109,6 +117,12 @@ fn find(pid: u32) -> Option<usize> {
     }
 }
 
+fn root_cwd() -> [u8; CWD_MAX] {
+    let mut cwd = [0u8; CWD_MAX];
+    cwd[0] = b'/';
+    cwd
+}
+
 /// Создаёт PID 1 и делает его текущим.
 pub fn init() {
     unsafe {
@@ -125,16 +139,69 @@ pub fn init() {
             user_stack: 0,
             program_break: 0,
             heap_mapped_end: 0,
+            cwd: root_cwd(),
+            cwd_len: 1,
         };
 
         NEXT_PID = KERNEL_PID + 1;
         CURRENT = KERNEL_PID;
     }
+
+    crate::sysfile::initialize_process(KERNEL_PID, None);
 }
 
 /// PID текущего процесса.
 pub fn current_pid() -> u32 {
     unsafe { CURRENT }
+}
+
+/// Индекс текущего процесса в таблице.
+pub fn current_index() -> Option<usize> {
+    unsafe { find(CURRENT) }
+}
+
+/// Индекс процесса по PID.
+pub fn index_of(pid: u32) -> Option<usize> {
+    find(pid)
+}
+
+/// Текущий каталог процесса.
+pub fn cwd_of(pid: u32) -> &'static [u8] {
+    unsafe {
+        match find(pid) {
+            Some(index) => {
+                let process = slot(index);
+                core::slice::from_raw_parts(
+                    (*process).cwd.as_ptr(),
+                    (*process).cwd_len,
+                )
+            }
+            None => b"/",
+        }
+    }
+}
+
+/// Текущий каталог активного процесса.
+pub fn current_cwd() -> &'static [u8] {
+    cwd_of(current_pid())
+}
+
+/// Меняет текущий каталог процесса. Путь должен быть абсолютным.
+pub fn set_current_cwd(path: &[u8]) -> bool {
+    unsafe {
+        let Some(index) = find(CURRENT) else {
+            return false;
+        };
+
+        if path.is_empty() || path.len() >= CWD_MAX || path[0] != b'/' {
+            return false;
+        }
+
+        let process = slot(index);
+        (&mut (*process).cwd)[..path.len()].copy_from_slice(path);
+        (*process).cwd_len = path.len();
+        true
+    }
 }
 
 /// Родитель текущего процесса.
@@ -185,6 +252,15 @@ pub fn create(parent: u32, style: Style) -> Option<u32> {
 
             NEXT_PID = pid + 1;
 
+            let mut cwd = root_cwd();
+            let mut cwd_len = 1;
+
+            if let Some(parent_index) = find(parent) {
+                let parent_process = slot(parent_index);
+                cwd = (*parent_process).cwd;
+                cwd_len = (*parent_process).cwd_len;
+            }
+
             *entry = Process {
                 pid,
                 parent,
@@ -202,6 +278,8 @@ pub fn create(parent: u32, style: Style) -> Option<u32> {
                 user_stack: 0,
                 program_break: 0,
                 heap_mapped_end: 0,
+                cwd,
+                cwd_len,
             };
 
             return Some(pid);
@@ -425,8 +503,11 @@ pub fn set_state(pid: u32, state: State) {
 
 /// Завершает текущий процесс, оставляя его зомби до `wait`.
 pub fn exit_current(code: i32) {
+    let pid = current_pid();
+    crate::sysfile::close_process(pid);
+
     unsafe {
-        if let Some(index) = find(CURRENT) {
+        if let Some(index) = find(pid) {
             let entry = slot(index);
             (*entry).state = State::Zombie;
             (*entry).exit_code = code;
@@ -482,6 +563,8 @@ pub fn reap_child(parent: u32, target: i32) -> Option<(u32, i32)> {
             let style = (*entry).style;
             let stack_top = (*entry).stack_top;
 
+            crate::sysfile::close_process(pid);
+
             if style == Style::Scheduled && stack_top != 0 {
                 crate::gdt::release_kernel_stack(stack_top);
             }
@@ -496,6 +579,8 @@ pub fn reap_child(parent: u32, target: i32) -> Option<(u32, i32)> {
 
 /// Уничтожает запись процесса по PID.
 pub fn reap(pid: u32) {
+    crate::sysfile::close_process(pid);
+
     unsafe {
         if let Some(index) = find(pid) {
             *slot(index) = EMPTY;

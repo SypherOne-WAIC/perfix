@@ -321,7 +321,8 @@ pub fn run_with_args(location: &FileLocation, start_row: usize, args: &[u8]) -> 
 
     // Буфер ELF и стек программы живут только на время запуска. Метка
     // позволяет вернуть всю арену одним вызовом при любом исходе.
-    crate::sysfile::reset();
+    // Дескрипторы нового процесса создаются в `load_program`; таблицы
+    // других процессов при этом не затрагиваются.
     let mark = arena::mark();
     let mut argv_storage: [&[u8]; 64] = [&[]; 64];
     let argv_count = split_program_argv(location.path(), args, &mut argv_storage);
@@ -331,9 +332,8 @@ pub fn run_with_args(location: &FileLocation, start_row: usize, args: &[u8]) -> 
         &argv_storage[..argv_count],
         false,
     );
-    // Программа могла не закрыть файлы: сохраняем изменения, пока буферы
-    // ещё живы, и только затем освобождаем арену.
-    crate::sysfile::close_all();
+    // Файлы закрываются при завершении процесса, пока его буферы ещё
+    // живы. Здесь остаётся только освободить арену и остановить звук.
     crate::drivers::audio::stream_stop();
     arena::release(mark);
     result
@@ -654,6 +654,15 @@ fn load_program(
     crate::process::set_entry(pid, image.entry, image.user_stack);
     crate::process::set_heap_state(pid, HEAP_VADDR, HEAP_VADDR + PAGE_SIZE);
 
+    // Верхнеуровневый запуск из оболочки начинает с чистой таблицей
+    // дескрипторов; `spawn` из программы наследует файлы родителя.
+    let parent = if nested {
+        Some(crate::process::current_pid())
+    } else {
+        None
+    };
+    crate::sysfile::initialize_process(pid, parent);
+
     if style == crate::process::Style::Scheduled
         && !crate::process::prepare_scheduled(pid)
     {
@@ -811,6 +820,7 @@ pub fn fork_user(frame: *mut u32) -> i32 {
     crate::process::set_stack(child, kernel_stack);
     crate::process::set_entry(child, saved[6], saved[9]);
     crate::process::set_heap_state(child, parent_break, parent_heap_end);
+    crate::sysfile::inherit_process(parent_pid, child);
 
     if !crate::process::prepare_forked(child, saved) {
         crate::process::reap(child);
@@ -1022,6 +1032,65 @@ pub fn execve_user(path: &[u8], argv_pointer: u32, envp_pointer: u32) -> i32 {
             core::arch::asm!("cli", "hlt", options(nomem, nostack));
         }
     }
+}
+
+/// Реализация `chdir(path)` (номер 12).
+pub fn chdir_user(path: &[u8]) -> i32 {
+    let mut resolved = [0u8; 512];
+    let location = match crate::shell::parse_file_location(path, &mut resolved) {
+        Ok(location) => location,
+        Err(message) => {
+            return -if message == b"Path is too long" {
+                crate::errno::ENAMETOOLONG
+            } else {
+                crate::errno::ENOENT
+            };
+        }
+    };
+
+    match fs::path_is_directory(&location) {
+        Ok(true) => {
+            if crate::process::set_current_cwd(location.path()) {
+                0
+            } else {
+                -crate::errno::ENAMETOOLONG
+            }
+        }
+        Ok(false) => -crate::errno::ENOTDIR,
+        Err(fs::TransferError::NotFound) => -crate::errno::ENOENT,
+        Err(fs::TransferError::NotFile) => -crate::errno::ENOTDIR,
+        Err(_) => -crate::errno::EIO,
+    }
+}
+
+/// Реализация `getcwd(buf, size)` (номер 183).
+///
+/// Возвращает адрес буфера, как Linux i386, или отрицательный `errno`.
+pub fn getcwd_user(buffer: u32, size: u32) -> i32 {
+    if size == 0 {
+        return -crate::errno::EINVAL;
+    }
+
+    if buffer == 0 {
+        return -crate::errno::EFAULT;
+    }
+
+    let cwd = crate::process::current_cwd();
+    let needed = cwd.len() + 1;
+
+    if needed > size as usize {
+        return -crate::errno::ERANGE;
+    }
+
+    let mut output = [0u8; crate::process::CWD_MAX];
+    output[..cwd.len()].copy_from_slice(cwd);
+    output[cwd.len()] = 0;
+
+    if !usercopy::copy_to_user(buffer, &output[..needed]) {
+        return -crate::errno::EFAULT;
+    }
+
+    buffer as i32
 }
 
 struct Header {
