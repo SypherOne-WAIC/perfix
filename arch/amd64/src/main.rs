@@ -76,11 +76,15 @@ mod exec;
 mod sysinfo;
 mod version;
 
-// Вспомогательные модули, от которых зависят disk/exFAT.
+// Вспомогательные модули, от которых зависят disk/exFAT и sysfile.
 #[path = "../../../kernel/src/utf8.rs"]
 mod utf8;
 #[path = "../../../kernel/src/rtc.rs"]
 mod rtc;
+#[path = "../../../kernel/src/errno.rs"]
+mod errno;
+#[path = "../../../kernel/src/usercopy.rs"]
+mod usercopy;
 #[path = "../../../kernel/src/sysfile.rs"]
 mod sysfile;
 
