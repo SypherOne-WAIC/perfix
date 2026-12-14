@@ -41,6 +41,7 @@ mod pterm;
 mod auth;
 mod arena;
 mod errno;
+mod process;
 mod exec;
 mod sysfile;
 mod usercopy;
@@ -312,6 +313,7 @@ gdt::init();
 idt::init();
 cpu::init_features();
 paging::init(framebuffer_address, framebuffer_size);
+process::init();
 arena::init();
 }
 

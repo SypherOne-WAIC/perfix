@@ -149,7 +149,18 @@ pub extern "C" fn syscall_handler(frame: *mut u32) {
         }
         // getpid
         20 => {
-            registers[7] = 1;
+            registers[7] = crate::process::current_pid();
+        }
+        // getppid
+        64 => {
+            registers[7] = crate::process::current_parent();
+        }
+        // wait4(pid, status, options, rusage) / waitpid
+        7 | 114 => {
+            registers[7] = crate::process::wait_child(
+                registers[4] as i32,
+                registers[6],
+            ) as u32;
         }
         // getuid / getgid / geteuid / getegid
         24 | 47 | 49 | 50 => {

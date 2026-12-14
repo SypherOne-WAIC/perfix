@@ -131,117 +131,147 @@ pub unsafe fn init(fb_address: u64, fb_size: u64) {
     }
 }
 
-/// Сколько отдельных 4 MiB областей может занять загруженная программа.
+/// Сколько отдельных 4 MiB областей может занять одна программа.
 ///
-/// Для каждого такого диапазона создаётся своя таблица страниц. Статические
-/// таблицы лежат в `.bss` ядра и адресуются по тождественному отображению.
-const PROGRAM_TABLE_LIMIT: usize = 16;
+/// Для каждого такого диапазона в адресном пространстве создаётся своя
+/// таблица страниц.
+const ADDRESS_SPACE_TABLES: usize = 16;
 
-static mut PROGRAM_TABLES: [PageTable; PROGRAM_TABLE_LIMIT] =
-    [PageTable {
-        entries: [0; PAGE_COUNT],
-    }; PROGRAM_TABLE_LIMIT];
-static mut PROGRAM_DIR_INDEX: [u32; PROGRAM_TABLE_LIMIT] =
-    [0; PROGRAM_TABLE_LIMIT];
-static mut PROGRAM_SAVED_PDE: [u32; PROGRAM_TABLE_LIMIT] =
-    [0; PROGRAM_TABLE_LIMIT];
-static mut PROGRAM_TABLE_COUNT: usize = 0;
+/// Сколько адресных пространств можно держать одновременно.
+///
+/// Каждое пространство — это каталог и до 16 таблиц страниц, поэтому пул
+/// статический: динамическое выделение под сами таблицы потребовало бы
+/// отображать страницы ядра в пользовательский каталог.
+pub const MAX_ADDRESS_SPACES: usize = 8;
 
-/// Сколько уровней вложенного запуска ELF можно восстановить.
-const PROGRAM_SNAPSHOT_LEVELS: usize = 8;
-const PROGRAM_TABLE_SLOTS: usize = PROGRAM_TABLE_LIMIT * PAGE_COUNT;
+const NO_SPACE: usize = usize::MAX;
 
+const EMPTY_TABLE: PageTable = PageTable {
+    entries: [0; PAGE_COUNT],
+};
+
+#[repr(C, align(4096))]
 #[derive(Clone, Copy)]
-struct ProgramSnapshot {
-    count: usize,
-    dir_index: [u32; PROGRAM_TABLE_LIMIT],
-    saved_pde: [u32; PROGRAM_TABLE_LIMIT],
-    tables: [u32; PROGRAM_TABLE_SLOTS],
-    directory: [u32; PAGE_COUNT],
+struct AddressSpace {
+    directory: PageTable,
+    tables: [PageTable; ADDRESS_SPACE_TABLES],
+    dir_index: [u32; ADDRESS_SPACE_TABLES],
+    table_count: usize,
+    /// Пространство, активно до входа в это; нужно для возврата из
+    /// вложенного запуска.
+    previous: usize,
 }
 
-impl ProgramSnapshot {
-    const EMPTY: Self = Self {
-        count: 0,
-        dir_index: [0; PROGRAM_TABLE_LIMIT],
-        saved_pde: [0; PROGRAM_TABLE_LIMIT],
-        tables: [0; PROGRAM_TABLE_SLOTS],
-        directory: [0; PAGE_COUNT],
-    };
-}
+static mut ADDRESS_SPACES: [AddressSpace; MAX_ADDRESS_SPACES] =
+    [AddressSpace {
+        directory: EMPTY_TABLE,
+        tables: [EMPTY_TABLE; ADDRESS_SPACE_TABLES],
+        dir_index: [0; ADDRESS_SPACE_TABLES],
+        table_count: 0,
+        previous: NO_SPACE,
+    }; MAX_ADDRESS_SPACES];
 
-static mut PROGRAM_SNAPSHOTS: [ProgramSnapshot; PROGRAM_SNAPSHOT_LEVELS] =
-    [ProgramSnapshot::EMPTY; PROGRAM_SNAPSHOT_LEVELS];
+static mut ADDRESS_SPACE_USED: [bool; MAX_ADDRESS_SPACES] =
+    [false; MAX_ADDRESS_SPACES];
 
-/// Сохраняет текущее отображение страниц программы для вложенного запуска.
-pub fn snapshot_program(level: usize) {
-    if level >= PROGRAM_SNAPSHOT_LEVELS {
-        return;
-    }
+/// Индекс активного адресного пространства или [`NO_SPACE`], когда
+/// работает само ядро.
+static mut ACTIVE_SPACE: usize = NO_SPACE;
 
+/// Создаёт новое адресное пространство и сразу активирует его.
+///
+/// Каталог копируется из каталога ядра, поэтому тождественное отображение
+/// RAM, видеопамяти и MMIO доступно и в user mode. Программные страницы
+/// добавляются поверх него через [`map_program_page`].
+pub fn create_address_space() -> Option<usize> {
     unsafe {
-        let snapshot = core::ptr::addr_of_mut!(PROGRAM_SNAPSHOTS[level]);
+        let mut slot = None;
 
-        core::ptr::write(
-            core::ptr::addr_of_mut!((*snapshot).count),
-            PROGRAM_TABLE_COUNT,
-        );
-        core::ptr::copy_nonoverlapping(
-            core::ptr::addr_of!(PROGRAM_DIR_INDEX) as *const u32,
-            core::ptr::addr_of_mut!((*snapshot).dir_index) as *mut u32,
-            PROGRAM_TABLE_LIMIT,
-        );
-        core::ptr::copy_nonoverlapping(
-            core::ptr::addr_of!(PROGRAM_SAVED_PDE) as *const u32,
-            core::ptr::addr_of_mut!((*snapshot).saved_pde) as *mut u32,
-            PROGRAM_TABLE_LIMIT,
-        );
-        core::ptr::copy_nonoverlapping(
-            core::ptr::addr_of!(PROGRAM_TABLES) as *const u32,
-            core::ptr::addr_of_mut!((*snapshot).tables) as *mut u32,
-            PROGRAM_TABLE_SLOTS,
-        );
-        core::ptr::copy_nonoverlapping(
-            core::ptr::addr_of!(PAGE_DIRECTORY) as *const u32,
-            core::ptr::addr_of_mut!((*snapshot).directory) as *mut u32,
-            PAGE_COUNT,
-        );
+        for index in 0..MAX_ADDRESS_SPACES {
+            if !ADDRESS_SPACE_USED[index] {
+                slot = Some(index);
+                break;
+            }
+        }
+
+        let index = slot?;
+        let space = core::ptr::addr_of_mut!(ADDRESS_SPACES[index]);
+        let source = core::ptr::addr_of!(PAGE_DIRECTORY) as *const u32;
+        let destination = core::ptr::addr_of_mut!((*space).directory) as *mut u32;
+
+        for entry in 0..PAGE_COUNT {
+            destination
+                .add(entry)
+                .write_volatile(source.add(entry).read_volatile());
+        }
+
+        (*space).table_count = 0;
+        (*space).previous = ACTIVE_SPACE;
+
+        ADDRESS_SPACE_USED[index] = true;
+        ACTIVE_SPACE = index;
+
+        load_cr3(destination as u32);
+        Some(index)
     }
 }
 
-/// Восстанавливает отображение страниц родительской программы.
-pub fn restore_program(level: usize) {
-    if level >= PROGRAM_SNAPSHOT_LEVELS {
-        return;
-    }
-
+/// Уничтожает адресное пространство и возвращает активным предыдущее.
+pub fn destroy_address_space(index: usize) {
     unsafe {
-        let snapshot = core::ptr::addr_of!(PROGRAM_SNAPSHOTS[level]);
+        if index >= MAX_ADDRESS_SPACES || !ADDRESS_SPACE_USED[index] {
+            return;
+        }
 
-        PROGRAM_TABLE_COUNT = core::ptr::read(core::ptr::addr_of!((*snapshot).count));
-        core::ptr::copy_nonoverlapping(
-            core::ptr::addr_of!((*snapshot).dir_index) as *const u32,
-            core::ptr::addr_of_mut!(PROGRAM_DIR_INDEX) as *mut u32,
-            PROGRAM_TABLE_LIMIT,
-        );
-        core::ptr::copy_nonoverlapping(
-            core::ptr::addr_of!((*snapshot).saved_pde) as *const u32,
-            core::ptr::addr_of_mut!(PROGRAM_SAVED_PDE) as *mut u32,
-            PROGRAM_TABLE_LIMIT,
-        );
-        core::ptr::copy_nonoverlapping(
-            core::ptr::addr_of!((*snapshot).tables) as *const u32,
-            core::ptr::addr_of_mut!(PROGRAM_TABLES) as *mut u32,
-            PROGRAM_TABLE_SLOTS,
-        );
-        core::ptr::copy_nonoverlapping(
-            core::ptr::addr_of!((*snapshot).directory) as *const u32,
-            core::ptr::addr_of_mut!(PAGE_DIRECTORY) as *mut u32,
-            PAGE_COUNT,
-        );
+        let previous = ADDRESS_SPACES[index].previous;
+
+        ADDRESS_SPACE_USED[index] = false;
+        ADDRESS_SPACES[index].table_count = 0;
+
+        if ACTIVE_SPACE != index {
+            return;
+        }
+
+        if previous == NO_SPACE {
+            activate_kernel_space();
+        } else {
+            ACTIVE_SPACE = previous;
+            load_cr3(
+                core::ptr::addr_of_mut!(ADDRESS_SPACES[previous].directory)
+                    as *mut u32 as u32,
+            );
+        }
     }
+}
 
-    reload_cr3();
+/// Возвращает управление каталогу ядра.
+pub fn activate_kernel_space() {
+    unsafe {
+        ACTIVE_SPACE = NO_SPACE;
+        load_cr3(core::ptr::addr_of!(PAGE_DIRECTORY) as u32);
+    }
+}
+
+/// Индекс активного адресного пространства, если сейчас работает программа.
+pub fn active_space() -> Option<usize> {
+    unsafe {
+        if ACTIVE_SPACE == NO_SPACE {
+            None
+        } else {
+            Some(ACTIVE_SPACE)
+        }
+    }
+}
+
+fn active_directory() -> *mut u32 {
+    unsafe {
+        if ACTIVE_SPACE == NO_SPACE {
+            core::ptr::addr_of_mut!(PAGE_DIRECTORY) as *mut u32
+        } else {
+            core::ptr::addr_of_mut!(ADDRESS_SPACES[ACTIVE_SPACE].directory)
+                as *mut u32
+        }
+    }
 }
 
 /// Добавляет тождественное отображение 4 MiB-страницы, содержащей адрес.
@@ -281,9 +311,12 @@ fn flush_tlb_page(address: u32) {
 }
 
 fn reload_cr3() {
-    let directory =
-        core::ptr::addr_of_mut!(PAGE_DIRECTORY) as u32;
+    unsafe {
+        load_cr3(active_directory() as u32);
+    }
+}
 
+fn load_cr3(directory: u32) {
     unsafe {
         asm!(
             "mov cr3, {0:e}",
@@ -295,11 +328,9 @@ fn reload_cr3() {
 
 /// Отображает одну 4 KiB user-страницу программы на физический кадр.
 ///
-/// Тождественное отображение в этом диапазоне заменяется таблицей страниц;
-/// исходные записи каталога запоминаются и восстанавливаются в
-/// [`restore_program_pages`]. Страницы помечаются как доступные из ring 3,
-/// но не дают доступа к остальной памяти ядра. Возвращает `false`, если
-/// закончились таблицы.
+/// Пишет в активное адресное пространство. Если активного пространства
+/// нет, отображение невозможно: программа всегда должна выполняться под
+/// своим каталогом, иначе её страницы попали бы в каталог ядра.
 pub fn map_program_page(virt: u32, phys: u32) -> bool {
     let dir_index = (virt >> 22) as usize;
 
@@ -309,14 +340,17 @@ pub fn map_program_page(virt: u32, phys: u32) -> bool {
     }
 
     unsafe {
+        if ACTIVE_SPACE == NO_SPACE {
+            return false;
+        }
+
+        let space = core::ptr::addr_of_mut!(ADDRESS_SPACES[ACTIVE_SPACE]);
         let directory =
-            core::ptr::addr_of_mut!(PAGE_DIRECTORY).cast::<u32>();
+            core::ptr::addr_of_mut!((*space).directory) as *mut u32;
         let mut slot = None;
 
-        for index in 0..PROGRAM_TABLE_COUNT {
-            let saved_dir = PROGRAM_DIR_INDEX[index] as usize;
-
-            if saved_dir == dir_index {
+        for index in 0..(*space).table_count {
+            if (*space).dir_index[index] as usize == dir_index {
                 slot = Some(index);
                 break;
             }
@@ -325,19 +359,15 @@ pub fn map_program_page(virt: u32, phys: u32) -> bool {
         let slot = match slot {
             Some(slot) => slot,
             None => {
-                if PROGRAM_TABLE_COUNT >= PROGRAM_TABLE_LIMIT {
+                if (*space).table_count >= ADDRESS_SPACE_TABLES {
                     return false;
                 }
 
-                let slot = PROGRAM_TABLE_COUNT;
-                PROGRAM_DIR_INDEX[slot] = dir_index as u32;
-                PROGRAM_SAVED_PDE[slot] =
-                    directory.add(dir_index).read_volatile();
+                let slot = (*space).table_count;
+                (*space).dir_index[slot] = dir_index as u32;
 
-                let table = core::ptr::addr_of_mut!(
-                    PROGRAM_TABLES[slot]
-                )
-                .cast::<u8>();
+                let table = core::ptr::addr_of_mut!((*space).tables[slot])
+                    .cast::<u8>();
 
                 for byte in 0..PAGE_SIZE as usize {
                     table.add(byte).write_volatile(0);
@@ -347,12 +377,12 @@ pub fn map_program_page(virt: u32, phys: u32) -> bool {
                     (table as u32) | PAGE_PRESENT_WRITABLE | PAGE_USER,
                 );
 
-                PROGRAM_TABLE_COUNT += 1;
+                (*space).table_count += 1;
                 slot
             }
         };
 
-        let table = core::ptr::addr_of_mut!(PROGRAM_TABLES[slot])
+        let table = core::ptr::addr_of_mut!((*space).tables[slot])
             .cast::<u32>();
         let pte_index = ((virt >> 12) & 0x3FF) as usize;
 
@@ -411,8 +441,7 @@ fn user_page_ok(virt: u32, write: bool) -> bool {
     }
 
     unsafe {
-        let directory =
-            core::ptr::addr_of_mut!(PAGE_DIRECTORY).cast::<u32>();
+        let directory = active_directory();
         let pde = directory.add(dir_index).read_volatile();
 
         if pde & PAGE_PRESENT_WRITABLE == 0 || pde & PAGE_USER == 0 {
@@ -436,28 +465,6 @@ fn user_page_ok(virt: u32, write: bool) -> bool {
             && pte & PAGE_USER != 0
             && (!write || pte & 0x002 != 0)
     }
-}
-
-/// Восстанавливает исходное тождественное отображение после программы.
-pub fn restore_program_pages() {
-    unsafe {
-        let directory =
-            core::ptr::addr_of_mut!(PAGE_DIRECTORY).cast::<u32>();
-
-        for index in 0..PROGRAM_TABLE_COUNT {
-            let dir_index = PROGRAM_DIR_INDEX[index] as usize;
-
-            directory
-                .add(dir_index)
-                .write_volatile(PROGRAM_SAVED_PDE[index]);
-        }
-
-        PROGRAM_TABLE_COUNT = 0;
-    }
-
-    // Полностью сбрасываем TLB: старые записи могли кэшировать как
-    // тождественное отображение, так и отображение программы.
-    reload_cr3();
 }
 
 pub fn test_page_fault() -> ! {
