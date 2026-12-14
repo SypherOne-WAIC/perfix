@@ -162,6 +162,11 @@ pub extern "C" fn syscall_handler(frame: *mut u32) {
                 registers[6],
             ) as u32;
         }
+        // sched_yield
+        158 => {
+            crate::process::yield_now();
+            registers[7] = 0;
+        }
         // getuid / getgid / geteuid / getegid
         24 | 47 | 49 | 50 => {
             registers[7] = 0;
@@ -210,6 +215,19 @@ pub extern "C" fn syscall_handler(frame: *mut u32) {
                 crate::exec::spawn(&path[..length], exit_pointer)
             };
             registers[7] = result as u32;
+        }
+        // pdesk_spawn_async(path):
+        // EBX — путь (NUL-строка). Возвращает PID ребёнка; родитель
+        // продолжает работу и может дождаться ребёнка через wait4.
+        0x503 => {
+            let mut path = [0u8; 512];
+            let length = crate::usercopy::copy_c_string(
+                &mut path,
+                registers[4],
+            )
+            .unwrap_or(0);
+
+            registers[7] = crate::exec::spawn_async(&path[..length]) as u32;
         }
         // PCM-вывод: EBX — буфер с чередующимися i16, ECX — размер.
         // EBX = 0 останавливает поток. Вызов неблокирующий.

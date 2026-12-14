@@ -244,6 +244,25 @@ pub fn destroy_address_space(index: usize) {
     }
 }
 
+/// Активирует уже существующее адресное пространство.
+///
+/// Нужен планировщику: при переключении на приостановленный процесс его
+/// каталог страниц должен снова стать текущим.
+pub fn activate_space(index: usize) {
+    unsafe {
+        if index >= MAX_ADDRESS_SPACES || !ADDRESS_SPACE_USED[index] {
+            activate_kernel_space();
+            return;
+        }
+
+        ACTIVE_SPACE = index;
+        load_cr3(
+            core::ptr::addr_of_mut!(ADDRESS_SPACES[index].directory)
+                as *mut u32 as u32,
+        );
+    }
+}
+
 /// Возвращает управление каталогу ядра.
 pub fn activate_kernel_space() {
     unsafe {
@@ -311,9 +330,7 @@ fn flush_tlb_page(address: u32) {
 }
 
 fn reload_cr3() {
-    unsafe {
-        load_cr3(active_directory() as u32);
-    }
+    load_cr3(active_directory() as u32);
 }
 
 fn load_cr3(directory: u32) {
