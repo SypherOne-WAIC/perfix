@@ -121,19 +121,74 @@ struct Tss {
 
 /// Стек, на который процессор переключается при входе из ring 3 в ring 0.
 ///
-/// Пока процессы выполняются синхронно, одного стека достаточно. При
-/// появлении вытесняющего планировщика стек станет частью структуры
-/// процесса.
+/// Каждой запущенной программе выдаётся собственный стек. Это важно для
+/// вложенных вызовов: пока родитель ждёт дочерний процесс внутри своего
+/// системного вызова, дочерний не должен затирать кадр `iret` родителя,
+/// лежащий на вершине стека.
 const KERNEL_STACK_SIZE: usize = 32 * 1024;
 
 #[repr(C, align(16))]
+#[derive(Clone, Copy)]
 struct KernelStack {
     bytes: [u8; KERNEL_STACK_SIZE],
 }
 
+/// Основной стек ядра, используемый до запуска первой программы.
 static mut TSS_STACK: KernelStack = KernelStack {
     bytes: [0; KERNEL_STACK_SIZE],
 };
+
+/// Пул стеков для запущенных программ.
+const PROCESS_STACK_COUNT: usize = 8;
+
+static mut PROCESS_STACKS: [KernelStack; PROCESS_STACK_COUNT] =
+    [KernelStack {
+        bytes: [0; KERNEL_STACK_SIZE],
+    }; PROCESS_STACK_COUNT];
+static mut PROCESS_STACK_USED: [bool; PROCESS_STACK_COUNT] =
+    [false; PROCESS_STACK_COUNT];
+
+/// Выдаёт стек для программы и возвращает его вершину.
+pub fn allocate_kernel_stack() -> Option<u32> {
+    unsafe {
+        for index in 0..PROCESS_STACK_COUNT {
+            if !PROCESS_STACK_USED[index] {
+                PROCESS_STACK_USED[index] = true;
+                let base =
+                    core::ptr::addr_of_mut!(PROCESS_STACKS[index]) as *mut u8;
+                return Some(base.add(KERNEL_STACK_SIZE) as u32);
+            }
+        }
+
+        None
+    }
+}
+
+/// Освобождает стек по его вершине.
+pub fn release_kernel_stack(top: u32) {
+    unsafe {
+        let stacks = core::ptr::addr_of_mut!(PROCESS_STACKS) as *mut u8;
+
+        for index in 0..PROCESS_STACK_COUNT {
+            let start = stacks.add(index * KERNEL_STACK_SIZE) as u32;
+
+            if top == start + KERNEL_STACK_SIZE as u32 {
+                PROCESS_STACK_USED[index] = false;
+                return;
+            }
+        }
+    }
+}
+
+/// Меняет `esp0` в TSS и возвращает прежнее значение.
+pub fn set_kernel_stack(top: u32) -> u32 {
+    unsafe {
+        let tss = core::ptr::addr_of_mut!(TSS_STRUCT);
+        let previous = (*tss).esp0;
+        (*tss).esp0 = top;
+        previous
+    }
+}
 
 static mut TSS_STRUCT: Tss = Tss {
     prev_tss: 0,

@@ -85,6 +85,16 @@ static mut ESC_STATE: u8 = 0;
 static mut ESC_PARAM: u32 = 0;
 static mut FRAME_NEXT: u32 = 0;
 static mut FRAME_FLOOR_CURRENT: u32 = 0;
+/// Освобождённые физические кадры, которые можно выдать повторно.
+const MAX_FREE_FRAMES: usize = 4096;
+static mut FREE_FRAMES: [u32; MAX_FREE_FRAMES] = [0; MAX_FREE_FRAMES];
+static mut FREE_FRAME_COUNT: usize = 0;
+/// Какие кадры выданы каждому адресному пространству.
+const MAX_SPACE_FRAMES: usize = 4096;
+static mut SPACE_FRAMES: [[u32; MAX_SPACE_FRAMES]; paging::MAX_ADDRESS_SPACES] =
+    [[0; MAX_SPACE_FRAMES]; paging::MAX_ADDRESS_SPACES];
+static mut SPACE_FRAME_COUNT: [usize; paging::MAX_ADDRESS_SPACES] =
+    [0; paging::MAX_ADDRESS_SPACES];
 static mut PROGRAM_BREAK: u32 = 0;
 /// До какого адреса куча уже отображена и обнулена.
 static mut HEAP_MAPPED_END: u32 = 0;
@@ -121,6 +131,7 @@ pub fn handle_exception(vector: u32, error: u32, eip: u32) -> ! {
     emit(&message[..len]);
     emit(b"\n");
 
+    crate::process::exit_current(128 + vector as i32);
     unsafe { elf_restore_kernel() }
 }
 
@@ -131,6 +142,7 @@ pub fn exit_program(code: u32) -> ! {
     unsafe {
         LAST_EXIT_CODE = code as i32;
     }
+    crate::process::exit_current(code as i32);
     unsafe { elf_restore_kernel() }
 }
 
@@ -324,13 +336,10 @@ pub fn spawn(path: &[u8], exit_out: *mut i32) -> i32 {
         return -2;
     }
 
-    let level = unsafe { SPAWN_DEPTH };
     let mark = arena::mark();
     let saved_row = unsafe { OUT_ROW };
     let saved_col = unsafe { OUT_COL };
     let saved_silent = unsafe { SILENT };
-
-    crate::paging::snapshot_program(level);
 
     unsafe {
         SPAWN_DEPTH += 1;
@@ -343,7 +352,9 @@ pub fn spawn(path: &[u8], exit_out: *mut i32) -> i32 {
     let entered = unsafe { SPAWN_ENTERED };
     let code = unsafe { LAST_EXIT_CODE };
 
-    crate::paging::restore_program(level);
+    // Синхронный `spawn` сам забирает зомби-ребёнка; отдельный `wait4`
+    // появится вместе с `fork`.
+    crate::process::reap_child(crate::process::current_pid(), crate::process::ANY_PID);
 
     unsafe {
         SPAWN_DEPTH -= 1;
@@ -428,24 +439,55 @@ fn run_loaded(
         return fail(start_row, b"not enough memory to load program");
     }
 
+    // Программа получает собственный каталог страниц: каталог ядра
+    // остаётся нетронутым, а вложенный запуск больше не перезаписывает
+    // отображение родителя.
+    let space = match paging::create_address_space() {
+        Some(space) => space,
+        None => return fail(start_row, b"no free address space"),
+    };
+
     if let Err(message) = load_segments(data, &header) {
-        paging::restore_program_pages();
+        release_address_space(space);
         return fail(start_row, message);
     }
 
     if let Err(message) = map_heap() {
-        paging::restore_program_pages();
+        release_address_space(space);
         return fail(start_row, message);
     }
 
     if USER_MODE {
         if let Err(message) = map_user_stack() {
-            paging::restore_program_pages();
+            release_address_space(space);
             return fail(start_row, message);
         }
     }
 
     let stack = build_stack(location.path(), &header, data, stack_base, args);
+
+    // Вложенный запуск идёт внутри системного вызова родителя: у каждой
+    // программы должен быть свой стек ring 0, иначе дочерний `int 0x80`
+    // перезапишет кадр возврата родителя на вершине TSS-стека.
+    let kernel_stack = match crate::gdt::allocate_kernel_stack() {
+        Some(top) => top,
+        None => {
+            release_address_space(space);
+            return fail(start_row, b"no free kernel stack");
+        }
+    };
+    let parent_pid = crate::process::current_pid();
+    let child_pid = match crate::process::create(parent_pid) {
+        Some(pid) => pid,
+        None => {
+            crate::gdt::release_kernel_stack(kernel_stack);
+            release_address_space(space);
+            return fail(start_row, b"no free process slot");
+        }
+    };
+
+    let previous_esp0 = crate::gdt::set_kernel_stack(kernel_stack);
+    crate::process::set_current(child_pid);
 
     unsafe {
         RUNNING = true;
@@ -460,14 +502,21 @@ fn run_loaded(
         RUNNING = false;
     }
 
-    // Вложенный запуск восстанавливает отображение страниц родителя
-    // отдельно, в spawn(): restore_program_pages снял бы и их.
-    if !nested {
-        paging::restore_program_pages();
+    crate::process::set_current(parent_pid);
+    crate::gdt::set_kernel_stack(previous_esp0);
+    crate::gdt::release_kernel_stack(kernel_stack);
 
-        if unsafe { OUT_COL } > 0 {
-            advance_line();
-        }
+    // Верхнеуровневый запуск не ждёт через `wait4` — забираем запись сами.
+    // При вложенном `spawn` зомби забирает вызвавший родитель.
+    if !nested {
+        crate::process::reap(child_pid);
+    }
+
+    // Возврат к предыдущему адресному пространству (ядру или родителю).
+    release_address_space(space);
+
+    if !nested && unsafe { OUT_COL } > 0 {
+        advance_line();
     }
 
     unsafe { OUT_ROW }
@@ -699,6 +748,14 @@ fn prepare_frames() -> bool {
 
     unsafe {
         FRAME_NEXT = top;
+        FREE_FRAME_COUNT = 0;
+
+        let counts =
+            core::ptr::addr_of_mut!(SPACE_FRAME_COUNT) as *mut usize;
+
+        for index in 0..paging::MAX_ADDRESS_SPACES {
+            counts.add(index).write_volatile(0);
+        }
     }
 
     // Кадры не должны залезть в арену, где уже лежат буфер ELF и стек
@@ -714,16 +771,63 @@ fn prepare_frames() -> bool {
 
 fn allocate_frame() -> Option<u32> {
     unsafe {
-        let next = FRAME_NEXT;
+        let frame;
 
-        if next < FRAME_FLOOR_CURRENT + PAGE_SIZE {
-            return None;
+        if FREE_FRAME_COUNT > 0 {
+            FREE_FRAME_COUNT -= 1;
+            frame = FREE_FRAMES[FREE_FRAME_COUNT];
+        } else {
+            let next = FRAME_NEXT;
+
+            if next < FRAME_FLOOR_CURRENT + PAGE_SIZE {
+                return None;
+            }
+
+            frame = next - PAGE_SIZE;
+            FRAME_NEXT = frame;
         }
 
-        let frame = next - PAGE_SIZE;
-        FRAME_NEXT = frame;
+        record_space_frame(frame);
         Some(frame)
     }
+}
+
+/// Запоминает кадр за активным адресным пространством.
+fn record_space_frame(frame: u32) {
+    unsafe {
+        let Some(space) = paging::active_space() else {
+            return;
+        };
+
+        let count = SPACE_FRAME_COUNT[space];
+
+        if count < MAX_SPACE_FRAMES {
+            SPACE_FRAMES[space][count] = frame;
+            SPACE_FRAME_COUNT[space] = count + 1;
+        }
+    }
+}
+
+/// Возвращает кадры адресного пространства в общий пул и уничтожает его.
+fn release_address_space(space: usize) {
+    unsafe {
+        if space >= paging::MAX_ADDRESS_SPACES {
+            return;
+        }
+
+        let count = SPACE_FRAME_COUNT[space];
+
+        for index in 0..count {
+            if FREE_FRAME_COUNT < MAX_FREE_FRAMES {
+                FREE_FRAMES[FREE_FRAME_COUNT] = SPACE_FRAMES[space][index];
+                FREE_FRAME_COUNT += 1;
+            }
+        }
+
+        SPACE_FRAME_COUNT[space] = 0;
+    }
+
+    paging::destroy_address_space(space);
 }
 
 fn load_segments(
