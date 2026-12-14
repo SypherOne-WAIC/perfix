@@ -16,6 +16,7 @@ global elf_enter_user
 global elf_enter_user_async
 global elf_restore_kernel
 global context_switch
+global fork_child_restore
 
 ; void elf_enter(u32 entry, u32 stack_top)
 elf_enter:
@@ -170,6 +171,29 @@ elf_enter_user_async:
     push dword 0x2
     push dword 0x1B
     push eax
+    iret
+
+; Возврат из fork в дочерний процесс.
+;
+; context_switch уже снял свои регистры и вернул управление сюда. На
+; стеке лежит сохранённое состояние пользователя в порядке:
+; EDI, ESI, EBP, EBX, EDX, ECX, затем кадр iret (EIP, CS, EFLAGS,
+; user ESP, SS). EAX обнуляется: fork в ребёнке возвращает 0.
+fork_child_restore:
+    mov ax, 0x23
+    mov ds, ax
+    mov es, ax
+    mov fs, ax
+    mov gs, ax
+    cld
+
+    pop edi
+    pop esi
+    pop ebp
+    pop ebx
+    pop edx
+    pop ecx
+    xor eax, eax
     iret
 
 section .bss

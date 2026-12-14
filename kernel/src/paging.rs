@@ -8,6 +8,7 @@ const PAGE_SIZE: u32 = 4096;
 const PAGE_PRESENT_WRITABLE: u32 = 0x003;
 const PAGE_USER: u32 = 0x004;
 const PAGE_LARGE: u32 = 0x083; // Present | Writable | Page Size (4 MiB)
+const PAGE_SIZE_FLAG: u32 = 0x080; // бит PSE в PDE/PTE
 const LARGE_PAGE_SIZE: u32 = 0x0040_0000;
 const PAGE_COUNT: usize = 1024;
 
@@ -241,6 +242,81 @@ pub fn destroy_address_space(index: usize) {
                     as *mut u32 as u32,
             );
         }
+    }
+}
+
+/// Копирует пользовательские страницы в новое адресное пространство.
+///
+/// Ядерные отображения новое пространство получает из каталога ядра само.
+/// Для каждой user-страницы исходного пространства выделяется кадр через
+/// `allocate` и копируется побайтно. `release` вызывается, если копирование
+/// не удалось, чтобы вернуть уже выделенные кадры.
+pub fn clone_address_space(
+    source: usize,
+    allocate: fn() -> Option<u32>,
+    release: fn(usize),
+) -> Option<usize> {
+    unsafe {
+        if source >= MAX_ADDRESS_SPACES || !ADDRESS_SPACE_USED[source] {
+            return None;
+        }
+
+        let source_directory =
+            core::ptr::addr_of!((*core::ptr::addr_of!(ADDRESS_SPACES[source])).directory)
+                as *const u32;
+        let space = create_address_space()?;
+
+        for dir_index in 1..PAGE_COUNT {
+            let pde = source_directory.add(dir_index).read_volatile();
+
+            // Копируются только обычные user-страницы: большие страницы
+            // принадлежат тождественному отображению ядра и драйверов.
+            if pde & PAGE_PRESENT_WRITABLE != PAGE_PRESENT_WRITABLE
+                || pde & PAGE_USER == 0
+                || pde & PAGE_SIZE_FLAG != 0
+            {
+                continue;
+            }
+
+            let table = (pde & !(PAGE_SIZE - 1)) as *const u32;
+
+            for pte_index in 0..PAGE_COUNT {
+                let pte = table.add(pte_index).read_volatile();
+
+                if pte & PAGE_PRESENT_WRITABLE != PAGE_PRESENT_WRITABLE
+                    || pte & PAGE_USER == 0
+                {
+                    continue;
+                }
+
+                let frame = match allocate() {
+                    Some(frame) => frame,
+                    None => {
+                        release(space);
+                        return None;
+                    }
+                };
+
+                let source_frame = (pte & !(PAGE_SIZE - 1)) as *const u8;
+                let target_frame = frame as *mut u8;
+
+                for byte in 0..PAGE_SIZE as usize {
+                    target_frame
+                        .add(byte)
+                        .write_volatile(source_frame.add(byte).read_volatile());
+                }
+
+                let virt = ((dir_index as u32) << 22)
+                    | ((pte_index as u32) << 12);
+
+                if !map_program_page(virt, frame) {
+                    release(space);
+                    return None;
+                }
+            }
+        }
+
+        Some(space)
     }
 }
 
