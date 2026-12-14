@@ -1005,6 +1005,9 @@ pub fn execve_user(path: &[u8], argv_pointer: u32, envp_pointer: u32) -> i32 {
     crate::process::set_entry(pid, image.entry, image.user_stack);
     crate::process::set_heap_state(pid, HEAP_VADDR, HEAP_VADDR + PAGE_SIZE);
 
+    // Успешный execve закрывает дескрипторы, помеченные FD_CLOEXEC.
+    crate::sysfile::close_on_exec(pid);
+
     // Новое пространство занимает место старого: при выходе оно должно
     // вернуть тот же каталог, что вернуло бы старое.
     paging::inherit_previous(image.space, old_space as usize);

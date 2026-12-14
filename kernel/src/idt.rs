@@ -171,6 +171,29 @@ pub extern "C" fn syscall_handler(frame: *mut u32) {
         6 => {
             registers[7] = crate::sysfile::close(registers[4]) as u32;
         }
+        // dup(oldfd)
+        41 => {
+            registers[7] = crate::sysfile::dup(registers[4]) as u32;
+        }
+        // pipe(int fds[2])
+        42 => {
+            registers[7] = crate::sysfile::pipe(registers[4]) as u32;
+        }
+        // fcntl(fd, cmd, arg)
+        55 => {
+            registers[7] = crate::sysfile::fcntl(
+                registers[4],
+                registers[6],
+                registers[5],
+            ) as u32;
+        }
+        // dup2(oldfd, newfd)
+        63 => {
+            registers[7] = crate::sysfile::dup2(
+                registers[4],
+                registers[6],
+            ) as u32;
+        }
         // lseek(fd, offset, whence)
         19 => {
             registers[7] =

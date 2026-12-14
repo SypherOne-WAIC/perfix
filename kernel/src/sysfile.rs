@@ -20,21 +20,36 @@ use crate::shell;
 use crate::usercopy;
 
 /// Максимальное число дескрипторов у одного процесса.
-///
-/// Дескрипторы 0/1/2 зарезервированы за консолью, поэтому файлы
-/// начинаются с индекса 3.
 pub const MAX_FDS: usize = 16;
 
 /// Максимальное число открытых описаний файлов во всей системе.
 ///
-/// Описание общее для всех дескрипторов, полученных через `fork`, поэтому
-/// оно хранит счётчик ссылок и единый offset.
+/// Описание общее для всех дескрипторов, полученных через `fork`/`dup`,
+/// поэтому оно хранит счётчик ссылок и единый offset.
 const MAX_OPEN_FILES: usize = 64;
 
-const FIRST_FILE_FD: usize = 3;
+/// Максимальное число одновременно существующих каналов `pipe`.
+const MAX_PIPES: usize = 8;
+
+/// Размер буфера одного канала.
+const PIPE_SIZE: usize = 1024;
 
 /// Число записей в таблице процессов (совпадает с `process::MAX_PROCESSES`).
 const PROCESS_SLOTS: usize = 16;
+
+const FD_EMPTY: i16 = -1;
+const CONSOLE_IN: i16 = -2;
+const CONSOLE_OUT: i16 = -3;
+
+/// Флаг дескриптора, закрываемого при успешном `execve`.
+const FD_CLOEXEC: u8 = 1;
+
+const F_DUPFD: u32 = 0;
+const F_GETFD: u32 = 1;
+const F_SETFD: u32 = 2;
+const F_GETFL: u32 = 3;
+const F_SETFL: u32 = 4;
+const F_DUPFD_CLOEXEC: u32 = 1030;
 
 /// Максимальный размер файла, открытого на запись.
 pub const FILE_BUFFER_SIZE: usize = 512 * 1024;
@@ -42,6 +57,7 @@ pub const FILE_BUFFER_SIZE: usize = 512 * 1024;
 /// Максимальная длина пути, принимаемого от программы.
 const PATH_MAX: usize = 512;
 
+const O_RDONLY: u32 = 0;
 const O_WRONLY: u32 = 0o1;
 const O_RDWR: u32 = 0o2;
 const O_CREAT: u32 = 0o100;
@@ -81,6 +97,8 @@ struct File {
     writable: bool,
     append: bool,
     dirty: bool,
+    /// Индекс канала или -1 для обычного файла.
+    pipe: i16,
     kind: FsKind,
     device: usize,
     start_lba: u32,
@@ -100,6 +118,7 @@ const EMPTY_FILE: File = File {
     writable: false,
     append: false,
     dirty: false,
+    pipe: -1,
     kind: FsKind::Other,
     device: 0,
     start_lba: 0,
@@ -114,9 +133,32 @@ const EMPTY_FILE: File = File {
 
 static mut FILES: [File; MAX_OPEN_FILES] = [EMPTY_FILE; MAX_OPEN_FILES];
 
-/// Таблица дескрипторов каждого процесса: индекс описания или -1.
+const INITIAL_FDS: [i16; MAX_FDS] = {
+    let mut fds = [FD_EMPTY; MAX_FDS];
+    fds[0] = CONSOLE_IN;
+    fds[1] = CONSOLE_OUT;
+    fds[2] = CONSOLE_OUT;
+    fds
+};
+
+/// Таблица дескрипторов каждого процесса: индекс описания, -1 или
+/// специальные значения консоли.
 static mut FD_TABLES: [[i16; MAX_FDS]; PROCESS_SLOTS] =
-    [[-1; MAX_FDS]; PROCESS_SLOTS];
+    [INITIAL_FDS; PROCESS_SLOTS];
+
+/// Флаги дескрипторов (`FD_CLOEXEC`) для каждого процесса.
+static mut FD_FLAGS: [[u8; MAX_FDS]; PROCESS_SLOTS] =
+    [[0; MAX_FDS]; PROCESS_SLOTS];
+
+static mut PIPE_BUFFERS: [[u8; PIPE_SIZE]; MAX_PIPES] =
+    [[0; PIPE_SIZE]; MAX_PIPES];
+static mut PIPE_HEAD: [usize; MAX_PIPES] = [0; MAX_PIPES];
+static mut PIPE_TAIL: [usize; MAX_PIPES] = [0; MAX_PIPES];
+static mut PIPE_LEN: [usize; MAX_PIPES] = [0; MAX_PIPES];
+
+/// Сколько открытых описаний читающего/пишущего конца есть у канала.
+static mut PIPE_READERS: [u8; MAX_PIPES] = [0; MAX_PIPES];
+static mut PIPE_WRITERS: [u8; MAX_PIPES] = [0; MAX_PIPES];
 
 impl File {
     fn location(&self) -> Option<FileLocation> {
@@ -143,9 +185,16 @@ pub fn reset() {
         }
 
         for table in 0..PROCESS_SLOTS {
-            for fd in 0..MAX_FDS {
-                FD_TABLES[table][fd] = -1;
-            }
+            FD_TABLES[table] = INITIAL_FDS;
+            FD_FLAGS[table] = [0; MAX_FDS];
+        }
+
+        for pipe in 0..MAX_PIPES {
+            PIPE_HEAD[pipe] = 0;
+            PIPE_TAIL[pipe] = 0;
+            PIPE_LEN[pipe] = 0;
+            PIPE_READERS[pipe] = 0;
+            PIPE_WRITERS[pipe] = 0;
         }
     }
 }
@@ -161,6 +210,21 @@ fn current_slot() -> usize {
     0
 }
 
+/// Уступает процессор другому процессу при ожидании канала.
+fn yield_current() {
+    #[cfg(target_arch = "x86")]
+    {
+        crate::process::yield_now();
+    }
+
+    #[cfg(not(target_arch = "x86"))]
+    {
+        unsafe {
+            core::arch::asm!("pause", options(nomem, nostack, preserves_flags));
+        }
+    }
+}
+
 /// Готовит таблицу дескрипторов нового процесса.
 ///
 /// Если передан родитель, дескрипторы копируются, а общие описания
@@ -172,14 +236,16 @@ pub fn initialize_process(pid: u32, parent: Option<u32>) {
     };
 
     unsafe {
-        FD_TABLES[slot_index] = [-1; MAX_FDS];
+        FD_TABLES[slot_index] = INITIAL_FDS;
+        FD_FLAGS[slot_index] = [0; MAX_FDS];
 
         if let Some(parent_pid) = parent {
             if let Some(parent_index) = crate::process::index_of(parent_pid) {
                 if parent_index != slot_index {
                     FD_TABLES[slot_index] = FD_TABLES[parent_index];
+                    FD_FLAGS[slot_index] = FD_FLAGS[parent_index];
 
-                    for fd in FIRST_FILE_FD..MAX_FDS {
+                    for fd in 0..MAX_FDS {
                         let description = FD_TABLES[slot_index][fd];
 
                         if description >= 0 {
@@ -188,7 +254,8 @@ pub fn initialize_process(pid: u32, parent: Option<u32>) {
                             if file.used {
                                 file.refs = file.refs.saturating_add(1);
                             } else {
-                                FD_TABLES[slot_index][fd] = -1;
+                                FD_TABLES[slot_index][fd] = FD_EMPTY;
+                                FD_FLAGS[slot_index][fd] = 0;
                             }
                         }
                     }
@@ -210,7 +277,7 @@ pub fn inherit_process(parent_pid: u32, child_pid: u32) {
 #[cfg(not(target_arch = "x86"))]
 pub fn inherit_process(_parent_pid: u32, _child_pid: u32) {}
 
-fn fd_description(fd: u32) -> Option<usize> {
+fn fd_description(fd: u32) -> Option<i16> {
     let index = fd as usize;
 
     if index >= MAX_FDS {
@@ -220,10 +287,10 @@ fn fd_description(fd: u32) -> Option<usize> {
     unsafe {
         let description = FD_TABLES[current_slot()][index];
 
-        if description >= 0 {
-            Some(description as usize)
-        } else {
+        if description == FD_EMPTY {
             None
+        } else {
+            Some(description)
         }
     }
 }
@@ -234,18 +301,52 @@ fn set_fd(fd: usize, description: i16) {
     }
 }
 
-fn allocate_fd() -> Option<usize> {
+fn fd_flags(fd: usize) -> u8 {
+    unsafe { FD_FLAGS[current_slot()][fd] }
+}
+
+fn set_fd_flags(fd: usize, flags: u8) {
+    unsafe {
+        FD_FLAGS[current_slot()][fd] = flags;
+    }
+}
+
+fn allocate_fd_from(minimum: usize) -> Option<usize> {
     let slot_index = current_slot();
 
     unsafe {
-        for fd in FIRST_FILE_FD..MAX_FDS {
-            if FD_TABLES[slot_index][fd] < 0 {
+        for fd in minimum..MAX_FDS {
+            if FD_TABLES[slot_index][fd] == FD_EMPTY {
                 return Some(fd);
             }
         }
     }
 
     None
+}
+
+fn allocate_two_fds() -> Option<(usize, usize)> {
+    let slot_index = current_slot();
+    let mut first = None;
+
+    unsafe {
+        for fd in 0..MAX_FDS {
+            if FD_TABLES[slot_index][fd] != FD_EMPTY {
+                continue;
+            }
+
+            match first {
+                None => first = Some(fd),
+                Some(first_fd) => return Some((first_fd, fd)),
+            }
+        }
+    }
+
+    None
+}
+
+fn allocate_fd() -> Option<usize> {
+    allocate_fd_from(0)
 }
 
 fn allocate_file() -> Option<usize> {
@@ -260,21 +361,76 @@ fn allocate_file() -> Option<usize> {
     None
 }
 
+fn allocate_two_files() -> Option<(usize, usize)> {
+    let first = allocate_file()?;
+    let first_file = slot(first);
+    first_file.used = true;
+    first_file.refs = 1;
+
+    let second = allocate_file();
+
+    if second.is_none() {
+        *first_file = EMPTY_FILE;
+    }
+
+    second.map(|second| (first, second))
+}
+
+fn retain_description(description: i16) {
+    if description < 0 {
+        return;
+    }
+
+    let file = slot(description as usize);
+
+    if file.used {
+        file.refs = file.refs.saturating_add(1);
+    }
+}
+
 fn slot(index: usize) -> &'static mut File {
     unsafe { &mut FILES[index] }
 }
 
+fn release_pipe_endpoint(pipe: i16, reader: bool) {
+    if pipe < 0 {
+        return;
+    }
+
+    let index = pipe as usize;
+
+    unsafe {
+        if reader {
+            PIPE_READERS[index] = PIPE_READERS[index].saturating_sub(1);
+        } else {
+            PIPE_WRITERS[index] = PIPE_WRITERS[index].saturating_sub(1);
+        }
+
+        if PIPE_READERS[index] == 0 && PIPE_WRITERS[index] == 0 {
+            PIPE_HEAD[index] = 0;
+            PIPE_TAIL[index] = 0;
+            PIPE_LEN[index] = 0;
+        }
+    }
+}
+
+/// Закрывает дескриптор в указанном слоте таблицы.
+fn close_slot_fd(slot_index: usize, fd: usize) {
+    unsafe {
+        let description = FD_TABLES[slot_index][fd];
+        FD_TABLES[slot_index][fd] = FD_EMPTY;
+        FD_FLAGS[slot_index][fd] = 0;
+
+        if description >= 0 {
+            release_description(description as usize);
+        }
+    }
+}
+
 /// Закрывает все дескрипторы одного слота таблицы.
 fn close_slot(slot_index: usize) {
-    unsafe {
-        for fd in 0..MAX_FDS {
-            let description = FD_TABLES[slot_index][fd];
-
-            if description >= 0 {
-                FD_TABLES[slot_index][fd] = -1;
-                release_description(description as usize);
-            }
-        }
+    for fd in 0..MAX_FDS {
+        close_slot_fd(slot_index, fd);
     }
 }
 
@@ -290,6 +446,25 @@ pub fn close_process(pid: u32) {
 pub fn close_process(_pid: u32) {
     close_slot(0);
 }
+
+/// Закрывает дескрипторы с `FD_CLOEXEC` при успешном `execve`.
+#[cfg(target_arch = "x86")]
+pub fn close_on_exec(pid: u32) {
+    let Some(slot_index) = crate::process::index_of(pid) else {
+        return;
+    };
+
+    for fd in 0..MAX_FDS {
+        unsafe {
+            if FD_FLAGS[slot_index][fd] & FD_CLOEXEC != 0 {
+                close_slot_fd(slot_index, fd);
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "x86"))]
+pub fn close_on_exec(_pid: u32) {}
 
 /// Сбрасывает изменённый файл на диск.
 fn flush_file(file: &File) -> i32 {
@@ -327,6 +502,14 @@ fn release_description(index: usize) -> i32 {
 
     if file.refs > 1 {
         file.refs -= 1;
+        return 0;
+    }
+
+    if file.pipe >= 0 {
+        let pipe = file.pipe;
+        let reader = file.readable;
+        *file = EMPTY_FILE;
+        release_pipe_endpoint(pipe, reader);
         return 0;
     }
 
@@ -404,6 +587,7 @@ pub fn open(path_pointer: u32, flags: u32) -> i32 {
     file.writable = writable;
     file.append = flags & O_APPEND != 0;
     file.dirty = false;
+    file.pipe = -1;
     file.kind = location.kind;
     file.device = location.device;
     file.start_lba = location.start_lba;
@@ -457,8 +641,204 @@ pub fn close(fd: u32) -> i32 {
         return -errno::EBADF;
     };
 
-    set_fd(index, -1);
-    release_description(description)
+    set_fd(index, FD_EMPTY);
+    set_fd_flags(index, 0);
+
+    if description >= 0 {
+        release_description(description as usize)
+    } else {
+        0
+    }
+}
+
+/// `dup(oldfd)`: минимальный свободный дескриптор на то же описание.
+pub fn dup(fd: u32) -> i32 {
+    let Some(description) = fd_description(fd) else {
+        return -errno::EBADF;
+    };
+
+    let Some(new_fd) = allocate_fd_from(0) else {
+        return -errno::EMFILE;
+    };
+
+    retain_description(description);
+    set_fd(new_fd, description);
+    set_fd_flags(new_fd, 0);
+    new_fd as i32
+}
+
+/// `dup2(oldfd, newfd)`.
+pub fn dup2(fd: u32, new_fd: u32) -> i32 {
+    let Some(description) = fd_description(fd) else {
+        return -errno::EBADF;
+    };
+
+    let new_index = new_fd as usize;
+
+    if new_index >= MAX_FDS {
+        return -errno::EBADF;
+    }
+
+    if fd == new_fd {
+        return new_fd as i32;
+    }
+
+    let slot_index = current_slot();
+
+    unsafe {
+        let old_description = FD_TABLES[slot_index][new_index];
+        FD_TABLES[slot_index][new_index] = FD_EMPTY;
+        FD_FLAGS[slot_index][new_index] = 0;
+
+        if old_description >= 0 {
+            release_description(old_description as usize);
+        }
+    }
+
+    retain_description(description);
+    set_fd(new_index, description);
+    set_fd_flags(new_index, 0);
+    new_fd as i32
+}
+
+/// `fcntl(fd, cmd, arg)` для команд, нужных POSIX.1-1988 и shell.
+pub fn fcntl(fd: u32, command: u32, argument: u32) -> i32 {
+    let Some(description) = fd_description(fd) else {
+        return -errno::EBADF;
+    };
+
+    let index = fd as usize;
+
+    match command {
+        F_DUPFD | F_DUPFD_CLOEXEC => {
+            let minimum = argument as usize;
+
+            if minimum >= MAX_FDS {
+                return -errno::EINVAL;
+            }
+
+            let Some(new_fd) = allocate_fd_from(minimum) else {
+                return -errno::EMFILE;
+            };
+
+            retain_description(description);
+            set_fd(new_fd, description);
+
+            if command == F_DUPFD_CLOEXEC {
+                set_fd_flags(new_fd, FD_CLOEXEC);
+            } else {
+                set_fd_flags(new_fd, 0);
+            }
+
+            new_fd as i32
+        }
+        F_GETFD => fd_flags(index) as i32,
+        F_SETFD => {
+            set_fd_flags(index, argument as u8 & FD_CLOEXEC);
+            0
+        }
+        F_GETFL => {
+            let access = if description == CONSOLE_IN {
+                O_RDONLY
+            } else if description == CONSOLE_OUT {
+                O_WRONLY
+            } else {
+                let file = slot(description as usize);
+
+                if file.readable && file.writable {
+                    O_RDWR
+                } else if file.readable {
+                    O_RDONLY
+                } else {
+                    O_WRONLY
+                }
+            };
+
+            let append = if description >= 0 && slot(description as usize).append {
+                O_APPEND
+            } else {
+                0
+            };
+
+            (access | append) as i32
+        }
+        F_SETFL => {
+            if description >= 0 {
+                slot(description as usize).append = argument & O_APPEND != 0;
+            }
+
+            0
+        }
+        _ => -errno::EINVAL,
+    }
+}
+
+/// `pipe(int fds[2])`.
+pub fn pipe(fds_pointer: u32) -> i32 {
+    if !usercopy::access(fds_pointer, 8, true) {
+        return -errno::EFAULT;
+    }
+
+    let Some((read_fd, write_fd)) = allocate_two_fds() else {
+        return -errno::EMFILE;
+    };
+
+    let Some(pipe_index) = (unsafe {
+        (0..MAX_PIPES).find(|&index| {
+            PIPE_READERS[index] == 0 && PIPE_WRITERS[index] == 0
+        })
+    }) else {
+        return -errno::ENFILE;
+    };
+
+    let Some((read_description, write_description)) = allocate_two_files() else {
+        return -errno::ENFILE;
+    };
+
+    let reader = slot(read_description);
+    *reader = EMPTY_FILE;
+    reader.used = true;
+    reader.refs = 1;
+    reader.readable = true;
+    reader.pipe = pipe_index as i16;
+
+    let writer = slot(write_description);
+    *writer = EMPTY_FILE;
+    writer.used = true;
+    writer.refs = 1;
+    writer.writable = true;
+    writer.pipe = pipe_index as i16;
+
+    unsafe {
+        PIPE_HEAD[pipe_index] = 0;
+        PIPE_TAIL[pipe_index] = 0;
+        PIPE_LEN[pipe_index] = 0;
+        PIPE_READERS[pipe_index] = 1;
+        PIPE_WRITERS[pipe_index] = 1;
+    }
+
+    set_fd(read_fd, read_description as i16);
+    set_fd_flags(read_fd, 0);
+    set_fd(write_fd, write_description as i16);
+    set_fd_flags(write_fd, 0);
+
+    let mut output = [0u8; 8];
+    output[..4].copy_from_slice(&(read_fd as u32).to_le_bytes());
+    output[4..].copy_from_slice(&(write_fd as u32).to_le_bytes());
+
+    if !usercopy::copy_to_user(fds_pointer, &output) {
+        if read_fd < write_fd {
+            let _ = close(write_fd as u32);
+            let _ = close(read_fd as u32);
+        } else {
+            let _ = close(read_fd as u32);
+            let _ = close(write_fd as u32);
+        }
+
+        return -errno::EFAULT;
+    }
+
+    0
 }
 
 /// Читает один байт с клавиатуры консоли.
@@ -603,21 +983,171 @@ fn key_bytes(key: crate::keyboard::Key) -> ([u8; 8], usize) {
     }
 }
 
-/// `read(fd, buffer, count)`.
-pub fn read(fd: u32, pointer: u32, count: u32) -> i32 {
-    // Стандартный ввод подключён к клавиатуре.
-    if fd == 0 {
-        return read_console(pointer, count);
+/// Чтение из канала. Если данных нет, но пишущий конец открыт,
+/// процесс уступает процессор и повторяет попытку.
+fn pipe_read(description: usize, pointer: u32, count: u32) -> i32 {
+    if count == 0 {
+        return 0;
     }
 
+    if pointer == 0 {
+        return -errno::EFAULT;
+    }
+
+    let count = count as usize;
+
+    if !usercopy::access(pointer, count, true) {
+        return -errno::EFAULT;
+    }
+
+    let output = unsafe {
+        core::slice::from_raw_parts_mut(pointer as *mut u8, count)
+    };
+
+    loop {
+        let pipe = slot(description).pipe;
+
+        if pipe < 0 {
+            return -errno::EBADF;
+        }
+
+        let index = pipe as usize;
+
+        unsafe {
+            let available = PIPE_LEN[index];
+
+            if available > 0 {
+                let take = count.min(available);
+                let head = PIPE_HEAD[index];
+                let first = (PIPE_SIZE - head).min(take);
+
+                core::ptr::copy_nonoverlapping(
+                    PIPE_BUFFERS[index].as_ptr().add(head),
+                    output.as_mut_ptr(),
+                    first,
+                );
+
+                if first < take {
+                    core::ptr::copy_nonoverlapping(
+                        PIPE_BUFFERS[index].as_ptr(),
+                        output.as_mut_ptr().add(first),
+                        take - first,
+                    );
+                }
+
+                PIPE_HEAD[index] = (head + take) % PIPE_SIZE;
+                PIPE_LEN[index] = available - take;
+                return take as i32;
+            }
+
+            if PIPE_WRITERS[index] == 0 {
+                return 0;
+            }
+        }
+
+        yield_current();
+    }
+}
+
+/// Запись в канал. При заполненном буфере процесс уступает процессор.
+fn pipe_write(description: usize, pointer: u32, count: u32) -> i32 {
+    if count == 0 {
+        return 0;
+    }
+
+    if pointer == 0 {
+        return -errno::EFAULT;
+    }
+
+    let count = count as usize;
+
+    if !usercopy::access(pointer, count, false) {
+        return -errno::EFAULT;
+    }
+
+    let source = unsafe {
+        core::slice::from_raw_parts(pointer as *const u8, count)
+    };
+
+    let mut written = 0usize;
+
+    loop {
+        let pipe = slot(description).pipe;
+
+        if pipe < 0 {
+            return -errno::EBADF;
+        }
+
+        let index = pipe as usize;
+
+        unsafe {
+            if PIPE_READERS[index] == 0 {
+                return if written > 0 {
+                    written as i32
+                } else {
+                    -errno::EPIPE
+                };
+            }
+
+            let used = PIPE_LEN[index];
+
+            if used < PIPE_SIZE {
+                let take = (count - written).min(PIPE_SIZE - used);
+                let tail = PIPE_TAIL[index];
+                let first = (PIPE_SIZE - tail).min(take);
+
+                core::ptr::copy_nonoverlapping(
+                    source.as_ptr().add(written),
+                    PIPE_BUFFERS[index].as_mut_ptr().add(tail),
+                    first,
+                );
+
+                if first < take {
+                    core::ptr::copy_nonoverlapping(
+                        source.as_ptr().add(written + first),
+                        PIPE_BUFFERS[index].as_mut_ptr(),
+                        take - first,
+                    );
+                }
+
+                PIPE_TAIL[index] = (tail + take) % PIPE_SIZE;
+                PIPE_LEN[index] = used + take;
+                written += take;
+
+                if written == count {
+                    return written as i32;
+                }
+
+                continue;
+            }
+        }
+
+        yield_current();
+    }
+}
+
+/// `read(fd, buffer, count)`.
+pub fn read(fd: u32, pointer: u32, count: u32) -> i32 {
     let Some(description) = fd_description(fd) else {
         return -errno::EBADF;
     };
 
-    let file = slot(description);
+    if description == CONSOLE_IN {
+        return read_console(pointer, count);
+    }
+
+    if description == CONSOLE_OUT {
+        return -errno::EBADF;
+    }
+
+    let file = slot(description as usize);
 
     if !file.used || !file.readable {
         return -errno::EBADF;
+    }
+
+    if file.pipe >= 0 {
+        return pipe_read(description as usize, pointer, count);
     }
 
     if count == 0 {
@@ -672,7 +1202,11 @@ pub fn read(fd: u32, pointer: u32, count: u32) -> i32 {
 
 /// `write(fd, buffer, count)`.
 pub fn write(fd: u32, pointer: u32, count: u32) -> i32 {
-    if fd == 1 || fd == 2 {
+    let Some(description) = fd_description(fd) else {
+        return -errno::EBADF;
+    };
+
+    if description == CONSOLE_OUT {
         if count == 0 {
             return 0;
         }
@@ -684,13 +1218,21 @@ pub fn write(fd: u32, pointer: u32, count: u32) -> i32 {
         return crate::exec::write_output(pointer, count) as i32;
     }
 
-    let Some(description) = fd_description(fd) else {
+    if description == CONSOLE_IN {
         return -errno::EBADF;
-    };
+    }
 
-    let file = slot(description);
+    let file = slot(description as usize);
 
-    if !file.used || !file.writable || file.buffer.is_null() {
+    if !file.used || !file.writable {
+        return -errno::EBADF;
+    }
+
+    if file.pipe >= 0 {
+        return pipe_write(description as usize, pointer, count);
+    }
+
+    if file.buffer.is_null() {
         return -errno::EBADF;
     }
 
@@ -754,10 +1296,14 @@ pub fn lseek(fd: u32, offset: i32, whence: u32) -> i32 {
         return -errno::EBADF;
     };
 
-    let file = slot(description);
+    if description < 0 {
+        return -errno::ESPIPE;
+    }
 
-    if !file.used {
-        return -errno::EBADF;
+    let file = slot(description as usize);
+
+    if !file.used || file.pipe >= 0 {
+        return -errno::ESPIPE;
     }
 
     let base = match whence {
