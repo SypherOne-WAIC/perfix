@@ -1985,8 +1985,10 @@ int settimeofday(const struct timeval *value, const void *timezone)
     return 0;
 }
 
+#ifndef __i386__
 char *getcwd(char *buffer, size_t size)
 {
+
     if (buffer == NULL) {
         buffer = malloc(size > 0 ? size : 2);
     }
@@ -2005,6 +2007,8 @@ char *getcwd(char *buffer, size_t size)
     buffer[1] = '\0';
     return buffer;
 }
+
+#endif /* !__i386__ */
 
 char *realpath(const char *path, char *resolved)
 {
@@ -2032,26 +2036,39 @@ char *realpath(const char *path, char *resolved)
     return copy;
 }
 
+#ifndef __i386__
 int chdir(const char *path)
 {
+
     (void)path;
     return 0;
 }
 
+#endif
+
+#ifndef __i386__
 int unlink(const char *path)
 {
+
     (void)path;
     return 0;
 }
 
+#endif
+
+#ifndef __i386__
 int rmdir(const char *path)
 {
+
     (void)path;
     return 0;
 }
+
+#endif
 
 int remove(const char *path)
 {
+
     (void)path;
     return 0;
 }
@@ -2115,8 +2132,10 @@ int usleep(unsigned int microseconds)
     return 0;
 }
 
+#ifndef __i386__
 int stat(const char *path, struct stat *buffer)
 {
+
     int fd;
     long size;
 
@@ -2143,8 +2162,12 @@ int stat(const char *path, struct stat *buffer)
     return 0;
 }
 
+#endif
+
+#ifndef __i386__
 int fstat(int fd, struct stat *buffer)
 {
+
     long size;
 
     if (buffer == NULL) {
@@ -2161,19 +2184,29 @@ int fstat(int fd, struct stat *buffer)
     return 0;
 }
 
+#endif
+
+#ifndef __i386__
 int chmod(const char *path, mode_t mode)
 {
+
     (void)path;
     (void)mode;
     return 0;
 }
 
+#endif
+
+#ifndef __i386__
 int mkdir(const char *path, mode_t mode)
 {
+
     (void)path;
     (void)mode;
     return -1;
 }
+
+#endif /* !__i386__ */
 
 void *mmap(void *address, size_t length, int protection, int flags, int fd,
            long offset)

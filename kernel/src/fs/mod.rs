@@ -165,6 +165,361 @@ pub fn path_is_directory(
     }
 }
 
+/// Метаданные файла в терминах POSIX `struct stat`.
+#[derive(Debug, Clone, Copy)]
+pub struct Metadata {
+    pub ino: u64,
+    pub dev: u64,
+    pub mode: u32,
+    pub nlink: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub size: u64,
+    pub blocks: u64,
+    pub atime: u32,
+    pub mtime: u32,
+    pub ctime: u32,
+}
+
+impl Metadata {
+    pub fn is_directory(self) -> bool {
+        self.mode & 0o170000 == 0o040000
+    }
+}
+
+/// Одна запись каталога для `getdents64`.
+#[derive(Clone, Copy)]
+pub struct DirectoryEntry {
+    pub ino: u64,
+    /// Тип в кодировке `readdir`: 4 — каталог, 8 — обычный файл,
+    /// 10 — символическая ссылка, 0 — неизвестно.
+    pub file_type: u8,
+    pub name: [u8; 255],
+    pub name_len: usize,
+}
+
+impl DirectoryEntry {
+    pub const fn empty() -> Self {
+        Self {
+            ino: 0,
+            file_type: 0,
+            name: [0; 255],
+            name_len: 0,
+        }
+    }
+}
+
+fn device_key(location: &FileLocation) -> u64 {
+    ((location.device as u64) << 32) | location.start_lba as u64
+}
+
+fn exfat_inode_for_path(path: &[u8]) -> u64 {
+    if path == b"/" || path.is_empty() {
+        return 1;
+    }
+
+    let mut hash = HASH_OFFSET;
+
+    for &byte in path {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(HASH_PRIME);
+    }
+
+    hash | 1
+}
+
+/// Возвращает метаданные файла или каталога.
+pub fn metadata(location: &FileLocation) -> Result<Metadata, TransferError> {
+    match location.kind {
+        FsKind::Exfat => {
+            let device = exfat::AtaDevice::new(location.device);
+            let volume = exfat_mount(location)?;
+            let entry = exfat::fs::resolve(
+                &device,
+                &volume,
+                location.path(),
+            )
+            .map_err(map_exfat_error)?;
+            let directory = entry.is_directory();
+            let size = if directory { 0 } else { entry.content_length() };
+
+            Ok(Metadata {
+                ino: exfat_inode_for_path(location.path()),
+                dev: device_key(location),
+                mode: if directory { 0o040755 } else { 0o100644 },
+                nlink: if directory { 2 } else { 1 },
+                uid: 0,
+                gid: 0,
+                size,
+                blocks: (size + 511) / 512,
+                atime: 0,
+                mtime: 0,
+                ctime: 0,
+            })
+        }
+        FsKind::Ext4 => {
+            let device = crate::fs::ext4::AtaDevice::new(location.device);
+            let filesystem = ext4_mount_read(&device, location)?;
+            let inode_number =
+                ext4_inode_for_path(&filesystem, location.path())?;
+            let inode = filesystem
+                .read_inode(inode_number)
+                .map_err(map_ext4_error)?;
+            let size = if inode.is_directory { 0 } else { inode.size };
+
+            Ok(Metadata {
+                ino: inode.number as u64,
+                dev: device_key(location),
+                mode: inode.mode as u32,
+                nlink: inode.links as u32,
+                uid: inode.uid as u32,
+                gid: inode.gid as u32,
+                size,
+                blocks: (inode.size + 511) / 512,
+                atime: inode.atime,
+                mtime: inode.mtime,
+                ctime: inode.ctime,
+            })
+        }
+        FsKind::Other => Err(TransferError::Unsupported),
+    }
+}
+
+/// Читает запись каталога по индексу. Возвращает `Ok(None)`, если
+/// индекс вышел за конец каталога.
+pub fn read_directory_entry(
+    location: &FileLocation,
+    index: usize,
+) -> Result<Option<DirectoryEntry>, TransferError> {
+    match location.kind {
+        FsKind::Exfat => {
+            let device = exfat::AtaDevice::new(location.device);
+            let volume = exfat_mount(location)?;
+            let directory = exfat::fs::resolve(
+                &device,
+                &volume,
+                location.path(),
+            )
+            .map_err(map_exfat_error)?;
+
+            if !directory.is_directory() {
+                return Err(TransferError::NotFile);
+            }
+
+            if index < 2 {
+                let mut entry = DirectoryEntry::empty();
+                entry.file_type = 4;
+                entry.name[0] = b'.';
+
+                if index == 0 {
+                    entry.ino = exfat_inode_for_path(location.path());
+                    entry.name_len = 1;
+                } else {
+                    entry.name_len = 2;
+                    entry.name[1] = b'.';
+                }
+
+                return Ok(Some(entry));
+            }
+
+            let mut cursor = exfat::fs::DirCursor::new(
+                &volume,
+                &device,
+                directory.first_cluster,
+                directory.contiguous,
+                directory.data_length,
+            );
+            let mut position = 2usize;
+
+            while let Some(entry) = cursor.next_entry().map_err(map_exfat_error)? {
+                if position == index {
+                    let mut output = DirectoryEntry::empty();
+                    let name_len = entry.name_len.min(255);
+                    output.name[..name_len]
+                        .copy_from_slice(&entry.name[..name_len]);
+                    output.name_len = name_len;
+                    output.ino = exfat_inode_for_path(&entry.name[..name_len]);
+                    output.file_type =
+                        if entry.is_directory() { 4 } else { 8 };
+                    return Ok(Some(output));
+                }
+
+                position += 1;
+            }
+
+            Ok(None)
+        }
+        FsKind::Ext4 => {
+            let device = crate::fs::ext4::AtaDevice::new(location.device);
+            let filesystem = ext4_mount_read(&device, location)?;
+            let inode_number =
+                ext4_inode_for_path(&filesystem, location.path())?;
+            let inode = filesystem
+                .read_inode(inode_number)
+                .map_err(map_ext4_error)?;
+
+            if !inode.is_directory {
+                return Err(TransferError::NotFile);
+            }
+
+            let mut position = 0usize;
+            let mut found = None;
+
+            filesystem
+                .for_each_directory_entry(
+                    inode_number,
+                    |entry_inode, name, file_type| {
+                        if position == index {
+                            let mut output = DirectoryEntry::empty();
+                            let name_len = name.len().min(255);
+                            output.name[..name_len]
+                                .copy_from_slice(&name[..name_len]);
+                            output.name_len = name_len;
+                            output.ino = entry_inode as u64;
+                            // ext4 хранит собственные типы (1/2/7), а
+                            // getdents64 ожидает DT_REG/DT_DIR/DT_LNK.
+                            output.file_type = match file_type {
+                                1 => 8,
+                                2 => 4,
+                                7 => 10,
+                                _ => 0,
+                            };
+                            found = Some(output);
+                            false
+                        } else {
+                            position += 1;
+                            true
+                        }
+                    },
+                )
+                .map_err(map_ext4_error)?;
+
+            Ok(found)
+        }
+        FsKind::Other => Err(TransferError::Unsupported),
+    }
+}
+
+/// Создаёт каталог. Права применяются после создания на ext4.
+pub fn make_directory(
+    location: &FileLocation,
+    mode: u32,
+) -> Result<(), TransferError> {
+    match metadata(location) {
+        Ok(_) => return Err(TransferError::AlreadyExists),
+        Err(TransferError::NotFound) => {}
+        Err(error) => return Err(error),
+    }
+
+    match location.kind {
+        FsKind::Exfat => {
+            let device = exfat::AtaDevice::new(location.device);
+            let volume = exfat_mount(location)?;
+            exfat::fs::make_directory(
+                &device,
+                &volume,
+                location.path(),
+                crate::rtc::timestamp(),
+            )
+            .map_err(map_exfat_error)
+        }
+        FsKind::Ext4 => {
+            let device = crate::fs::ext4::AtaDevice::new(location.device);
+            let filesystem = ext4_mount_write(&device, location)?;
+            filesystem
+                .mkdir_path(location.path())
+                .map_err(map_ext4_error)?;
+
+            let permissions = (mode & 0o7777) as u16;
+
+            if permissions != 0o755 {
+                filesystem
+                    .set_mode_path(location.path(), permissions)
+                    .map_err(map_ext4_error)?;
+            }
+
+            Ok(())
+        }
+        FsKind::Other => Err(TransferError::Unsupported),
+    }
+}
+
+/// Удаляет обычный файл (`unlink`).
+pub fn unlink(location: &FileLocation) -> Result<(), TransferError> {
+    match metadata(location) {
+        Ok(metadata) if metadata.is_directory() => {
+            return Err(TransferError::IsDirectory);
+        }
+        Ok(_) => {}
+        Err(error) => return Err(error),
+    }
+
+    match location.kind {
+        FsKind::Exfat => {
+            let device = exfat::AtaDevice::new(location.device);
+            let volume = exfat_mount(location)?;
+            exfat::fs::remove_file(&device, &volume, location.path())
+                .map_err(map_exfat_error)
+        }
+        FsKind::Ext4 => {
+            let device = crate::fs::ext4::AtaDevice::new(location.device);
+            let filesystem = ext4_mount_write(&device, location)?;
+            filesystem
+                .remove_file_path(location.path())
+                .map_err(map_ext4_error)
+        }
+        FsKind::Other => Err(TransferError::Unsupported),
+    }
+}
+
+/// Удаляет пустой каталог (`rmdir`).
+pub fn remove_directory(
+    location: &FileLocation,
+) -> Result<(), TransferError> {
+    match metadata(location) {
+        Ok(metadata) if !metadata.is_directory() => {
+            return Err(TransferError::NotFile);
+        }
+        Ok(_) => {}
+        Err(error) => return Err(error),
+    }
+
+    match location.kind {
+        FsKind::Exfat => {
+            let device = exfat::AtaDevice::new(location.device);
+            let volume = exfat_mount(location)?;
+            exfat::fs::remove_directory(&device, &volume, location.path())
+                .map_err(map_exfat_error)
+        }
+        FsKind::Ext4 => {
+            let device = crate::fs::ext4::AtaDevice::new(location.device);
+            let filesystem = ext4_mount_write(&device, location)?;
+            filesystem
+                .remove_directory_path(location.path())
+                .map_err(map_ext4_error)
+        }
+        FsKind::Other => Err(TransferError::Unsupported),
+    }
+}
+
+/// Меняет права доступа (`chmod`). exFAT не хранит POSIX-права.
+pub fn set_mode(
+    location: &FileLocation,
+    mode: u32,
+) -> Result<(), TransferError> {
+    match location.kind {
+        FsKind::Ext4 => {
+            let device = crate::fs::ext4::AtaDevice::new(location.device);
+            let filesystem = ext4_mount_write(&device, location)?;
+            filesystem
+                .set_mode_path(location.path(), (mode & 0o7777) as u16)
+                .map_err(map_ext4_error)
+        }
+        FsKind::Exfat => Err(TransferError::Unsupported),
+        FsKind::Other => Err(TransferError::Unsupported),
+    }
+}
+
 fn map_exfat_error(error: FsError) -> TransferError {
     match error {
         FsError::PathNotFound | FsError::NotADirectory => {

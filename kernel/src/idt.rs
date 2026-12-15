@@ -167,6 +167,22 @@ pub extern "C" fn syscall_handler(frame: *mut u32) {
         5 => {
             registers[7] = crate::sysfile::open(registers[4], registers[6]) as u32;
         }
+        // unlink(path)
+        10 => {
+            registers[7] = crate::sysfile::unlink(registers[4]) as u32;
+        }
+        // chmod(path, mode)
+        15 => {
+            registers[7] = crate::sysfile::chmod(registers[4], registers[6]) as u32;
+        }
+        // mkdir(path, mode)
+        39 => {
+            registers[7] = crate::sysfile::mkdir(registers[4], registers[6]) as u32;
+        }
+        // rmdir(path)
+        40 => {
+            registers[7] = crate::sysfile::rmdir(registers[4]) as u32;
+        }
         // close(fd)
         6 => {
             registers[7] = crate::sysfile::close(registers[4]) as u32;
@@ -198,6 +214,26 @@ pub extern "C" fn syscall_handler(frame: *mut u32) {
         19 => {
             registers[7] =
                 crate::sysfile::lseek(registers[4], registers[6] as i32, registers[5]) as u32;
+        }
+        // stat64(path, struct stat64 *)
+        195 => {
+            registers[7] = crate::sysfile::stat64(registers[4], registers[6]) as u32;
+        }
+        // lstat64(path, struct stat64 *)
+        196 => {
+            registers[7] = crate::sysfile::lstat64(registers[4], registers[6]) as u32;
+        }
+        // fstat64(fd, struct stat64 *)
+        197 => {
+            registers[7] = crate::sysfile::fstat64(registers[4], registers[6]) as u32;
+        }
+        // getdents64(fd, dirp, count)
+        220 => {
+            registers[7] = crate::sysfile::getdents64(
+                registers[4],
+                registers[6],
+                registers[5],
+            ) as u32;
         }
         // writev(fd, iovec *, iovcnt)
         146 => {

@@ -95,10 +95,12 @@ const MAX_HTREE_LEVELS: u8 = 8;
 
 // Смещения полей inode.
 const INODE_MODE: usize = 0x00;
+const INODE_UID: usize = 0x02;
 const INODE_SIZE_LO: usize = 0x04;
 const INODE_ATIME: usize = 0x08;
 const INODE_CTIME: usize = 0x0C;
 const INODE_MTIME: usize = 0x10;
+const INODE_GID: usize = 0x18;
 const INODE_DTIME: usize = 0x14;
 const INODE_LINKS: usize = 0x1A;
 const INODE_BLOCKS_LO: usize = 0x1C;
@@ -211,9 +213,15 @@ pub struct Superblock {
 pub struct InodeInfo {
     pub number: u32,
     pub mode: u16,
+    pub uid: u16,
+    pub gid: u16,
+    pub links: u16,
     pub size: u64,
     pub flags: u32,
     pub is_directory: bool,
+    pub atime: u32,
+    pub mtime: u32,
+    pub ctime: u32,
     pub first_extent_block: u64,
     pub first_extent_logical: u32,
     pub first_extent_length: u32,
@@ -1745,6 +1753,12 @@ pub fn read_inode(&self, inode_number: u32) -> Result<InodeInfo, Ext4Error> {
     let inode = &raw[..inode_size];
 
     let mode = Self::read_u16(inode, INODE_MODE)?;
+    let uid = Self::read_u16(inode, INODE_UID)?;
+    let gid = Self::read_u16(inode, INODE_GID)?;
+    let links = Self::read_u16(inode, INODE_LINKS)?;
+    let atime = Self::read_u32(inode, INODE_ATIME)?;
+    let mtime = Self::read_u32(inode, INODE_MTIME)?;
+    let ctime = Self::read_u32(inode, INODE_CTIME)?;
     let size_lo = Self::read_u32(inode, INODE_SIZE_LO)? as u64;
     let flags = Self::read_u32(inode, INODE_FLAGS)?;
 
@@ -1788,9 +1802,15 @@ pub fn read_inode(&self, inode_number: u32) -> Result<InodeInfo, Ext4Error> {
     Ok(InodeInfo {
         number: inode_number,
         mode,
+        uid,
+        gid,
+        links,
         size,
         flags,
         is_directory: mode & 0xF000 == 0x4000,
+        atime,
+        mtime,
+        ctime,
         first_extent_block,
         first_extent_logical,
         first_extent_length,
