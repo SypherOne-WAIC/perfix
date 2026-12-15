@@ -50,9 +50,12 @@ struct stat {
 int stat(const char *path, struct stat *buffer);
 int lstat(const char *path, struct stat *buffer);
 int fstat(int fd, struct stat *buffer);
+int fstatat(int dirfd, const char *path, struct stat *buffer, int flags);
 int chmod(const char *path, mode_t mode);
 int fchmod(int fd, mode_t mode);
+int fchmodat(int dirfd, const char *path, mode_t mode);
 int mkdir(const char *path, mode_t mode);
+int mkdirat(int dirfd, const char *path, mode_t mode);
 int chown(const char *path, uid_t owner, gid_t group);
 int fchown(int fd, uid_t owner, gid_t group);
 mode_t umask(mode_t mask);

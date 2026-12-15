@@ -49,8 +49,12 @@ int chdir(const char *path);
 int unlink(const char *path);
 int rmdir(const char *path);
 int link(const char *old_path, const char *new_path);
-int symlink(const char *target, const char *link_path);
-ssize_t readlink(const char *path, char *buffer, size_t size);
+int linkat(int old_dirfd, const char *old_path, int new_dirfd,
+           const char *new_path, int flags);
+int unlinkat(int dirfd, const char *path, int flags);
+int symlinkat(const char *target, int new_dirfd, const char *link_path);
+ssize_t readlinkat(int dirfd, const char *path, char *buffer, size_t size);
+int faccessat(int dirfd, const char *path, int mode);
 int access(const char *path, int mode);
 int isatty(int fd);
 int getpid(void);
@@ -62,6 +66,7 @@ gid_t getgid(void);
 gid_t getegid(void);
 int setuid(uid_t uid);
 int setgid(gid_t gid);
+int fchownat(int dirfd, const char *path, uid_t owner, gid_t group, int flags);
 unsigned int sleep(unsigned int seconds);
 int usleep(unsigned int microseconds);
 

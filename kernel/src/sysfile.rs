@@ -64,6 +64,12 @@ const O_CREAT: u32 = 0o100;
 const O_TRUNC: u32 = 0o1000;
 const O_APPEND: u32 = 0o2000;
 
+const AT_FDCWD: i32 = -100;
+const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
+const AT_REMOVEDIR: u32 = 0x200;
+const AT_SYMLINK_FOLLOW: u32 = 0x400;
+const AT_EMPTY_PATH: u32 = 0x1000;
+
 const SEEK_SET: u32 = 0;
 const SEEK_CUR: u32 = 1;
 const SEEK_END: u32 = 2;
@@ -567,26 +573,23 @@ fn release_description(index: usize) -> i32 {
 
 /// `open(path, flags, mode)`.
 pub fn open(path_pointer: u32, flags: u32, mode: u32) -> i32 {
-    let mut path = [0u8; PATH_MAX];
-    let length = match usercopy::copy_c_string(&mut path, path_pointer) {
-        Some(length) if length > 0 => length,
-        Some(_) => return -errno::EINVAL,
-        None => return -errno::EFAULT,
-    };
-
-    let mut resolved_path = [0u8; PATH_MAX];
-    let location = match shell::parse_file_location(&path[..length], &mut resolved_path) {
+    let location = match resolve_user_path(path_pointer) {
         Ok(location) => location,
-        Err(message) => {
-            let code = if message == b"Path is too long" {
-                errno::ENAMETOOLONG
-            } else {
-                errno::ENOENT
-            };
-            return -code;
-        }
+        Err(error) => return -error,
     };
+    open_from_location(location, flags, mode)
+}
 
+/// `openat(dirfd, path, flags, mode)` (номер Linux i386 295).
+pub fn openat(dirfd: u32, path_pointer: u32, flags: u32, mode: u32) -> i32 {
+    let location = match resolve_at_user_path(dirfd as i32, path_pointer) {
+        Ok(location) => location,
+        Err(error) => return -error,
+    };
+    open_from_location(location, flags, mode)
+}
+
+fn open_from_location(location: FileLocation, flags: u32, mode: u32) -> i32 {
     let credentials = current_credentials();
     let location = match resolve_location(
         location,
@@ -1512,36 +1515,105 @@ fn resolve_location(
         .map_err(transfer_errno)
 }
 
-fn resolve_user_path(path_pointer: u32) -> Result<FileLocation, i32> {
+fn read_path_string(path_pointer: u32) -> Result<([u8; PATH_MAX], usize), i32> {
     let mut path = [0u8; PATH_MAX];
     let length = match usercopy::copy_c_string(&mut path, path_pointer) {
-        Some(length) if length > 0 => length,
-        Some(_) => return Err(errno::EINVAL),
+        Some(length) => length,
         None => return Err(errno::EFAULT),
     };
-
-    let mut resolved_path = [0u8; PATH_MAX];
-    shell::parse_file_location(&path[..length], &mut resolved_path).map_err(
-        |message| {
-            if message == b"Path is too long" {
-                errno::ENAMETOOLONG
-            } else {
-                errno::ENOENT
-            }
-        },
-    )
+    Ok((path, length))
 }
 
-fn stat64_common(
+fn path_parse_error(message: &[u8]) -> i32 {
+    if message == b"Path is too long" {
+        errno::ENAMETOOLONG
+    } else {
+        errno::ENOENT
+    }
+}
+
+/// Возвращает расположение открытого каталога для `*at`-вызовов.
+fn fd_directory_location(fd: u32) -> Result<FileLocation, i32> {
+    let Some(description) = fd_description(fd) else {
+        return Err(errno::EBADF);
+    };
+
+    if description < 0 {
+        return Err(errno::ENOTDIR);
+    }
+
+    let file = slot(description as usize);
+    if !file.used {
+        return Err(errno::EBADF);
+    }
+    if file.pipe >= 0 || !file.directory {
+        return Err(errno::ENOTDIR);
+    }
+
+    file.location().ok_or(errno::EIO)
+}
+
+fn resolve_at_path(dirfd: i32, path: &[u8]) -> Result<FileLocation, i32> {
+    if path.is_empty() {
+        return Err(errno::ENOENT);
+    }
+
+    if path[0] == b'/' || dirfd == AT_FDCWD {
+        let mut resolved_path = [0u8; PATH_MAX];
+        return shell::parse_file_location(path, &mut resolved_path)
+            .map_err(path_parse_error);
+    }
+
+    let base = fd_directory_location(dirfd as u32)?;
+    let base_path = base.path();
+
+    let mut combined = [0u8; PATH_MAX];
+    let mut combined_len = 0usize;
+
+    if base_path == b"/" {
+        combined[0] = b'/';
+        combined_len = 1;
+    } else {
+        if base_path.len() + 1 + path.len() > combined.len() {
+            return Err(errno::ENAMETOOLONG);
+        }
+        combined[..base_path.len()].copy_from_slice(base_path);
+        combined[base_path.len()] = b'/';
+        combined_len = base_path.len() + 1;
+    }
+
+    if combined_len + path.len() > combined.len() {
+        return Err(errno::ENAMETOOLONG);
+    }
+    combined[combined_len..combined_len + path.len()].copy_from_slice(path);
+    combined_len += path.len();
+
+    let mut normalized = [0u8; PATH_MAX];
+    let normalized_len =
+        shell::normalize_absolute(&combined[..combined_len], &mut normalized)
+            .ok_or(errno::ENAMETOOLONG)?;
+
+    base.with_path(&normalized[..normalized_len])
+        .ok_or(errno::ENAMETOOLONG)
+}
+
+fn resolve_at_user_path(
+    dirfd: i32,
     path_pointer: u32,
+) -> Result<FileLocation, i32> {
+    let (path, length) = read_path_string(path_pointer)?;
+    resolve_at_path(dirfd, &path[..length])
+}
+
+fn resolve_user_path(path_pointer: u32) -> Result<FileLocation, i32> {
+    resolve_at_user_path(AT_FDCWD, path_pointer)
+}
+
+fn stat_from_location(
+    location: FileLocation,
     buffer_pointer: u32,
     follow_final: bool,
 ) -> i32 {
-    let location = match resolve_user_path(path_pointer) {
-        Ok(location) => location,
-        Err(error) => return -error,
-    };
-
     let credentials = current_credentials();
     let location = match resolve_location(
         location,
@@ -1567,12 +1639,57 @@ fn stat64_common(
 
 /// `stat64(path, struct stat64 *)` (номер Linux i386 195).
 pub fn stat64(path_pointer: u32, buffer_pointer: u32) -> i32 {
-    stat64_common(path_pointer, buffer_pointer, true)
+    let location = match resolve_user_path(path_pointer) {
+        Ok(location) => location,
+        Err(error) => return -error,
+    };
+    stat_from_location(location, buffer_pointer, true)
 }
 
 /// `lstat64(path, struct stat64 *)` (номер Linux i386 196).
 pub fn lstat64(path_pointer: u32, buffer_pointer: u32) -> i32 {
-    stat64_common(path_pointer, buffer_pointer, false)
+    let location = match resolve_user_path(path_pointer) {
+        Ok(location) => location,
+        Err(error) => return -error,
+    };
+    stat_from_location(location, buffer_pointer, false)
+}
+
+/// `fstatat64(dirfd, path, struct stat64 *, flags)` (номер Linux i386 300).
+pub fn fstatat64(
+    dirfd: u32,
+    path_pointer: u32,
+    buffer_pointer: u32,
+    flags: u32,
+) -> i32 {
+    if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+        return -errno::EINVAL;
+    }
+
+    let (path, length) = match read_path_string(path_pointer) {
+        Ok(value) => value,
+        Err(error) => return -error,
+    };
+
+    if length == 0 {
+        if flags & AT_EMPTY_PATH == 0 {
+            return -errno::ENOENT;
+        }
+        if dirfd as i32 == AT_FDCWD {
+            return -errno::ENOENT;
+        }
+        return fstat64(dirfd, buffer_pointer);
+    }
+
+    let location = match resolve_at_path(dirfd as i32, &path[..length]) {
+        Ok(location) => location,
+        Err(error) => return -error,
+    };
+    stat_from_location(
+        location,
+        buffer_pointer,
+        flags & AT_SYMLINK_NOFOLLOW == 0,
+    )
 }
 
 /// `fstat64(fd, struct stat64 *)` (номер Linux i386 197).
@@ -1722,7 +1839,19 @@ pub fn mkdir(path_pointer: u32, mode: u32) -> i32 {
         Ok(location) => location,
         Err(error) => return -error,
     };
+    mkdir_from_location(location, mode)
+}
 
+/// `mkdirat(dirfd, path, mode)` (номер Linux i386 296).
+pub fn mkdirat(dirfd: u32, path_pointer: u32, mode: u32) -> i32 {
+    let location = match resolve_at_user_path(dirfd as i32, path_pointer) {
+        Ok(location) => location,
+        Err(error) => return -error,
+    };
+    mkdir_from_location(location, mode)
+}
+
+fn mkdir_from_location(location: FileLocation, mode: u32) -> i32 {
     let credentials = current_credentials();
     let location = match resolve_location(
         location,
@@ -1763,7 +1892,10 @@ pub fn rmdir(path_pointer: u32) -> i32 {
         Ok(location) => location,
         Err(error) => return -error,
     };
+    remove_directory_from_location(location)
+}
 
+fn remove_directory_from_location(location: FileLocation) -> i32 {
     let credentials = current_credentials();
     let location = match resolve_location(
         location,
@@ -1793,7 +1925,28 @@ pub fn unlink(path_pointer: u32) -> i32 {
         Ok(location) => location,
         Err(error) => return -error,
     };
+    unlink_from_location(location)
+}
 
+/// `unlinkat(dirfd, path, flags)` (номер Linux i386 301).
+pub fn unlinkat(dirfd: u32, path_pointer: u32, flags: u32) -> i32 {
+    if flags & !AT_REMOVEDIR != 0 {
+        return -errno::EINVAL;
+    }
+
+    let location = match resolve_at_user_path(dirfd as i32, path_pointer) {
+        Ok(location) => location,
+        Err(error) => return -error,
+    };
+
+    if flags & AT_REMOVEDIR != 0 {
+        remove_directory_from_location(location)
+    } else {
+        unlink_from_location(location)
+    }
+}
+
+fn unlink_from_location(location: FileLocation) -> i32 {
     let credentials = current_credentials();
     let location = match resolve_location(
         location,
@@ -1823,7 +1976,19 @@ pub fn chmod(path_pointer: u32, mode: u32) -> i32 {
         Ok(location) => location,
         Err(error) => return -error,
     };
+    chmod_from_location(location, mode)
+}
 
+/// `fchmodat(dirfd, path, mode)` (номер Linux i386 306).
+pub fn fchmodat(dirfd: u32, path_pointer: u32, mode: u32) -> i32 {
+    let location = match resolve_at_user_path(dirfd as i32, path_pointer) {
+        Ok(location) => location,
+        Err(error) => return -error,
+    };
+    chmod_from_location(location, mode)
+}
+
+fn chmod_from_location(location: FileLocation, mode: u32) -> i32 {
     let credentials = current_credentials();
     let location = match resolve_location(
         location,
@@ -1959,11 +2124,62 @@ pub fn chown(path_pointer: u32, owner: u32, group: u32) -> i32 {
         Ok(location) => location,
         Err(error) => return -error,
     };
+    chown_from_location(location, owner, group, true)
+}
 
+/// `fchownat(dirfd, path, owner, group, flags)` (номер Linux i386 298).
+pub fn fchownat(
+    dirfd: u32,
+    path_pointer: u32,
+    owner: u32,
+    group: u32,
+    flags: u32,
+) -> i32 {
+    if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+        return -errno::EINVAL;
+    }
+
+    let (path, length) = match read_path_string(path_pointer) {
+        Ok(value) => value,
+        Err(error) => return -error,
+    };
+
+    if length == 0 {
+        if flags & AT_EMPTY_PATH == 0 {
+            return -errno::ENOENT;
+        }
+        if dirfd as i32 == AT_FDCWD {
+            return -errno::ENOENT;
+        }
+        let location = match fd_location(dirfd) {
+            Ok(location) => location,
+            Err(error) => return error,
+        };
+        return owner_change(&location, owner, group);
+    }
+
+    let location = match resolve_at_path(dirfd as i32, &path[..length]) {
+        Ok(location) => location,
+        Err(error) => return -error,
+    };
+    chown_from_location(
+        location,
+        owner,
+        group,
+        flags & AT_SYMLINK_NOFOLLOW == 0,
+    )
+}
+
+fn chown_from_location(
+    location: FileLocation,
+    owner: u32,
+    group: u32,
+    follow_final: bool,
+) -> i32 {
     let credentials = current_credentials();
     let location = match resolve_location(
         location,
-        true,
+        follow_final,
         credentials.euid,
         credentials.egid,
     ) {
@@ -1994,7 +2210,23 @@ pub fn access(path_pointer: u32, mode: u32) -> i32 {
         Ok(location) => location,
         Err(error) => return -error,
     };
+    access_from_location(location, mode)
+}
 
+/// `faccessat(dirfd, path, mode)` (номер Linux i386 307).
+pub fn faccessat(dirfd: u32, path_pointer: u32, mode: u32) -> i32 {
+    if mode & !7 != 0 {
+        return -errno::EINVAL;
+    }
+
+    let location = match resolve_at_user_path(dirfd as i32, path_pointer) {
+        Ok(location) => location,
+        Err(error) => return -error,
+    };
+    access_from_location(location, mode)
+}
+
+fn access_from_location(location: FileLocation, mode: u32) -> i32 {
     // POSIX `access` проверяет права по реальным uid/gid.
     let credentials = current_credentials();
     let location = match resolve_location(
@@ -2038,26 +2270,57 @@ fn path_is_within(path: &[u8], directory: &[u8]) -> bool {
 
 /// `link(oldpath, newpath)` (номер Linux i386 9).
 pub fn link(old_path_pointer: u32, new_path_pointer: u32) -> i32 {
-    let credentials = current_credentials();
     let old = match resolve_user_path(old_path_pointer) {
         Ok(location) => location,
         Err(error) => return -error,
     };
+    let new = match resolve_user_path(new_path_pointer) {
+        Ok(location) => location,
+        Err(error) => return -error,
+    };
+    link_from_locations(old, new, false)
+}
+
+/// `linkat(olddirfd, oldpath, newdirfd, newpath, flags)` (номер 303).
+pub fn linkat(
+    old_dirfd: u32,
+    old_path_pointer: u32,
+    new_dirfd: u32,
+    new_path_pointer: u32,
+    flags: u32,
+) -> i32 {
+    if flags & !AT_SYMLINK_FOLLOW != 0 {
+        return -errno::EINVAL;
+    }
+
+    let old = match resolve_at_user_path(old_dirfd as i32, old_path_pointer) {
+        Ok(location) => location,
+        Err(error) => return -error,
+    };
+    let new = match resolve_at_user_path(new_dirfd as i32, new_path_pointer) {
+        Ok(location) => location,
+        Err(error) => return -error,
+    };
+    link_from_locations(old, new, flags & AT_SYMLINK_FOLLOW != 0)
+}
+
+fn link_from_locations(
+    old_location: FileLocation,
+    new_location: FileLocation,
+    follow_old: bool,
+) -> i32 {
+    let credentials = current_credentials();
     let old = match resolve_location(
-        old,
-        false,
+        old_location,
+        follow_old,
         credentials.euid,
         credentials.egid,
     ) {
         Ok(location) => location,
         Err(error) => return error,
     };
-    let new = match resolve_user_path(new_path_pointer) {
-        Ok(location) => location,
-        Err(error) => return -error,
-    };
     let new = match resolve_location(
-        new,
+        new_location,
         false,
         credentials.euid,
         credentials.egid,
@@ -2094,13 +2357,42 @@ pub fn link(old_path_pointer: u32, new_path_pointer: u32) -> i32 {
 
 /// `rename(oldpath, newpath)` (номер Linux i386 38).
 pub fn rename(old_path_pointer: u32, new_path_pointer: u32) -> i32 {
-    let credentials = current_credentials();
     let old = match resolve_user_path(old_path_pointer) {
         Ok(location) => location,
         Err(error) => return -error,
     };
+    let new = match resolve_user_path(new_path_pointer) {
+        Ok(location) => location,
+        Err(error) => return -error,
+    };
+    rename_from_locations(old, new)
+}
+
+/// `renameat(olddirfd, oldpath, newdirfd, newpath)` (номер 302).
+pub fn renameat(
+    old_dirfd: u32,
+    old_path_pointer: u32,
+    new_dirfd: u32,
+    new_path_pointer: u32,
+) -> i32 {
+    let old = match resolve_at_user_path(old_dirfd as i32, old_path_pointer) {
+        Ok(location) => location,
+        Err(error) => return -error,
+    };
+    let new = match resolve_at_user_path(new_dirfd as i32, new_path_pointer) {
+        Ok(location) => location,
+        Err(error) => return -error,
+    };
+    rename_from_locations(old, new)
+}
+
+fn rename_from_locations(
+    old_location: FileLocation,
+    new_location: FileLocation,
+) -> i32 {
+    let credentials = current_credentials();
     let old = match resolve_location(
-        old,
+        old_location,
         false,
         credentials.euid,
         credentials.egid,
@@ -2108,12 +2400,8 @@ pub fn rename(old_path_pointer: u32, new_path_pointer: u32) -> i32 {
         Ok(location) => location,
         Err(error) => return error,
     };
-    let new = match resolve_user_path(new_path_pointer) {
-        Ok(location) => location,
-        Err(error) => return -error,
-    };
     let new = match resolve_location(
-        new,
+        new_location,
         false,
         credentials.euid,
         credentials.egid,
@@ -2179,11 +2467,33 @@ pub fn symlink(target_pointer: u32, path_pointer: u32) -> i32 {
         return -errno::ENOENT;
     }
 
-    let credentials = current_credentials();
     let location = match resolve_user_path(path_pointer) {
         Ok(location) => location,
         Err(error) => return -error,
     };
+    symlink_from_location(&target[..target_len], location)
+}
+
+/// `symlinkat(target, newdirfd, linkpath)` (номер Linux i386 304).
+pub fn symlinkat(target_pointer: u32, dirfd: u32, path_pointer: u32) -> i32 {
+    let mut target = [0u8; PATH_MAX];
+    let target_len = match usercopy::copy_c_string(&mut target, target_pointer) {
+        Some(length) => length,
+        None => return -errno::EFAULT,
+    };
+    if target_len == 0 {
+        return -errno::ENOENT;
+    }
+
+    let location = match resolve_at_user_path(dirfd as i32, path_pointer) {
+        Ok(location) => location,
+        Err(error) => return -error,
+    };
+    symlink_from_location(&target[..target_len], location)
+}
+
+fn symlink_from_location(target: &[u8], location: FileLocation) -> i32 {
+    let credentials = current_credentials();
     let location = match resolve_location(
         location,
         false,
@@ -2209,7 +2519,7 @@ pub fn symlink(target_pointer: u32, path_pointer: u32) -> i32 {
         Err(error) => return transfer_errno(error),
     }
 
-    if let Err(error) = fs::make_symlink(&target[..target_len], &location) {
+    if let Err(error) = fs::make_symlink(target, &location) {
         return transfer_errno(error);
     }
 
@@ -2235,11 +2545,40 @@ pub fn readlink(path_pointer: u32, buffer_pointer: u32, size: u32) -> i32 {
         return -errno::EFAULT;
     }
 
-    let credentials = current_credentials();
     let location = match resolve_user_path(path_pointer) {
         Ok(location) => location,
         Err(error) => return -error,
     };
+    readlink_from_location(location, buffer_pointer, size)
+}
+
+/// `readlinkat(dirfd, path, buf, bufsiz)` (номер Linux i386 305).
+pub fn readlinkat(
+    dirfd: u32,
+    path_pointer: u32,
+    buffer_pointer: u32,
+    size: u32,
+) -> i32 {
+    if size == 0 {
+        return -errno::EINVAL;
+    }
+    if buffer_pointer == 0 {
+        return -errno::EFAULT;
+    }
+
+    let location = match resolve_at_user_path(dirfd as i32, path_pointer) {
+        Ok(location) => location,
+        Err(error) => return -error,
+    };
+    readlink_from_location(location, buffer_pointer, size)
+}
+
+fn readlink_from_location(
+    location: FileLocation,
+    buffer_pointer: u32,
+    size: u32,
+) -> i32 {
+    let credentials = current_credentials();
     let location = match resolve_location(
         location,
         false,

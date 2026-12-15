@@ -2081,6 +2081,105 @@ int rename(const char *old_path, const char *new_path)
     return -1;
 }
 
+int renameat(int old_dirfd, const char *old_path, int new_dirfd,
+             const char *new_path)
+{
+    (void)old_dirfd;
+    (void)old_path;
+    (void)new_dirfd;
+    (void)new_path;
+    errno = ENOSYS;
+    return -1;
+}
+
+int unlinkat(int dirfd, const char *path, int flags)
+{
+    (void)dirfd;
+    (void)path;
+    (void)flags;
+    errno = ENOSYS;
+    return -1;
+}
+
+int linkat(int old_dirfd, const char *old_path, int new_dirfd,
+           const char *new_path, int flags)
+{
+    (void)old_dirfd;
+    (void)old_path;
+    (void)new_dirfd;
+    (void)new_path;
+    (void)flags;
+    errno = ENOSYS;
+    return -1;
+}
+
+int symlinkat(const char *target, int new_dirfd, const char *link_path)
+{
+    (void)target;
+    (void)new_dirfd;
+    (void)link_path;
+    errno = ENOSYS;
+    return -1;
+}
+
+ssize_t readlinkat(int dirfd, const char *path, char *buffer, size_t size)
+{
+    (void)dirfd;
+    (void)path;
+    (void)buffer;
+    (void)size;
+    errno = ENOSYS;
+    return -1;
+}
+
+int fstatat(int dirfd, const char *path, struct stat *buffer, int flags)
+{
+    (void)dirfd;
+    (void)path;
+    (void)buffer;
+    (void)flags;
+    errno = ENOSYS;
+    return -1;
+}
+
+int fchmodat(int dirfd, const char *path, mode_t mode)
+{
+    (void)dirfd;
+    (void)path;
+    (void)mode;
+    errno = ENOSYS;
+    return -1;
+}
+
+int mkdirat(int dirfd, const char *path, mode_t mode)
+{
+    (void)dirfd;
+    (void)path;
+    (void)mode;
+    errno = ENOSYS;
+    return -1;
+}
+
+int fchownat(int dirfd, const char *path, uid_t owner, gid_t group, int flags)
+{
+    (void)dirfd;
+    (void)path;
+    (void)owner;
+    (void)group;
+    (void)flags;
+    errno = ENOSYS;
+    return -1;
+}
+
+int faccessat(int dirfd, const char *path, int mode)
+{
+    (void)dirfd;
+    (void)path;
+    (void)mode;
+    errno = ENOSYS;
+    return -1;
+}
+
 int link(const char *old_path, const char *new_path)
 {
     (void)old_path;

@@ -72,6 +72,8 @@ void clearerr(FILE *stream);
 int fileno(FILE *stream);
 int remove(const char *path);
 int rename(const char *old_path, const char *new_path);
+int renameat(int old_dirfd, const char *old_path, int new_dirfd,
+             const char *new_path);
 void perror(const char *prefix);
 
 #ifdef __cplusplus
