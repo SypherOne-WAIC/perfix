@@ -84,6 +84,9 @@ fn transfer_errno(error: fs::TransferError) -> i32 {
         TransferError::PermissionDenied => errno::EACCES,
         TransferError::DirectoryNotEmpty => errno::ENOTEMPTY,
         TransferError::InvalidName => errno::EINVAL,
+        TransferError::CrossDevice => errno::EXDEV,
+        TransferError::Loop => errno::ELOOP,
+        TransferError::NameTooLong => errno::ENAMETOOLONG,
         TransferError::PartitionNotFound | TransferError::NotExfat => errno::ENODEV,
         _ => errno::EIO,
     }
@@ -584,6 +587,17 @@ pub fn open(path_pointer: u32, flags: u32, mode: u32) -> i32 {
         }
     };
 
+    let credentials = current_credentials();
+    let location = match resolve_location(
+        location,
+        true,
+        credentials.euid,
+        credentials.egid,
+    ) {
+        Ok(location) => location,
+        Err(error) => return error,
+    };
+
     // Дескриптор проверяем до создания/усечения файла: при EMFILE
     // побочных изменений на диске быть не должно.
     let fd = match allocate_fd() {
@@ -596,7 +610,6 @@ pub fn open(path_pointer: u32, flags: u32, mode: u32) -> i32 {
     let writable = access == O_WRONLY || access == O_RDWR;
     let create = flags & O_CREAT != 0;
     let truncate = flags & O_TRUNC != 0;
-    let credentials = current_credentials();
 
     let mut directory = false;
     let mut size = match fs::metadata(&location) {
@@ -1489,6 +1502,16 @@ fn copy_stat64(pointer: u32, meta: &fs::Metadata) -> i32 {
     }
 }
 
+fn resolve_location(
+    location: FileLocation,
+    follow_final: bool,
+    uid: u32,
+    gid: u32,
+) -> Result<FileLocation, i32> {
+    fs::resolve_path(&location, follow_final, uid, gid)
+        .map_err(transfer_errno)
+}
+
 fn resolve_user_path(path_pointer: u32) -> Result<FileLocation, i32> {
     let mut path = [0u8; PATH_MAX];
     let length = match usercopy::copy_c_string(&mut path, path_pointer) {
@@ -1509,14 +1532,26 @@ fn resolve_user_path(path_pointer: u32) -> Result<FileLocation, i32> {
     )
 }
 
-/// `stat64(path, struct stat64 *)` (номер Linux i386 195).
-pub fn stat64(path_pointer: u32, buffer_pointer: u32) -> i32 {
+fn stat64_common(
+    path_pointer: u32,
+    buffer_pointer: u32,
+    follow_final: bool,
+) -> i32 {
     let location = match resolve_user_path(path_pointer) {
         Ok(location) => location,
         Err(error) => return -error,
     };
 
     let credentials = current_credentials();
+    let location = match resolve_location(
+        location,
+        follow_final,
+        credentials.euid,
+        credentials.egid,
+    ) {
+        Ok(location) => location,
+        Err(error) => return error,
+    };
 
     if let Err(error) =
         fs::check_traverse(&location, credentials.euid, credentials.egid)
@@ -1530,9 +1565,14 @@ pub fn stat64(path_pointer: u32, buffer_pointer: u32) -> i32 {
     }
 }
 
-/// `lstat64`: символических ссылок пока нет, поэтому совпадает со `stat64`.
+/// `stat64(path, struct stat64 *)` (номер Linux i386 195).
+pub fn stat64(path_pointer: u32, buffer_pointer: u32) -> i32 {
+    stat64_common(path_pointer, buffer_pointer, true)
+}
+
+/// `lstat64(path, struct stat64 *)` (номер Linux i386 196).
 pub fn lstat64(path_pointer: u32, buffer_pointer: u32) -> i32 {
-    stat64(path_pointer, buffer_pointer)
+    stat64_common(path_pointer, buffer_pointer, false)
 }
 
 /// `fstat64(fd, struct stat64 *)` (номер Linux i386 197).
@@ -1684,6 +1724,15 @@ pub fn mkdir(path_pointer: u32, mode: u32) -> i32 {
     };
 
     let credentials = current_credentials();
+    let location = match resolve_location(
+        location,
+        false,
+        credentials.euid,
+        credentials.egid,
+    ) {
+        Ok(location) => location,
+        Err(error) => return error,
+    };
 
     if let Err(error) =
         fs::check_parent(&location, credentials.euid, credentials.egid, true)
@@ -1716,6 +1765,15 @@ pub fn rmdir(path_pointer: u32) -> i32 {
     };
 
     let credentials = current_credentials();
+    let location = match resolve_location(
+        location,
+        false,
+        credentials.euid,
+        credentials.egid,
+    ) {
+        Ok(location) => location,
+        Err(error) => return error,
+    };
 
     if let Err(error) =
         fs::check_parent(&location, credentials.euid, credentials.egid, true)
@@ -1737,6 +1795,15 @@ pub fn unlink(path_pointer: u32) -> i32 {
     };
 
     let credentials = current_credentials();
+    let location = match resolve_location(
+        location,
+        false,
+        credentials.euid,
+        credentials.egid,
+    ) {
+        Ok(location) => location,
+        Err(error) => return error,
+    };
 
     if let Err(error) =
         fs::check_parent(&location, credentials.euid, credentials.egid, true)
@@ -1758,6 +1825,15 @@ pub fn chmod(path_pointer: u32, mode: u32) -> i32 {
     };
 
     let credentials = current_credentials();
+    let location = match resolve_location(
+        location,
+        true,
+        credentials.euid,
+        credentials.egid,
+    ) {
+        Ok(location) => location,
+        Err(error) => return error,
+    };
 
     if let Err(error) =
         fs::check_traverse(&location, credentials.euid, credentials.egid)
@@ -1884,6 +1960,17 @@ pub fn chown(path_pointer: u32, owner: u32, group: u32) -> i32 {
         Err(error) => return -error,
     };
 
+    let credentials = current_credentials();
+    let location = match resolve_location(
+        location,
+        true,
+        credentials.euid,
+        credentials.egid,
+    ) {
+        Ok(location) => location,
+        Err(error) => return error,
+    };
+
     owner_change(&location, owner, group)
 }
 
@@ -1910,6 +1997,15 @@ pub fn access(path_pointer: u32, mode: u32) -> i32 {
 
     // POSIX `access` проверяет права по реальным uid/gid.
     let credentials = current_credentials();
+    let location = match resolve_location(
+        location,
+        true,
+        credentials.uid,
+        credentials.gid,
+    ) {
+        Ok(location) => location,
+        Err(error) => return error,
+    };
 
     if let Err(error) =
         fs::check_traverse(&location, credentials.uid, credentials.gid)
@@ -1931,4 +2027,246 @@ pub fn access(path_pointer: u32, mode: u32) -> i32 {
     } else {
         -errno::EACCES
     }
+}
+
+
+fn path_is_within(path: &[u8], directory: &[u8]) -> bool {
+    path.len() > directory.len()
+        && &path[..directory.len()] == directory
+        && path[directory.len()] == b'/'
+}
+
+/// `link(oldpath, newpath)` (номер Linux i386 9).
+pub fn link(old_path_pointer: u32, new_path_pointer: u32) -> i32 {
+    let credentials = current_credentials();
+    let old = match resolve_user_path(old_path_pointer) {
+        Ok(location) => location,
+        Err(error) => return -error,
+    };
+    let old = match resolve_location(
+        old,
+        false,
+        credentials.euid,
+        credentials.egid,
+    ) {
+        Ok(location) => location,
+        Err(error) => return error,
+    };
+    let new = match resolve_user_path(new_path_pointer) {
+        Ok(location) => location,
+        Err(error) => return -error,
+    };
+    let new = match resolve_location(
+        new,
+        false,
+        credentials.euid,
+        credentials.egid,
+    ) {
+        Ok(location) => location,
+        Err(error) => return error,
+    };
+
+    let old_metadata = match fs::metadata(&old) {
+        Ok(metadata) => metadata,
+        Err(error) => return transfer_errno(error),
+    };
+    if old_metadata.is_directory() {
+        return -errno::EPERM;
+    }
+
+    if let Err(error) =
+        fs::check_parent(&new, credentials.euid, credentials.egid, true)
+    {
+        return transfer_errno(error);
+    }
+
+    match fs::metadata(&new) {
+        Ok(_) => return -errno::EEXIST,
+        Err(fs::TransferError::NotFound) => {}
+        Err(error) => return transfer_errno(error),
+    }
+
+    match fs::hard_link(&old, &new) {
+        Ok(()) => 0,
+        Err(error) => transfer_errno(error),
+    }
+}
+
+/// `rename(oldpath, newpath)` (номер Linux i386 38).
+pub fn rename(old_path_pointer: u32, new_path_pointer: u32) -> i32 {
+    let credentials = current_credentials();
+    let old = match resolve_user_path(old_path_pointer) {
+        Ok(location) => location,
+        Err(error) => return -error,
+    };
+    let old = match resolve_location(
+        old,
+        false,
+        credentials.euid,
+        credentials.egid,
+    ) {
+        Ok(location) => location,
+        Err(error) => return error,
+    };
+    let new = match resolve_user_path(new_path_pointer) {
+        Ok(location) => location,
+        Err(error) => return -error,
+    };
+    let new = match resolve_location(
+        new,
+        false,
+        credentials.euid,
+        credentials.egid,
+    ) {
+        Ok(location) => location,
+        Err(error) => return error,
+    };
+
+    if old.path() == b"/" || new.path() == b"/" {
+        return -errno::EBUSY;
+    }
+
+    let old_metadata = match fs::metadata(&old) {
+        Ok(metadata) => metadata,
+        Err(error) => return transfer_errno(error),
+    };
+    let new_metadata = match fs::metadata(&new) {
+        Ok(metadata) => Some(metadata),
+        Err(fs::TransferError::NotFound) => None,
+        Err(error) => return transfer_errno(error),
+    };
+
+    if old_metadata.is_directory() {
+        if path_is_within(new.path(), old.path()) {
+            return -errno::EINVAL;
+        }
+        if let Some(destination) = new_metadata {
+            if !destination.is_directory() {
+                return -errno::ENOTDIR;
+            }
+        }
+    } else if let Some(destination) = new_metadata {
+        if destination.is_directory() {
+            return -errno::EISDIR;
+        }
+    }
+
+    if let Err(error) =
+        fs::check_parent(&old, credentials.euid, credentials.egid, true)
+    {
+        return transfer_errno(error);
+    }
+    if let Err(error) =
+        fs::check_parent(&new, credentials.euid, credentials.egid, true)
+    {
+        return transfer_errno(error);
+    }
+
+    match fs::rename(&old, &new) {
+        Ok(()) => 0,
+        Err(error) => transfer_errno(error),
+    }
+}
+
+/// `symlink(target, linkpath)` (номер Linux i386 83).
+pub fn symlink(target_pointer: u32, path_pointer: u32) -> i32 {
+    let mut target = [0u8; PATH_MAX];
+    let target_len = match usercopy::copy_c_string(&mut target, target_pointer) {
+        Some(length) => length,
+        None => return -errno::EFAULT,
+    };
+    if target_len == 0 {
+        return -errno::ENOENT;
+    }
+
+    let credentials = current_credentials();
+    let location = match resolve_user_path(path_pointer) {
+        Ok(location) => location,
+        Err(error) => return -error,
+    };
+    let location = match resolve_location(
+        location,
+        false,
+        credentials.euid,
+        credentials.egid,
+    ) {
+        Ok(location) => location,
+        Err(error) => return error,
+    };
+
+    if let Err(error) = fs::check_parent(
+        &location,
+        credentials.euid,
+        credentials.egid,
+        true,
+    ) {
+        return transfer_errno(error);
+    }
+
+    match fs::metadata(&location) {
+        Ok(_) => return -errno::EEXIST,
+        Err(fs::TransferError::NotFound) => {}
+        Err(error) => return transfer_errno(error),
+    }
+
+    if let Err(error) = fs::make_symlink(&target[..target_len], &location) {
+        return transfer_errno(error);
+    }
+
+    if location.kind == FsKind::Ext4 {
+        if let Err(error) = fs::set_owner(
+            &location,
+            credentials.euid,
+            credentials.egid,
+        ) {
+            return transfer_errno(error);
+        }
+    }
+
+    0
+}
+
+/// `readlink(path, buf, bufsiz)` (номер Linux i386 85).
+pub fn readlink(path_pointer: u32, buffer_pointer: u32, size: u32) -> i32 {
+    if size == 0 {
+        return -errno::EINVAL;
+    }
+    if buffer_pointer == 0 {
+        return -errno::EFAULT;
+    }
+
+    let credentials = current_credentials();
+    let location = match resolve_user_path(path_pointer) {
+        Ok(location) => location,
+        Err(error) => return -error,
+    };
+    let location = match resolve_location(
+        location,
+        false,
+        credentials.euid,
+        credentials.egid,
+    ) {
+        Ok(location) => location,
+        Err(error) => return error,
+    };
+
+    let metadata = match fs::metadata(&location) {
+        Ok(metadata) => metadata,
+        Err(error) => return transfer_errno(error),
+    };
+    if !metadata.is_symlink() {
+        return -errno::EINVAL;
+    }
+
+    let mut target = [0u8; PATH_MAX];
+    let length = match fs::read_link(&location, &mut target) {
+        Ok(length) => length,
+        Err(error) => return transfer_errno(error),
+    };
+    let count = core::cmp::min(length, size as usize);
+    if count > 0 && !usercopy::copy_to_user(buffer_pointer, &target[..count]) {
+        return -errno::EFAULT;
+    }
+
+    count as i32
 }

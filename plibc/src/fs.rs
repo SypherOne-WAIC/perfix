@@ -51,6 +51,14 @@ const SYS_FCHMOD: u32 = 94;
 const SYS_FCHOWN: u32 = 95;
 #[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
 const SYS_CHOWN: u32 = 182;
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+const SYS_LINK: u32 = 9;
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+const SYS_RENAME: u32 = 38;
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+const SYS_SYMLINK: u32 = 83;
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+const SYS_READLINK: u32 = 85;
 
 #[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
 unsafe extern "C" {
@@ -363,6 +371,79 @@ pub unsafe extern "C" fn setuid(uid: u32) -> c_int {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn setgid(gid: u32) -> c_int {
     let result = unsafe { syscall1(SYS_SETGID, gid as usize) };
+
+    if result < 0 {
+        return from_syscall(result) as c_int;
+    }
+
+    0
+}
+
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn link(
+    old_path: *const c_char,
+    new_path: *const c_char,
+) -> c_int {
+    unsafe { two_path_call(SYS_LINK, old_path, new_path) }
+}
+
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rename(
+    old_path: *const c_char,
+    new_path: *const c_char,
+) -> c_int {
+    unsafe { two_path_call(SYS_RENAME, old_path, new_path) }
+}
+
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn symlink(
+    target: *const c_char,
+    link_path: *const c_char,
+) -> c_int {
+    unsafe { two_path_call(SYS_SYMLINK, target, link_path) }
+}
+
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn readlink(
+    path: *const c_char,
+    buffer: *mut c_char,
+    size: usize,
+) -> isize {
+    if path.is_null() || buffer.is_null() {
+        unsafe {
+            crate::errno::errno = EINVAL;
+        }
+        return -1;
+    }
+
+    let result = unsafe {
+        syscall3(SYS_READLINK, path as usize, buffer as usize, size)
+    };
+
+    if result < 0 && result >= -4095 {
+        from_syscall(result)
+    } else {
+        result
+    }
+}
+
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+unsafe fn two_path_call(
+    number: u32,
+    first: *const c_char,
+    second: *const c_char,
+) -> c_int {
+    if first.is_null() || second.is_null() {
+        return fail(EINVAL);
+    }
+
+    let result = unsafe {
+        syscall3(number, first as usize, second as usize, 0)
+    };
 
     if result < 0 {
         return from_syscall(result) as c_int;

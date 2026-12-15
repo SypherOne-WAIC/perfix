@@ -2073,12 +2073,39 @@ int remove(const char *path)
     return 0;
 }
 
+#ifndef __i386__
 int rename(const char *old_path, const char *new_path)
 {
     (void)old_path;
     (void)new_path;
     return -1;
 }
+
+int link(const char *old_path, const char *new_path)
+{
+    (void)old_path;
+    (void)new_path;
+    errno = ENOSYS;
+    return -1;
+}
+
+int symlink(const char *target, const char *link_path)
+{
+    (void)target;
+    (void)link_path;
+    errno = ENOSYS;
+    return -1;
+}
+
+ssize_t readlink(const char *path, char *buffer, size_t size)
+{
+    (void)path;
+    (void)buffer;
+    (void)size;
+    errno = ENOSYS;
+    return -1;
+}
+#endif
 
 #ifndef __i386__
 int access(const char *path, int mode)

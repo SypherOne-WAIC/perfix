@@ -2296,6 +2296,14 @@ fn free_classic_tree(&self, inode: &mut [u8]) -> Result<(), Ext4Error> {
 /// Освобождает блоки inode, выбирая extent- или классический формат.
 fn free_inode_blocks(&self, inode: &mut [u8]) -> Result<(), Ext4Error> {
     let flags = Self::read_u32(inode, INODE_FLAGS)?;
+    let mode = Self::read_u16(inode, INODE_MODE)?;
+    let size = Self::read_u32(inode, INODE_SIZE_LO)?;
+
+    // Быстрая символическая ссылка хранит цель прямо в i_block;
+    // там нет указателей на блоки, которые можно освобождать.
+    if mode & 0xF000 == 0xA000 && size <= 60 && flags & EXT4_EXTENTS_FL == 0 {
+        return Ok(());
+    }
 
     if flags & EXT4_EXTENTS_FL == 0 {
         return self.free_classic_tree(inode);
@@ -2772,7 +2780,8 @@ pub fn read_file(
     self.read_inode_raw(inode_number, &mut inode)?;
 
     let mode = Self::read_u16(&inode, INODE_MODE)?;
-    if mode & 0xF000 != 0x8000 {
+    let file_type = mode & 0xF000;
+    if file_type != 0x8000 && file_type != 0xA000 {
         return Err(Ext4Error::InvalidGeometry);
     }
 
@@ -2782,6 +2791,15 @@ pub fn read_file(
 
     if offset >= size || output.is_empty() {
         return Ok(0);
+    }
+
+    let flags = Self::read_u32(&inode, INODE_FLAGS)?;
+    if file_type == 0xA000 && size <= 60 && flags & EXT4_EXTENTS_FL == 0 {
+        let available = size - offset;
+        let count = core::cmp::min(output.len() as u64, available) as usize;
+        let start = INODE_BLOCK + offset as usize;
+        output[..count].copy_from_slice(&inode[start..start + count]);
+        return Ok(count);
     }
 
     let block_size = self.block_size() as u64;
@@ -3572,7 +3590,11 @@ fn add_directory_entry(
     Ok(())
 }
 
-fn create_inode(&self, data: &[u8]) -> Result<u32, Ext4Error> {
+fn create_inode_with_mode(
+    &self,
+    data: &[u8],
+    inode_mode: u16,
+) -> Result<u32, Ext4Error> {
     self.ensure_writable()?;
 
     let inode_size = self.superblock.inode_size as usize;
@@ -3614,7 +3636,7 @@ fn create_inode(&self, data: &[u8]) -> Result<u32, Ext4Error> {
         }
     };
 
-    Self::write_u16(&mut inode, INODE_MODE, 0x81A4);
+    Self::write_u16(&mut inode, INODE_MODE, inode_mode);
     Self::write_u16(&mut inode, INODE_LINKS, 1);
     Self::write_u32(
         &mut inode,
@@ -3692,7 +3714,7 @@ pub fn create_file(
         return Err(Ext4Error::InvalidGeometry);
     }
 
-    let inode_number = self.create_inode(data)?;
+    let inode_number = self.create_inode_with_mode(data, 0x81A4)?;
 
     if let Err(error) =
         self.add_directory_entry(parent_inode, name, inode_number, 1)
@@ -4112,6 +4134,386 @@ pub fn write_file_contents(
     Ok(())
 }
 
+/// Разбирает абсолютный путь на родительский каталог и последнее имя.
+fn resolve_parent_path<'p>(
+    &self,
+    path: &'p [u8],
+) -> Result<(u32, &'p [u8]), Ext4Error> {
+    let mut parent = 2u32;
+    let mut name: &[u8] = b"";
+
+    for component in path.split(|&byte| byte == b'/') {
+        if component.is_empty() || component == b"." {
+            continue;
+        }
+
+        if !name.is_empty() {
+            parent = self
+                .find_directory_entry(parent, name)?
+                .ok_or(Ext4Error::OutOfBounds)?;
+            if !self.read_inode(parent)?.is_directory {
+                return Err(Ext4Error::InvalidGeometry);
+            }
+        }
+
+        name = component;
+    }
+
+    if name.is_empty() || name == b"." || name == b".." || name.len() > 255 {
+        return Err(Ext4Error::InvalidGeometry);
+    }
+
+    Ok((parent, name))
+}
+
+fn directory_type_for_mode(&self, mode: u16) -> u8 {
+    match mode & 0xF000 {
+        0x4000 => 2,
+        0x8000 => 1,
+        0xA000 => 7,
+        _ => 0,
+    }
+}
+
+fn change_inode_links(
+    &self,
+    inode_number: u32,
+    increase: bool,
+) -> Result<(), Ext4Error> {
+    self.ensure_writable()?;
+
+    let mut inode = [0u8; INODE_SIZE_MAX];
+    self.read_inode_raw(inode_number, &mut inode)?;
+    let links = Self::read_u16(&inode, INODE_LINKS)?;
+
+    let updated = if increase {
+        if links == u16::MAX {
+            return Err(Ext4Error::NoSpace);
+        }
+        links + 1
+    } else {
+        if links == 0 {
+            return Err(Ext4Error::InvalidGeometry);
+        }
+        links - 1
+    };
+
+    Self::write_u16(&mut inode, INODE_LINKS, updated);
+    Self::write_u32(&mut inode, INODE_CTIME, DEFAULT_EXT4_TIME);
+    self.write_inode_raw(inode_number, &mut inode)
+}
+
+/// Обновляет запись ".." каталога при переносе в другой родитель.
+fn set_directory_parent(
+    &self,
+    directory_inode: u32,
+    new_parent: u32,
+) -> Result<(), Ext4Error> {
+    self.ensure_writable()?;
+
+    let inode_size = self.superblock.inode_size as usize;
+    if inode_size > INODE_SIZE_MAX {
+        return Err(Ext4Error::UnsupportedFeature);
+    }
+
+    let mut directory = [0u8; INODE_SIZE_MAX];
+    self.read_inode_raw(directory_inode, &mut directory)?;
+    let mode = Self::read_u16(&directory, INODE_MODE)?;
+    if mode & 0xF000 != 0x4000 {
+        return Err(Ext4Error::InvalidGeometry);
+    }
+
+    let generation = Self::read_u32(&directory, INODE_GENERATION)?;
+    let block_size = self.block_size() as usize;
+    let size = Self::read_u32(&directory, INODE_SIZE_LO)? as u64;
+    let blocks = ((size + block_size as u64 - 1) / block_size as u64)
+        as usize;
+    let limit = self.dir_data_limit();
+
+    for logical in 0..blocks {
+        let physical = match self.inode_extent_map(
+            &directory[..inode_size],
+            logical as u32,
+        )? {
+            ExtentMap::Data(block) => block,
+            ExtentMap::Zero => continue,
+        };
+
+        let mut block = [0u8; 4096];
+        self.read_block(physical, &mut block)?;
+        let mut offset = 0usize;
+
+        while offset + 8 <= limit {
+            let inode = u32::from_le_bytes([
+                block[offset],
+                block[offset + 1],
+                block[offset + 2],
+                block[offset + 3],
+            ]);
+            let rec_len = u16::from_le_bytes([
+                block[offset + 4],
+                block[offset + 5],
+            ]) as usize;
+            let name_len = self.dir_name_len(&block, offset);
+
+            if rec_len < 8 || offset + rec_len > limit {
+                return Err(Ext4Error::InvalidGeometry);
+            }
+            if name_len > rec_len - 8 {
+                return Err(Ext4Error::InvalidGeometry);
+            }
+
+            if inode != 0
+                && name_len == 2
+                && &block[offset + 8..offset + 10] == b".."
+            {
+                Self::write_u32(&mut block, offset, new_parent);
+                self.set_dir_tail_checksum(
+                    directory_inode,
+                    generation,
+                    &mut block,
+                );
+                self.write_block(physical, &block)?;
+                self.touch_inode_times(&mut directory);
+                self.write_inode_raw(directory_inode, &mut directory)?;
+                return Ok(());
+            }
+
+            offset += rec_len;
+        }
+    }
+
+    Err(Ext4Error::InvalidGeometry)
+}
+
+/// Создаёт inode символической ссылки: короткие цели хранятся
+/// непосредственно в `i_block` (fast symlink), длинные — в блоках данных.
+fn create_symlink_inode(&self, target: &[u8]) -> Result<u32, Ext4Error> {
+    if target.len() > 60 {
+        return self.create_inode_with_mode(target, 0xA1FF);
+    }
+
+    self.ensure_writable()?;
+    let inode_size = self.superblock.inode_size as usize;
+    if inode_size > INODE_SIZE_MAX {
+        return Err(Ext4Error::UnsupportedFeature);
+    }
+
+    let inode_number = self.allocate_inode(false)?;
+    let mut inode = [0u8; INODE_SIZE_MAX];
+    Self::write_u16(&mut inode, INODE_MODE, 0xA1FF);
+    Self::write_u16(&mut inode, INODE_LINKS, 1);
+    Self::write_u32(&mut inode, INODE_FLAGS, 0);
+    Self::write_u32(&mut inode, INODE_DTIME, 0);
+    Self::write_u32(&mut inode, INODE_SIZE_LO, target.len() as u32);
+
+    if inode_size > 128 {
+        let mut extra = self.superblock.want_extra_isize as usize;
+        if extra < 32 {
+            extra = 32;
+        }
+        extra &= !3;
+        if extra > inode_size - 128 {
+            extra = inode_size - 128;
+        }
+        Self::write_u16(&mut inode, INODE_EXTRA_ISIZE, extra as u16);
+    }
+
+    inode[INODE_BLOCK..INODE_BLOCK + target.len()].copy_from_slice(target);
+    self.touch_inode_times(&mut inode);
+
+    if let Err(error) = self.write_inode_raw(inode_number, &mut inode) {
+        let _ = self.free_inode(inode_number, false);
+        return Err(error);
+    }
+
+    Ok(inode_number)
+}
+
+/// Создаёт символическую ссылку. Короткая цель хранится в inode,
+/// длинная — в блоках данных (медленный формат symlink).
+pub fn symlink_path(
+    &self,
+    target: &[u8],
+    path: &[u8],
+) -> Result<u32, Ext4Error> {
+    self.ensure_writable()?;
+
+    if target.is_empty() {
+        return Err(Ext4Error::InvalidGeometry);
+    }
+
+    let (parent, name) = self.resolve_parent_path(path)?;
+    let parent_inode = self.read_inode(parent)?;
+    if !parent_inode.is_directory {
+        return Err(Ext4Error::InvalidGeometry);
+    }
+    if self.find_directory_entry(parent, name)?.is_some() {
+        return Err(Ext4Error::InvalidGeometry);
+    }
+
+    let inode_number = self.create_symlink_inode(target)?;
+    if let Err(error) =
+        self.add_directory_entry(parent, name, inode_number, 7)
+    {
+        if let Ok(mut raw) = {
+            let mut buffer = [0u8; INODE_SIZE_MAX];
+            self.read_inode_raw(inode_number, &mut buffer)
+                .map(|_| buffer)
+        } {
+            let inode_size = self.superblock.inode_size as usize;
+            let _ = self.free_inode_blocks(&mut raw[..inode_size]);
+        }
+        let _ = self.free_inode(inode_number, false);
+        return Err(error);
+    }
+
+    Ok(inode_number)
+}
+
+/// Читает цель символической ссылки в буфер.
+pub fn readlink_path(
+    &self,
+    path: &[u8],
+    output: &mut [u8],
+) -> Result<usize, Ext4Error> {
+    let inode_number = self
+        .find_inode_path(path)?
+        .ok_or(Ext4Error::OutOfBounds)?;
+    let inode = self.read_inode(inode_number)?;
+    if inode.mode & 0xF000 != 0xA000 {
+        return Err(Ext4Error::InvalidGeometry);
+    }
+
+    let count = core::cmp::min(inode.size as usize, output.len());
+    if count == 0 {
+        return Ok(0);
+    }
+
+    self.read_file(inode_number, 0, &mut output[..count])
+}
+
+/// Создаёт жёсткую ссылку `new_path` на существующий inode.
+pub fn link_path(
+    &self,
+    existing_path: &[u8],
+    new_path: &[u8],
+) -> Result<(), Ext4Error> {
+    self.ensure_writable()?;
+
+    let existing = self
+        .find_inode_path(existing_path)?
+        .ok_or(Ext4Error::OutOfBounds)?;
+    let inode = self.read_inode(existing)?;
+    let file_type = inode.mode & 0xF000;
+    if inode.is_directory || (file_type != 0x8000 && file_type != 0xA000) {
+        return Err(Ext4Error::InvalidGeometry);
+    }
+
+    let (parent, name) = self.resolve_parent_path(new_path)?;
+    if !self.read_inode(parent)?.is_directory {
+        return Err(Ext4Error::InvalidGeometry);
+    }
+    if self.find_directory_entry(parent, name)?.is_some() {
+        return Err(Ext4Error::InvalidGeometry);
+    }
+
+    let directory_type = self.directory_type_for_mode(inode.mode);
+    let mut raw = [0u8; INODE_SIZE_MAX];
+    self.read_inode_raw(existing, &mut raw)?;
+    let links = Self::read_u16(&raw, INODE_LINKS)?;
+    if links == u16::MAX {
+        return Err(Ext4Error::NoSpace);
+    }
+
+    Self::write_u16(&mut raw, INODE_LINKS, links + 1);
+    Self::write_u32(&mut raw, INODE_CTIME, DEFAULT_EXT4_TIME);
+    self.write_inode_raw(existing, &mut raw)?;
+
+    if let Err(error) =
+        self.add_directory_entry(parent, name, existing, directory_type)
+    {
+        if let Ok(mut rollback) = {
+            let mut buffer = [0u8; INODE_SIZE_MAX];
+            self.read_inode_raw(existing, &mut buffer).map(|_| buffer)
+        } {
+            Self::write_u16(&mut rollback, INODE_LINKS, links);
+            let _ = self.write_inode_raw(existing, &mut rollback);
+        }
+        return Err(error);
+    }
+
+    Ok(())
+}
+
+/// Переименовывает файл, каталог или символическую ссылку.
+pub fn rename_path(
+    &self,
+    old_path: &[u8],
+    new_path: &[u8],
+) -> Result<(), Ext4Error> {
+    self.ensure_writable()?;
+
+    let (old_parent, old_name) = self.resolve_parent_path(old_path)?;
+    let old_inode = self
+        .find_directory_entry(old_parent, old_name)?
+        .ok_or(Ext4Error::OutOfBounds)?;
+    let old_info = self.read_inode(old_inode)?;
+    let old_is_dir = old_info.is_directory;
+
+    let (new_parent, new_name) = self.resolve_parent_path(new_path)?;
+    if !self.read_inode(new_parent)?.is_directory {
+        return Err(Ext4Error::InvalidGeometry);
+    }
+
+    if old_parent == new_parent && old_name == new_name {
+        return Ok(());
+    }
+
+    // Перенос каталога внутрь самого себя недопустим.
+    if old_is_dir
+        && new_path.len() > old_path.len()
+        && &new_path[..old_path.len()] == old_path
+        && new_path[old_path.len()] == b'/'
+    {
+        return Err(Ext4Error::InvalidGeometry);
+    }
+
+    let destination = self.find_directory_entry(new_parent, new_name)?;
+    if let Some(dest_inode) = destination {
+        if dest_inode == old_inode {
+            return Ok(());
+        }
+
+        let dest_info = self.read_inode(dest_inode)?;
+        if old_is_dir {
+            if !dest_info.is_directory {
+                return Err(Ext4Error::InvalidGeometry);
+            }
+        } else if dest_info.is_directory {
+            return Err(Ext4Error::InvalidGeometry);
+        }
+
+        if dest_info.is_directory {
+            self.remove_directory_path(new_path)?;
+        } else {
+            self.remove_file_path(new_path)?;
+        }
+    }
+
+    let file_type = self.directory_type_for_mode(old_info.mode);
+    self.add_directory_entry(new_parent, new_name, old_inode, file_type)?;
+    self.clear_directory_entry(old_parent, old_name)?;
+
+    if old_is_dir && old_parent != new_parent {
+        self.set_directory_parent(old_inode, new_parent)?;
+        self.change_inode_links(old_parent, false)?;
+        self.change_inode_links(new_parent, true)?;
+    }
+
+    Ok(())
+}
+
 /// Находит inode по абсолютному пути. Возвращает `None`, если путь
 /// не существует. Корень (`/`) соответствует inode 2.
 pub fn find_inode_path(
@@ -4262,8 +4664,9 @@ pub fn remove_file_path(&self, path: &[u8]) -> Result<(), Ext4Error> {
         .find_directory_entry(parent, name)?
         .ok_or(Ext4Error::OutOfBounds)?;
     let inode = self.read_inode(inode_number)?;
+    let file_type = inode.mode & 0xF000;
 
-    if inode.is_directory || inode.mode & 0xF000 != 0x8000 {
+    if inode.is_directory || (file_type != 0x8000 && file_type != 0xA000) {
         return Err(Ext4Error::InvalidGeometry);
     }
 
@@ -4279,6 +4682,15 @@ pub fn remove_file_path(&self, path: &[u8]) -> Result<(), Ext4Error> {
     // прервётся, файл хотя бы перестанет быть видимым, а e2fsck
     // сможет освободить осиротевшие блоки.
     self.clear_directory_entry(parent, name)?;
+
+    let links = Self::read_u16(&raw, INODE_LINKS)?;
+    if links > 1 {
+        Self::write_u16(&mut raw, INODE_LINKS, links - 1);
+        Self::write_u32(&mut raw, INODE_CTIME, DEFAULT_EXT4_TIME);
+        self.write_inode_raw(inode_number, &mut raw)?;
+        return Ok(());
+    }
+
     self.free_inode_blocks(&mut raw[..inode_size])?;
 
     // Обнуляем inode и пересчитываем checksum, затем освобождаем

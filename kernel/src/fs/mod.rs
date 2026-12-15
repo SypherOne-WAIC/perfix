@@ -38,6 +38,9 @@ pub enum TransferError {
     AlreadyExists,
     PermissionDenied,
     DirectoryNotEmpty,
+    CrossDevice,
+    Loop,
+    NameTooLong,
     PartitionNotFound,
     UnsupportedBlockSize,
     InvalidSuperblock,
@@ -72,6 +75,9 @@ impl TransferError {
             TransferError::AlreadyExists => b"destination already exists",
             TransferError::PermissionDenied => b"permission denied",
             TransferError::DirectoryNotEmpty => b"directory not empty",
+            TransferError::CrossDevice => b"cross-device operation not supported",
+            TransferError::Loop => b"too many symbolic links",
+            TransferError::NameTooLong => b"file name or path is too long",
             TransferError::PartitionNotFound => b"partition not found",
             TransferError::UnsupportedBlockSize => b"unsupported ext4 block size",
             TransferError::InvalidSuperblock => b"invalid ext4 superblock",
@@ -186,6 +192,10 @@ pub struct Metadata {
 impl Metadata {
     pub fn is_directory(self) -> bool {
         self.mode & 0o170000 == 0o040000
+    }
+
+    pub fn is_symlink(self) -> bool {
+        self.mode & 0o170000 == 0o120000
     }
 }
 
@@ -338,6 +348,206 @@ pub fn check_directory_access(
     }
 
     Ok(())
+}
+
+fn pop_component(path: &mut [u8; FS_PATH_MAX], length: &mut usize) {
+    while *length > 1 && path[*length - 1] == b'/' {
+        *length -= 1;
+    }
+
+    let mut index = *length;
+    while index > 0 {
+        index -= 1;
+
+        if path[index] == b'/' {
+            *length = if index == 0 { 1 } else { index };
+            return;
+        }
+    }
+
+    *length = 1;
+}
+
+fn read_link_raw(
+    location: &FileLocation,
+    output: &mut [u8],
+) -> Result<usize, TransferError> {
+    match location.kind {
+        FsKind::Ext4 => {
+            let device = crate::fs::ext4::AtaDevice::new(location.device);
+            let filesystem = ext4_mount_read(&device, location)?;
+            filesystem
+                .readlink_path(location.path(), output)
+                .map_err(map_ext4_error)
+        }
+        FsKind::Exfat => Err(TransferError::Unsupported),
+        FsKind::Other => Err(TransferError::Unsupported),
+    }
+}
+
+/// Раскрывает символические ссылки в пути и проверяет право поиска
+/// на каждом пройденном каталоге.
+///
+/// `follow_final` управляет последним компонентом: `stat`/`open`
+/// раскрывают ссылку, а `lstat`/`unlink`/`rename`/`readlink` — нет.
+/// Отсутствующий последний компонент допустим: вызывающий код сам
+/// решает, создать его или вернуть `ENOENT`.
+pub fn resolve_path(
+    location: &FileLocation,
+    follow_final: bool,
+    caller_uid: u32,
+    caller_gid: u32,
+) -> Result<FileLocation, TransferError> {
+    if location.kind != FsKind::Ext4 {
+        return Ok(*location);
+    }
+
+    const MAX_SYMLINKS: usize = 40;
+
+    let mut current = [0u8; FS_PATH_MAX];
+    current[0] = b'/';
+    let mut current_len = 1usize;
+
+    let mut pending = [0u8; FS_PATH_MAX * 2];
+    let original = location.path();
+    if original.len() > pending.len() {
+        return Err(TransferError::NameTooLong);
+    }
+    pending[..original.len()].copy_from_slice(original);
+    let mut pending_len = original.len();
+    let mut links = 0usize;
+
+    loop {
+        let mut cursor = 0usize;
+        while cursor < pending_len && pending[cursor] == b'/' {
+            cursor += 1;
+        }
+
+        if cursor >= pending_len {
+            return location
+                .with_path(&current[..current_len])
+                .ok_or(TransferError::NameTooLong);
+        }
+
+        let current_location = location
+            .with_path(&current[..current_len])
+            .ok_or(TransferError::NameTooLong)?;
+        let current_meta = metadata(&current_location)?;
+
+        if !current_meta.is_directory() {
+            return Err(TransferError::NotFile);
+        }
+        if !mode_allows(&current_meta, caller_uid, caller_gid, MAY_EXEC) {
+            return Err(TransferError::PermissionDenied);
+        }
+
+        let start = cursor;
+        while cursor < pending_len && pending[cursor] != b'/' {
+            cursor += 1;
+        }
+        let end = cursor;
+        let component = &pending[start..end];
+
+        let mut rest = end;
+        while rest < pending_len && pending[rest] == b'/' {
+            rest += 1;
+        }
+        let has_more = rest < pending_len;
+
+        if component == b"." || component == b".." {
+            if component == b".." {
+                pop_component(&mut current, &mut current_len);
+            }
+            pending.copy_within(rest..pending_len, 0);
+            pending_len -= rest;
+            continue;
+        }
+
+        if component.len() > 255 {
+            return Err(TransferError::NameTooLong);
+        }
+
+        let add_slash = current_len > 1;
+        if current_len + add_slash as usize + component.len() > FS_PATH_MAX {
+            return Err(TransferError::NameTooLong);
+        }
+        if add_slash {
+            current[current_len] = b'/';
+            current_len += 1;
+        }
+        current[current_len..current_len + component.len()]
+            .copy_from_slice(component);
+        current_len += component.len();
+
+        let candidate = location
+            .with_path(&current[..current_len])
+            .ok_or(TransferError::NameTooLong)?;
+        let candidate_meta = match metadata(&candidate) {
+            Ok(meta) => meta,
+            Err(TransferError::NotFound) => {
+                if has_more {
+                    return Err(TransferError::NotFound);
+                }
+                return Ok(candidate);
+            }
+            Err(error) => return Err(error),
+        };
+
+        if candidate_meta.is_symlink() && (has_more || follow_final) {
+            if links >= MAX_SYMLINKS {
+                return Err(TransferError::Loop);
+            }
+            links += 1;
+
+            let mut target = [0u8; FS_PATH_MAX];
+            let target_len = read_link_raw(&candidate, &mut target)?;
+            if target_len == 0 {
+                return Err(TransferError::NotFound);
+            }
+
+            let remaining_len = pending_len - rest;
+            let mut next = [0u8; FS_PATH_MAX * 2];
+            let mut next_len = 0usize;
+
+            if target[..target_len].starts_with(b"/") {
+                current[0] = b'/';
+                current_len = 1;
+            } else {
+                pop_component(&mut current, &mut current_len);
+            }
+
+            if target_len + 1 + remaining_len > next.len() {
+                return Err(TransferError::NameTooLong);
+            }
+            next[..target_len].copy_from_slice(&target[..target_len]);
+            next_len += target_len;
+
+            if remaining_len > 0 {
+                if next[next_len - 1] != b'/' {
+                    next[next_len] = b'/';
+                    next_len += 1;
+                }
+                let tail = &pending[rest..pending_len];
+                next[next_len..next_len + tail.len()].copy_from_slice(tail);
+                next_len += tail.len();
+            }
+
+            pending[..next_len].copy_from_slice(&next[..next_len]);
+            pending_len = next_len;
+            continue;
+        }
+
+        if has_more && !candidate_meta.is_directory() {
+            return Err(TransferError::NotFile);
+        }
+
+        if !has_more {
+            return Ok(candidate);
+        }
+
+        pending.copy_within(rest..pending_len, 0);
+        pending_len -= rest;
+    }
 }
 
 /// Одна запись каталога для `getdents64`.
@@ -691,6 +901,84 @@ pub fn set_owner(
         FsKind::Exfat => Err(TransferError::Unsupported),
         FsKind::Other => Err(TransferError::Unsupported),
     }
+}
+
+/// Создаёт символическую ссылку (`symlink`).
+pub fn make_symlink(
+    target: &[u8],
+    location: &FileLocation,
+) -> Result<(), TransferError> {
+    match location.kind {
+        FsKind::Ext4 => {
+            let device = crate::fs::ext4::AtaDevice::new(location.device);
+            let filesystem = ext4_mount_write(&device, location)?;
+            filesystem
+                .symlink_path(target, location.path())
+                .map(|_| ())
+                .map_err(map_ext4_error)
+        }
+        FsKind::Exfat => Err(TransferError::Unsupported),
+        FsKind::Other => Err(TransferError::Unsupported),
+    }
+}
+
+/// Читает цель символической ссылки (`readlink`).
+pub fn read_link(
+    location: &FileLocation,
+    output: &mut [u8],
+) -> Result<usize, TransferError> {
+    read_link_raw(location, output)
+}
+
+/// Создаёт жёсткую ссылку (`link`).
+pub fn hard_link(
+    existing: &FileLocation,
+    new_location: &FileLocation,
+) -> Result<(), TransferError> {
+    if !same_filesystem(existing, new_location) {
+        return Err(TransferError::CrossDevice);
+    }
+
+    match new_location.kind {
+        FsKind::Ext4 => {
+            let device = crate::fs::ext4::AtaDevice::new(new_location.device);
+            let filesystem = ext4_mount_write(&device, new_location)?;
+            filesystem
+                .link_path(existing.path(), new_location.path())
+                .map_err(map_ext4_error)
+        }
+        FsKind::Exfat => Err(TransferError::Unsupported),
+        FsKind::Other => Err(TransferError::Unsupported),
+    }
+}
+
+/// Переименовывает файл, каталог или ссылку (`rename`).
+pub fn rename(
+    old_location: &FileLocation,
+    new_location: &FileLocation,
+) -> Result<(), TransferError> {
+    if !same_filesystem(old_location, new_location) {
+        return Err(TransferError::CrossDevice);
+    }
+
+    match new_location.kind {
+        FsKind::Ext4 => {
+            let device = crate::fs::ext4::AtaDevice::new(new_location.device);
+            let filesystem = ext4_mount_write(&device, new_location)?;
+            filesystem
+                .rename_path(old_location.path(), new_location.path())
+                .map_err(map_ext4_error)
+        }
+        FsKind::Exfat => Err(TransferError::Unsupported),
+        FsKind::Other => Err(TransferError::Unsupported),
+    }
+}
+
+fn same_filesystem(first: &FileLocation, second: &FileLocation) -> bool {
+    first.kind == second.kind
+        && first.device == second.device
+        && first.start_lba == second.start_lba
+        && first.sectors == second.sectors
 }
 
 fn map_exfat_error(error: FsError) -> TransferError {
