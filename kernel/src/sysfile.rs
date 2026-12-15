@@ -97,6 +97,8 @@ struct File {
     writable: bool,
     append: bool,
     dirty: bool,
+    /// Открыт ли каталог (тогда `read` не используется, работает `getdents64`).
+    directory: bool,
     /// Индекс канала или -1 для обычного файла.
     pipe: i16,
     kind: FsKind,
@@ -118,6 +120,7 @@ const EMPTY_FILE: File = File {
     writable: false,
     append: false,
     dirty: false,
+    directory: false,
     pipe: -1,
     kind: FsKind::Other,
     device: 0,
@@ -553,8 +556,20 @@ pub fn open(path_pointer: u32, flags: u32) -> i32 {
     let create = flags & O_CREAT != 0;
     let truncate = flags & O_TRUNC != 0;
 
-    let mut size = match fs::file_size(&location) {
-        Ok(size) => size,
+    let mut directory = false;
+    let mut size = match fs::metadata(&location) {
+        Ok(metadata) => {
+            if metadata.is_directory() {
+                if access != O_RDONLY || truncate || create {
+                    return -errno::EISDIR;
+                }
+
+                directory = true;
+                0
+            } else {
+                metadata.size
+            }
+        }
         Err(fs::TransferError::NotFound) if create => {
             if let Err(error) = fs::write_file(&location, &[]) {
                 return transfer_errno(error);
@@ -585,8 +600,9 @@ pub fn open(path_pointer: u32, flags: u32) -> i32 {
     file.refs = 1;
     file.readable = readable;
     file.writable = writable;
-    file.append = flags & O_APPEND != 0;
+    file.append = !directory && flags & O_APPEND != 0;
     file.dirty = false;
+    file.directory = directory;
     file.pipe = -1;
     file.kind = location.kind;
     file.device = location.device;
@@ -601,7 +617,7 @@ pub fn open(path_pointer: u32, flags: u32) -> i32 {
     file.buffer = core::ptr::null_mut();
     file.capacity = 0;
 
-    if writable {
+    if writable && !directory {
         let buffer = match arena::allocate(FILE_BUFFER_SIZE, 16) {
             Some(buffer) => buffer,
             None => {
@@ -1146,6 +1162,10 @@ pub fn read(fd: u32, pointer: u32, count: u32) -> i32 {
         return -errno::EBADF;
     }
 
+    if file.directory {
+        return -errno::EISDIR;
+    }
+
     if file.pipe >= 0 {
         return pipe_read(description as usize, pointer, count);
     }
@@ -1302,7 +1322,7 @@ pub fn lseek(fd: u32, offset: i32, whence: u32) -> i32 {
 
     let file = slot(description as usize);
 
-    if !file.used || file.pipe >= 0 {
+    if !file.used || file.pipe >= 0 || file.directory {
         return -errno::ESPIPE;
     }
 
@@ -1328,4 +1348,283 @@ pub fn lseek(fd: u32, offset: i32, whence: u32) -> i32 {
 
     file.offset = position as u64;
     position as i32
+}
+
+/// Размер Linux i386 `struct stat64`.
+const STAT64_SIZE: usize = 96;
+
+fn put_u32(buffer: &mut [u8], offset: usize, value: u32) {
+    buffer[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn put_u64(buffer: &mut [u8], offset: usize, value: u64) {
+    buffer[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+}
+
+fn stat64_buffer(meta: &fs::Metadata) -> [u8; STAT64_SIZE] {
+    let mut output = [0u8; STAT64_SIZE];
+
+    put_u64(&mut output, 0, meta.dev);
+    put_u32(&mut output, 12, meta.ino as u32);
+    put_u32(&mut output, 16, meta.mode);
+    put_u32(&mut output, 20, meta.nlink);
+    put_u32(&mut output, 24, meta.uid);
+    put_u32(&mut output, 28, meta.gid);
+    put_u64(&mut output, 32, 0);
+    put_u64(&mut output, 44, meta.size);
+    put_u32(&mut output, 52, 4096);
+    put_u64(&mut output, 56, meta.blocks);
+    put_u32(&mut output, 64, meta.atime);
+    put_u32(&mut output, 68, 0);
+    put_u32(&mut output, 72, meta.mtime);
+    put_u32(&mut output, 76, 0);
+    put_u32(&mut output, 80, meta.ctime);
+    put_u32(&mut output, 84, 0);
+    put_u64(&mut output, 88, meta.ino);
+    output
+}
+
+fn copy_stat64(pointer: u32, meta: &fs::Metadata) -> i32 {
+    if pointer == 0 || !usercopy::access(pointer, STAT64_SIZE, true) {
+        return -errno::EFAULT;
+    }
+
+    let output = stat64_buffer(meta);
+
+    if usercopy::copy_to_user(pointer, &output) {
+        0
+    } else {
+        -errno::EFAULT
+    }
+}
+
+fn resolve_user_path(path_pointer: u32) -> Result<FileLocation, i32> {
+    let mut path = [0u8; PATH_MAX];
+    let length = match usercopy::copy_c_string(&mut path, path_pointer) {
+        Some(length) if length > 0 => length,
+        Some(_) => return Err(errno::EINVAL),
+        None => return Err(errno::EFAULT),
+    };
+
+    let mut resolved_path = [0u8; PATH_MAX];
+    shell::parse_file_location(&path[..length], &mut resolved_path).map_err(
+        |message| {
+            if message == b"Path is too long" {
+                errno::ENAMETOOLONG
+            } else {
+                errno::ENOENT
+            }
+        },
+    )
+}
+
+/// `stat64(path, struct stat64 *)` (номер Linux i386 195).
+pub fn stat64(path_pointer: u32, buffer_pointer: u32) -> i32 {
+    let location = match resolve_user_path(path_pointer) {
+        Ok(location) => location,
+        Err(error) => return -error,
+    };
+
+    match fs::metadata(&location) {
+        Ok(metadata) => copy_stat64(buffer_pointer, &metadata),
+        Err(error) => transfer_errno(error),
+    }
+}
+
+/// `lstat64`: символических ссылок пока нет, поэтому совпадает со `stat64`.
+pub fn lstat64(path_pointer: u32, buffer_pointer: u32) -> i32 {
+    stat64(path_pointer, buffer_pointer)
+}
+
+/// `fstat64(fd, struct stat64 *)` (номер Linux i386 197).
+pub fn fstat64(fd: u32, buffer_pointer: u32) -> i32 {
+    let Some(description) = fd_description(fd) else {
+        return -errno::EBADF;
+    };
+
+    if description == CONSOLE_IN || description == CONSOLE_OUT {
+        let metadata = fs::Metadata {
+            ino: 0,
+            dev: 0,
+            mode: 0o020600,
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            size: 0,
+            blocks: 0,
+            atime: 0,
+            mtime: 0,
+            ctime: 0,
+        };
+        return copy_stat64(buffer_pointer, &metadata);
+    }
+
+    let file = slot(description as usize);
+
+    if !file.used {
+        return -errno::EBADF;
+    }
+
+    if file.pipe >= 0 {
+        let metadata = fs::Metadata {
+            ino: 0x1000_0000 + file.pipe as u64,
+            dev: 0,
+            mode: 0o010600,
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            size: unsafe { PIPE_LEN[file.pipe as usize] as u64 },
+            blocks: 0,
+            atime: 0,
+            mtime: 0,
+            ctime: 0,
+        };
+        return copy_stat64(buffer_pointer, &metadata);
+    }
+
+    let Some(location) = file.location() else {
+        return -errno::EIO;
+    };
+
+    let mut metadata = match fs::metadata(&location) {
+        Ok(metadata) => metadata,
+        Err(error) => return transfer_errno(error),
+    };
+
+    if !metadata.is_directory() {
+        metadata.size = file.length;
+        metadata.blocks = (file.length + 511) / 512;
+    }
+
+    copy_stat64(buffer_pointer, &metadata)
+}
+
+/// `getdents64(fd, dirp, count)` (номер Linux i386 220).
+pub fn getdents64(fd: u32, pointer: u32, count: u32) -> i32 {
+    let Some(description) = fd_description(fd) else {
+        return -errno::EBADF;
+    };
+
+    if description < 0 {
+        return -errno::ENOTDIR;
+    }
+
+    let file = slot(description as usize);
+
+    if !file.used || !file.readable {
+        return -errno::EBADF;
+    }
+
+    if !file.directory {
+        return -errno::ENOTDIR;
+    }
+
+    if pointer == 0 {
+        return -errno::EFAULT;
+    }
+
+    let count = count as usize;
+
+    if count == 0 || !usercopy::access(pointer, count, true) {
+        return if count == 0 { -errno::EINVAL } else { -errno::EFAULT };
+    }
+
+    let Some(location) = file.location() else {
+        return -errno::EIO;
+    };
+
+    let output = unsafe {
+        core::slice::from_raw_parts_mut(pointer as *mut u8, count)
+    };
+    let mut written = 0usize;
+
+    loop {
+        let entry = match fs::read_directory_entry(&location, file.offset as usize) {
+            Ok(Some(entry)) => entry,
+            Ok(None) => break,
+            Err(error) => {
+                if written > 0 {
+                    break;
+                }
+                return transfer_errno(error);
+            }
+        };
+
+        let name_len = entry.name_len;
+        let record_len = (19 + name_len + 1 + 3) & !3;
+
+        if record_len > count - written {
+            if written == 0 {
+                return -errno::EINVAL;
+            }
+            break;
+        }
+
+        let base = written;
+        output[base..base + record_len].fill(0);
+        put_u64(output, base, entry.ino);
+        put_u64(output, base + 8, file.offset + 1);
+        output[base + 16..base + 18]
+            .copy_from_slice(&(record_len as u16).to_le_bytes());
+        output[base + 18] = entry.file_type;
+        output[base + 19..base + 19 + name_len]
+            .copy_from_slice(&entry.name[..name_len]);
+        output[base + 19 + name_len] = 0;
+        written += record_len;
+        file.offset += 1;
+    }
+
+    written as i32
+}
+
+/// `mkdir(path, mode)` (номер Linux i386 39).
+pub fn mkdir(path_pointer: u32, mode: u32) -> i32 {
+    let location = match resolve_user_path(path_pointer) {
+        Ok(location) => location,
+        Err(error) => return -error,
+    };
+
+    match fs::make_directory(&location, mode) {
+        Ok(()) => 0,
+        Err(error) => transfer_errno(error),
+    }
+}
+
+/// `rmdir(path)` (номер Linux i386 40).
+pub fn rmdir(path_pointer: u32) -> i32 {
+    let location = match resolve_user_path(path_pointer) {
+        Ok(location) => location,
+        Err(error) => return -error,
+    };
+
+    match fs::remove_directory(&location) {
+        Ok(()) => 0,
+        Err(error) => transfer_errno(error),
+    }
+}
+
+/// `unlink(path)` (номер Linux i386 10).
+pub fn unlink(path_pointer: u32) -> i32 {
+    let location = match resolve_user_path(path_pointer) {
+        Ok(location) => location,
+        Err(error) => return -error,
+    };
+
+    match fs::unlink(&location) {
+        Ok(()) => 0,
+        Err(error) => transfer_errno(error),
+    }
+}
+
+/// `chmod(path, mode)` (номер Linux i386 15).
+pub fn chmod(path_pointer: u32, mode: u32) -> i32 {
+    let location = match resolve_user_path(path_pointer) {
+        Ok(location) => location,
+        Err(error) => return -error,
+    };
+
+    match fs::set_mode(&location, mode) {
+        Ok(()) => 0,
+        Err(error) => transfer_errno(error),
+    }
 }

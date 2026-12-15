@@ -16,28 +16,37 @@ typedef unsigned int gid_t;
 typedef long off_t;
 
 struct stat {
-    uint32_t st_dev;
-    uint32_t st_ino;
+    uint64_t st_dev;
+    unsigned char __pad0[4];
+    uint32_t __st_ino;
     uint32_t st_mode;
     uint32_t st_nlink;
     uid_t st_uid;
     gid_t st_gid;
-    uint32_t st_rdev;
-    off_t st_size;
-    long st_blksize;
-    long st_blocks;
-    long st_atime;
-    long st_mtime;
-    long st_ctime;
+    uint64_t st_rdev;
+    unsigned char __pad3[4];
+    int64_t st_size;
+    int32_t st_blksize;
+    uint64_t st_blocks;
+    uint32_t st_atime;
+    uint32_t st_atime_nsec;
+    uint32_t st_mtime;
+    uint32_t st_mtime_nsec;
+    uint32_t st_ctime;
+    uint32_t st_ctime_nsec;
+    uint64_t st_ino;
 };
 
 #define S_IFMT  0170000
+#define S_IFIFO 0010000
+#define S_IFCHR 0020000
 #define S_IFDIR 0040000
 #define S_IFREG 0100000
 #define S_ISDIR(mode) (((mode) & S_IFMT) == S_IFDIR)
 #define S_ISREG(mode) (((mode) & S_IFMT) == S_IFREG)
 
 int stat(const char *path, struct stat *buffer);
+int lstat(const char *path, struct stat *buffer);
 int fstat(int fd, struct stat *buffer);
 int chmod(const char *path, mode_t mode);
 int mkdir(const char *path, mode_t mode);

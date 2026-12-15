@@ -13,6 +13,7 @@ pub const EACCES: c_int = 13;
 pub const EINVAL: c_int = 22;
 pub const EMFILE: c_int = 24;
 pub const ENOSPC: c_int = 28;
+pub const ERANGE: c_int = 34;
 
 /// Глобальная переменная `errno` (в C объявляется как `extern int errno;`).
 #[unsafe(no_mangle)]

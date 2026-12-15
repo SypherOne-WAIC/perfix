@@ -17,6 +17,7 @@ pub mod alloc;
 pub mod audio;
 pub mod errno;
 pub mod fcntl;
+pub mod fs;
 pub mod pdesk;
 pub mod stdio;
 pub mod stdlib;
