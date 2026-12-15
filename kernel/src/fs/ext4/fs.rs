@@ -101,6 +101,8 @@ const INODE_ATIME: usize = 0x08;
 const INODE_CTIME: usize = 0x0C;
 const INODE_MTIME: usize = 0x10;
 const INODE_GID: usize = 0x18;
+const INODE_UID_HIGH: usize = 0x78;
+const INODE_GID_HIGH: usize = 0x7A;
 const INODE_DTIME: usize = 0x14;
 const INODE_LINKS: usize = 0x1A;
 const INODE_BLOCKS_LO: usize = 0x1C;
@@ -213,8 +215,8 @@ pub struct Superblock {
 pub struct InodeInfo {
     pub number: u32,
     pub mode: u16,
-    pub uid: u16,
-    pub gid: u16,
+    pub uid: u32,
+    pub gid: u32,
     pub links: u16,
     pub size: u64,
     pub flags: u32,
@@ -1753,8 +1755,10 @@ pub fn read_inode(&self, inode_number: u32) -> Result<InodeInfo, Ext4Error> {
     let inode = &raw[..inode_size];
 
     let mode = Self::read_u16(inode, INODE_MODE)?;
-    let uid = Self::read_u16(inode, INODE_UID)?;
-    let gid = Self::read_u16(inode, INODE_GID)?;
+    let uid = Self::read_u16(inode, INODE_UID)? as u32
+        | ((Self::read_u16(inode, INODE_UID_HIGH)? as u32) << 16);
+    let gid = Self::read_u16(inode, INODE_GID)? as u32
+        | ((Self::read_u16(inode, INODE_GID_HIGH)? as u32) << 16);
     let links = Self::read_u16(inode, INODE_LINKS)?;
     let atime = Self::read_u32(inode, INODE_ATIME)?;
     let mtime = Self::read_u32(inode, INODE_MTIME)?;
@@ -4444,6 +4448,40 @@ pub fn set_mode_path(&self, path: &[u8], mode: u16) -> Result<(), Ext4Error> {
         INODE_MODE,
         (old & 0xF000) | (mode & 0x0FFF),
     );
+    Self::write_u32(&mut inode, INODE_CTIME, DEFAULT_EXT4_TIME);
+
+    self.write_inode_raw(inode_number, &mut inode)
+}
+
+/// Меняет владельца и группу inode. Сбрасывает set-user-ID и
+/// set-group-ID, как это делает POSIX `chown`.
+pub fn set_owner_path(
+    &self,
+    path: &[u8],
+    uid: u32,
+    gid: u32,
+) -> Result<(), Ext4Error> {
+    self.ensure_writable()?;
+
+    let inode_number = self
+        .find_inode_path(path)?
+        .ok_or(Ext4Error::OutOfBounds)?;
+
+    let mut inode = [0u8; INODE_SIZE_MAX];
+    self.read_inode_raw(inode_number, &mut inode)?;
+
+    Self::write_u16(&mut inode, INODE_UID, uid as u16);
+    Self::write_u16(&mut inode, INODE_UID_HIGH, (uid >> 16) as u16);
+    Self::write_u16(&mut inode, INODE_GID, gid as u16);
+    Self::write_u16(&mut inode, INODE_GID_HIGH, (gid >> 16) as u16);
+
+    let old = Self::read_u16(&inode, INODE_MODE)?;
+    Self::write_u16(
+        &mut inode,
+        INODE_MODE,
+        (old & 0xF000) | (old & 0x0FFF & !0o6000),
+    );
+    Self::write_u32(&mut inode, INODE_CTIME, DEFAULT_EXT4_TIME);
 
     self.write_inode_raw(inode_number, &mut inode)
 }

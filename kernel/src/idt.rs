@@ -165,7 +165,15 @@ pub extern "C" fn syscall_handler(frame: *mut u32) {
         }
         // open(path, flags, mode)
         5 => {
-            registers[7] = crate::sysfile::open(registers[4], registers[6]) as u32;
+            registers[7] = crate::sysfile::open(
+                registers[4],
+                registers[6],
+                registers[5],
+            ) as u32;
+        }
+        // access(path, mode)
+        33 => {
+            registers[7] = crate::sysfile::access(registers[4], registers[6]) as u32;
         }
         // unlink(path)
         10 => {
@@ -174,6 +182,26 @@ pub extern "C" fn syscall_handler(frame: *mut u32) {
         // chmod(path, mode)
         15 => {
             registers[7] = crate::sysfile::chmod(registers[4], registers[6]) as u32;
+        }
+        // fchmod(fd, mode)
+        94 => {
+            registers[7] = crate::sysfile::fchmod(registers[4], registers[6]) as u32;
+        }
+        // chown(path, owner, group) / chown32
+        182 | 212 => {
+            registers[7] = crate::sysfile::chown(
+                registers[4],
+                registers[6],
+                registers[5],
+            ) as u32;
+        }
+        // fchown(fd, owner, group) / fchown32
+        95 | 207 => {
+            registers[7] = crate::sysfile::fchown(
+                registers[4],
+                registers[6],
+                registers[5],
+            ) as u32;
         }
         // mkdir(path, mode)
         39 => {
@@ -268,9 +296,39 @@ pub extern "C" fn syscall_handler(frame: *mut u32) {
             crate::process::yield_now();
             registers[7] = 0;
         }
-        // getuid / getgid / geteuid / getegid
-        24 | 47 | 49 | 50 => {
-            registers[7] = 0;
+        // getuid / getuid32
+        24 | 199 => {
+            registers[7] = crate::process::current_credentials().uid;
+        }
+        // getgid / getgid32
+        47 | 200 => {
+            registers[7] = crate::process::current_credentials().gid;
+        }
+        // geteuid / geteuid32
+        49 | 201 => {
+            registers[7] = crate::process::current_credentials().euid;
+        }
+        // getegid / getegid32
+        50 | 202 => {
+            registers[7] = crate::process::current_credentials().egid;
+        }
+        // setuid / setuid32
+        23 | 213 => {
+            registers[7] = match crate::process::set_current_uid(registers[4]) {
+                Ok(()) => 0,
+                Err(error) => (-error) as u32,
+            };
+        }
+        // setgid / setgid32
+        46 | 214 => {
+            registers[7] = match crate::process::set_current_gid(registers[4]) {
+                Ok(()) => 0,
+                Err(error) => (-error) as u32,
+            };
+        }
+        // umask(mask)
+        60 => {
+            registers[7] = crate::process::set_current_umask(registers[4]);
         }
         // brk(addr)
         45 => {
