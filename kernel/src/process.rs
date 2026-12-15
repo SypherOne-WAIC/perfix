@@ -68,6 +68,15 @@ pub struct Process {
     /// Текущий каталог процесса (абсолютный путь).
     pub cwd: [u8; CWD_MAX],
     pub cwd_len: usize,
+    /// Идентификаторы пользователя и группы (real/effective/saved).
+    pub uid: u32,
+    pub euid: u32,
+    pub suid: u32,
+    pub gid: u32,
+    pub egid: u32,
+    pub sgid: u32,
+    /// Маска прав, снимаемых при создании файлов и каталогов.
+    pub umask: u32,
 }
 
 const EMPTY: Process = Process {
@@ -85,6 +94,13 @@ const EMPTY: Process = Process {
     heap_mapped_end: 0,
     cwd: [0; CWD_MAX],
     cwd_len: 0,
+    uid: 0,
+    euid: 0,
+    suid: 0,
+    gid: 0,
+    egid: 0,
+    sgid: 0,
+    umask: 0,
 };
 
 static mut TABLE: [Process; MAX_PROCESSES] = [EMPTY; MAX_PROCESSES];
@@ -141,6 +157,13 @@ pub fn init() {
             heap_mapped_end: 0,
             cwd: root_cwd(),
             cwd_len: 1,
+            uid: 0,
+            euid: 0,
+            suid: 0,
+            gid: 0,
+            egid: 0,
+            sgid: 0,
+            umask: 0,
         };
 
         NEXT_PID = KERNEL_PID + 1;
@@ -214,6 +237,110 @@ pub fn current_parent() -> u32 {
     }
 }
 
+/// Идентификаторы текущего процесса.
+#[derive(Clone, Copy)]
+pub struct Credentials {
+    pub uid: u32,
+    pub euid: u32,
+    pub gid: u32,
+    pub egid: u32,
+}
+
+fn credentials_of_index(index: usize) -> Credentials {
+    unsafe {
+        let process = slot(index);
+        Credentials {
+            uid: (*process).uid,
+            euid: (*process).euid,
+            gid: (*process).gid,
+            egid: (*process).egid,
+        }
+    }
+}
+
+pub fn current_credentials() -> Credentials {
+    unsafe {
+        match find(CURRENT) {
+            Some(index) => credentials_of_index(index),
+            None => Credentials {
+                uid: 0,
+                euid: 0,
+                gid: 0,
+                egid: 0,
+            },
+        }
+    }
+}
+
+pub fn current_umask() -> u32 {
+    unsafe {
+        match find(CURRENT) {
+            Some(index) => (*slot(index)).umask,
+            None => 0,
+        }
+    }
+}
+
+/// Устанавливает `umask` текущего процесса и возвращает предыдущую маску.
+pub fn set_current_umask(mask: u32) -> u32 {
+    unsafe {
+        match find(CURRENT) {
+            Some(index) => {
+                let process = slot(index);
+                let old = (*process).umask;
+                (*process).umask = mask & 0o777;
+                old
+            }
+            None => 0,
+        }
+    }
+}
+
+/// `setuid`: root меняет все три идентификатора, остальные — только
+/// эффективный (на real или saved).
+pub fn set_current_uid(uid: u32) -> Result<(), i32> {
+    unsafe {
+        let Some(index) = find(CURRENT) else {
+            return Err(errno::EPERM);
+        };
+        let process = slot(index);
+
+        if (*process).euid == 0 {
+            (*process).uid = uid;
+            (*process).euid = uid;
+            (*process).suid = uid;
+            Ok(())
+        } else if uid == (*process).uid || uid == (*process).suid {
+            (*process).euid = uid;
+            Ok(())
+        } else {
+            Err(errno::EPERM)
+        }
+    }
+}
+
+/// `setgid`: аналог `setuid` для группы.
+pub fn set_current_gid(gid: u32) -> Result<(), i32> {
+    unsafe {
+        let Some(index) = find(CURRENT) else {
+            return Err(errno::EPERM);
+        };
+        let process = slot(index);
+
+        if (*process).euid == 0 {
+            (*process).gid = gid;
+            (*process).egid = gid;
+            (*process).sgid = gid;
+            Ok(())
+        } else if gid == (*process).gid || gid == (*process).sgid {
+            (*process).egid = gid;
+            Ok(())
+        } else {
+            Err(errno::EPERM)
+        }
+    }
+}
+
 /// Стиль текущего процесса.
 pub fn current_style() -> Style {
     unsafe {
@@ -254,11 +381,21 @@ pub fn create(parent: u32, style: Style) -> Option<u32> {
 
             let mut cwd = root_cwd();
             let mut cwd_len = 1;
+            let mut credentials = (0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32);
 
             if let Some(parent_index) = find(parent) {
                 let parent_process = slot(parent_index);
                 cwd = (*parent_process).cwd;
                 cwd_len = (*parent_process).cwd_len;
+                credentials = (
+                    (*parent_process).uid,
+                    (*parent_process).euid,
+                    (*parent_process).suid,
+                    (*parent_process).gid,
+                    (*parent_process).egid,
+                    (*parent_process).sgid,
+                    (*parent_process).umask,
+                );
             }
 
             *entry = Process {
@@ -280,6 +417,13 @@ pub fn create(parent: u32, style: Style) -> Option<u32> {
                 heap_mapped_end: 0,
                 cwd,
                 cwd_len,
+                uid: credentials.0,
+                euid: credentials.1,
+                suid: credentials.2,
+                gid: credentials.3,
+                egid: credentials.4,
+                sgid: credentials.5,
+                umask: credentials.6,
             };
 
             return Some(pid);

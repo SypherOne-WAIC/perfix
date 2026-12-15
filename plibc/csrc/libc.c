@@ -2080,6 +2080,7 @@ int rename(const char *old_path, const char *new_path)
     return -1;
 }
 
+#ifndef __i386__
 int access(const char *path, int mode)
 {
     (void)mode;
@@ -2101,6 +2102,7 @@ int access(const char *path, int mode)
 
     return 0;
 }
+#endif
 
 int isatty(int fd)
 {

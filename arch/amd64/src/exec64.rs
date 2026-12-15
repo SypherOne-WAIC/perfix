@@ -314,7 +314,7 @@ fn syscall_handler32(registers: &mut [u64; 22]) {
         4 => crate::sysfile::write(ebx as u32, ecx as u32, edx as u32) as u32 as u64,
 
         // open(path, flags, mode)
-        5 => crate::sysfile::open(ebx as u32, ecx as u32) as u32 as u64,
+        5 => crate::sysfile::open(ebx as u32, ecx as u32, edx as u32) as u32 as u64,
 
         // close(fd)
         6 => crate::sysfile::close(ebx as u32) as u32 as u64,

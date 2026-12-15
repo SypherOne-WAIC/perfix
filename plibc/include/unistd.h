@@ -51,6 +51,14 @@ int rmdir(const char *path);
 int access(const char *path, int mode);
 int isatty(int fd);
 int getpid(void);
+typedef unsigned int uid_t;
+typedef unsigned int gid_t;
+uid_t getuid(void);
+uid_t geteuid(void);
+gid_t getgid(void);
+gid_t getegid(void);
+int setuid(uid_t uid);
+int setgid(gid_t gid);
 unsigned int sleep(unsigned int seconds);
 int usleep(unsigned int microseconds);
 

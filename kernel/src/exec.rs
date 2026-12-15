@@ -931,6 +931,32 @@ pub fn execve_user(path: &[u8], argv_pointer: u32, envp_pointer: u32) -> i32 {
         return -crate::errno::ENOENT;
     }
 
+    let credentials = crate::process::current_credentials();
+    if let Err(error) =
+        fs::check_traverse(&location, credentials.euid, credentials.egid)
+    {
+        return match error {
+            fs::TransferError::PermissionDenied => -crate::errno::EACCES,
+            fs::TransferError::NotFound => -crate::errno::ENOENT,
+            fs::TransferError::NotFile => -crate::errno::ENOTDIR,
+            _ => -crate::errno::EIO,
+        };
+    }
+
+    let metadata = match fs::metadata(&location) {
+        Ok(metadata) => metadata,
+        Err(_) => return -crate::errno::ENOENT,
+    };
+
+    if !fs::mode_allows(
+        &metadata,
+        credentials.euid,
+        credentials.egid,
+        fs::MAY_EXEC,
+    ) {
+        return -crate::errno::EACCES;
+    }
+
     let pid = crate::process::current_pid();
     let old_space = crate::process::space_of(pid);
 
@@ -1051,17 +1077,24 @@ pub fn chdir_user(path: &[u8]) -> i32 {
         }
     };
 
-    match fs::path_is_directory(&location) {
-        Ok(true) => {
+    let credentials = crate::process::current_credentials();
+
+    match fs::check_directory_access(
+        &location,
+        credentials.euid,
+        credentials.egid,
+        fs::MAY_EXEC,
+    ) {
+        Ok(()) => {
             if crate::process::set_current_cwd(location.path()) {
                 0
             } else {
                 -crate::errno::ENAMETOOLONG
             }
         }
-        Ok(false) => -crate::errno::ENOTDIR,
         Err(fs::TransferError::NotFound) => -crate::errno::ENOENT,
         Err(fs::TransferError::NotFile) => -crate::errno::ENOTDIR,
+        Err(fs::TransferError::PermissionDenied) => -crate::errno::EACCES,
         Err(_) => -crate::errno::EIO,
     }
 }

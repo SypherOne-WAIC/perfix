@@ -36,6 +36,7 @@ pub enum TransferError {
     FatOutOfRange,
     BrokenChain,
     AlreadyExists,
+    PermissionDenied,
     DirectoryNotEmpty,
     PartitionNotFound,
     UnsupportedBlockSize,
@@ -69,6 +70,7 @@ impl TransferError {
             TransferError::FatOutOfRange => b"exFAT FAT entry out of range",
             TransferError::BrokenChain => b"broken exFAT cluster chain",
             TransferError::AlreadyExists => b"destination already exists",
+            TransferError::PermissionDenied => b"permission denied",
             TransferError::DirectoryNotEmpty => b"directory not empty",
             TransferError::PartitionNotFound => b"partition not found",
             TransferError::UnsupportedBlockSize => b"unsupported ext4 block size",
@@ -117,6 +119,36 @@ impl FileLocation {
         &self.path[..self.path_len]
     }
 
+    /// Копия расположения с другим нормализованным путём на том же
+    /// устройстве и файловой системе.
+    pub fn with_path(&self, path: &[u8]) -> Option<Self> {
+        if path.is_empty() || path.len() > FS_PATH_MAX || path[0] != b'/' {
+            return None;
+        }
+
+        let mut location = *self;
+        location.path[..path.len()].copy_from_slice(path);
+        location.path_len = path.len();
+        Some(location)
+    }
+
+    /// Родительский каталог для пути (`None` для корня).
+    pub fn parent(&self) -> Option<Self> {
+        let path = self.path();
+
+        if path == b"/" || path.is_empty() {
+            return None;
+        }
+
+        let slash = path.iter().rposition(|&byte| byte == b'/')?;
+
+        if slash == 0 {
+            self.with_path(b"/")
+        } else {
+            self.with_path(&path[..slash])
+        }
+    }
+
     pub fn same_file(&self, other: &FileLocation) -> bool {
         if self.kind != other.kind
             || self.device != other.device
@@ -132,36 +164,6 @@ impl FileLocation {
         } else {
             self.path() == other.path()
         }
-    }
-}
-
-/// Проверяет, что путь существует и является каталогом.
-pub fn path_is_directory(
-    location: &FileLocation,
-) -> Result<bool, TransferError> {
-    match location.kind {
-        FsKind::Exfat => {
-            let device = exfat::AtaDevice::new(location.device);
-            let volume = exfat_mount(location)?;
-            let entry = exfat::fs::resolve(
-                &device,
-                &volume,
-                location.path(),
-            )
-            .map_err(map_exfat_error)?;
-            Ok(entry.is_directory())
-        }
-        FsKind::Ext4 => {
-            let device = crate::fs::ext4::AtaDevice::new(location.device);
-            let filesystem = ext4_mount_read(&device, location)?;
-            let inode_number =
-                ext4_inode_for_path(&filesystem, location.path())?;
-            let inode = filesystem
-                .read_inode(inode_number)
-                .map_err(map_ext4_error)?;
-            Ok(inode.is_directory)
-        }
-        FsKind::Other => Err(TransferError::Unsupported),
     }
 }
 
@@ -185,6 +187,157 @@ impl Metadata {
     pub fn is_directory(self) -> bool {
         self.mode & 0o170000 == 0o040000
     }
+}
+
+/// Биты запроса прав в стиле `access(2)`.
+pub const MAY_EXEC: u32 = 1;
+pub const MAY_WRITE: u32 = 2;
+pub const MAY_READ: u32 = 4;
+
+/// Проверяет, разрешает ли режим inode запрошенные операции для
+/// указанных действительных/эффективных идентификаторов.
+pub fn mode_allows(
+    metadata: &Metadata,
+    caller_uid: u32,
+    caller_gid: u32,
+    mask: u32,
+) -> bool {
+    if caller_uid == 0 {
+        // root обходит проверки чтения/записи, но для исполнения
+        // обычного файла хотя бы один бит x всё же должен быть задан.
+        if mask & MAY_EXEC != 0
+            && !metadata.is_directory()
+            && metadata.mode & 0o111 == 0
+        {
+            return false;
+        }
+        return true;
+    }
+
+    let bits = if caller_uid == metadata.uid {
+        (metadata.mode >> 6) & 7
+    } else if caller_gid == metadata.gid {
+        (metadata.mode >> 3) & 7
+    } else {
+        metadata.mode & 7
+    };
+
+    bits & mask == mask
+}
+
+/// Проверяет право поиска (`x`) во всех каталогах пути, кроме
+/// последнего компонента.
+pub fn check_traverse(
+    location: &FileLocation,
+    caller_uid: u32,
+    caller_gid: u32,
+) -> Result<(), TransferError> {
+    let path = location.path();
+
+    if path == b"/" || path.is_empty() {
+        return Ok(());
+    }
+
+    let body = &path[1..];
+    let components = body
+        .split(|&byte| byte == b'/')
+        .filter(|component| !component.is_empty())
+        .count();
+
+    if components == 0 {
+        return Ok(());
+    }
+
+    let mut prefix = [0u8; FS_PATH_MAX];
+    prefix[0] = b'/';
+    let mut prefix_len = 1usize;
+    let mut index = 0usize;
+
+    for component in body.split(|&byte| byte == b'/') {
+        if component.is_empty() {
+            continue;
+        }
+
+        let prefix_location = location
+            .with_path(&prefix[..prefix_len])
+            .ok_or(TransferError::InvalidName)?;
+        let metadata = metadata(&prefix_location)?;
+
+        if !metadata.is_directory() {
+            return Err(TransferError::NotFile);
+        }
+
+        if !mode_allows(&metadata, caller_uid, caller_gid, MAY_EXEC) {
+            return Err(TransferError::PermissionDenied);
+        }
+
+        index += 1;
+
+        if index == components {
+            break;
+        }
+
+        if prefix_len + 1 + component.len() > FS_PATH_MAX {
+            return Err(TransferError::InvalidName);
+        }
+
+        prefix[prefix_len] = b'/';
+        prefix_len += 1;
+        prefix[prefix_len..prefix_len + component.len()]
+            .copy_from_slice(component);
+        prefix_len += component.len();
+    }
+
+    Ok(())
+}
+
+/// Проверяет поиск по всему пути и при необходимости право записи в
+/// родительский каталог (для создания/удаления имён).
+pub fn check_parent(
+    location: &FileLocation,
+    caller_uid: u32,
+    caller_gid: u32,
+    write: bool,
+) -> Result<(), TransferError> {
+    check_traverse(location, caller_uid, caller_gid)?;
+
+    let parent = location
+        .parent()
+        .ok_or(TransferError::PermissionDenied)?;
+    let metadata = metadata(&parent)?;
+
+    if !metadata.is_directory() {
+        return Err(TransferError::NotFile);
+    }
+
+    let mask = MAY_EXEC | if write { MAY_WRITE } else { 0 };
+
+    if !mode_allows(&metadata, caller_uid, caller_gid, mask) {
+        return Err(TransferError::PermissionDenied);
+    }
+
+    Ok(())
+}
+
+/// Проверяет, что путь ведёт в каталог с указанными правами.
+pub fn check_directory_access(
+    location: &FileLocation,
+    caller_uid: u32,
+    caller_gid: u32,
+    mask: u32,
+) -> Result<(), TransferError> {
+    check_traverse(location, caller_uid, caller_gid)?;
+    let metadata = metadata(location)?;
+
+    if !metadata.is_directory() {
+        return Err(TransferError::NotFile);
+    }
+
+    if !mode_allows(&metadata, caller_uid, caller_gid, mask) {
+        return Err(TransferError::PermissionDenied);
+    }
+
+    Ok(())
 }
 
 /// Одна запись каталога для `getdents64`.
@@ -272,8 +425,8 @@ pub fn metadata(location: &FileLocation) -> Result<Metadata, TransferError> {
                 dev: device_key(location),
                 mode: inode.mode as u32,
                 nlink: inode.links as u32,
-                uid: inode.uid as u32,
-                gid: inode.gid as u32,
+                uid: inode.uid,
+                gid: inode.gid,
                 size,
                 blocks: (inode.size + 511) / 512,
                 atime: inode.atime,
@@ -513,6 +666,26 @@ pub fn set_mode(
             let filesystem = ext4_mount_write(&device, location)?;
             filesystem
                 .set_mode_path(location.path(), (mode & 0o7777) as u16)
+                .map_err(map_ext4_error)
+        }
+        FsKind::Exfat => Err(TransferError::Unsupported),
+        FsKind::Other => Err(TransferError::Unsupported),
+    }
+}
+
+/// Меняет владельца и группу (`chown`/`fchown`). exFAT не хранит
+/// POSIX-владельцев.
+pub fn set_owner(
+    location: &FileLocation,
+    uid: u32,
+    gid: u32,
+) -> Result<(), TransferError> {
+    match location.kind {
+        FsKind::Ext4 => {
+            let device = crate::fs::ext4::AtaDevice::new(location.device);
+            let filesystem = ext4_mount_write(&device, location)?;
+            filesystem
+                .set_owner_path(location.path(), uid, gid)
                 .map_err(map_ext4_error)
         }
         FsKind::Exfat => Err(TransferError::Unsupported),

@@ -81,6 +81,7 @@ fn transfer_errno(error: fs::TransferError) -> i32 {
         TransferError::ReadOnly | TransferError::UnsafeWrite => errno::EROFS,
         TransferError::Unsupported => errno::EOPNOTSUPP,
         TransferError::AlreadyExists => errno::EEXIST,
+        TransferError::PermissionDenied => errno::EACCES,
         TransferError::DirectoryNotEmpty => errno::ENOTEMPTY,
         TransferError::InvalidName => errno::EINVAL,
         TransferError::PartitionNotFound | TransferError::NotExfat => errno::ENODEV,
@@ -200,6 +201,46 @@ pub fn reset() {
             PIPE_WRITERS[pipe] = 0;
         }
     }
+}
+
+/// Идентификаторы текущего процесса для проверки прав.
+#[derive(Clone, Copy)]
+struct Caller {
+    uid: u32,
+    euid: u32,
+    gid: u32,
+    egid: u32,
+}
+
+#[cfg(target_arch = "x86")]
+fn current_credentials() -> Caller {
+    let credentials = crate::process::current_credentials();
+    Caller {
+        uid: credentials.uid,
+        euid: credentials.euid,
+        gid: credentials.gid,
+        egid: credentials.egid,
+    }
+}
+
+#[cfg(not(target_arch = "x86"))]
+fn current_credentials() -> Caller {
+    Caller {
+        uid: 0,
+        euid: 0,
+        gid: 0,
+        egid: 0,
+    }
+}
+
+#[cfg(target_arch = "x86")]
+fn current_umask() -> u32 {
+    crate::process::current_umask()
+}
+
+#[cfg(not(target_arch = "x86"))]
+fn current_umask() -> u32 {
+    0
 }
 
 /// Слот таблицы дескрипторов текущего процесса.
@@ -522,7 +563,7 @@ fn release_description(index: usize) -> i32 {
 }
 
 /// `open(path, flags, mode)`.
-pub fn open(path_pointer: u32, flags: u32) -> i32 {
+pub fn open(path_pointer: u32, flags: u32, mode: u32) -> i32 {
     let mut path = [0u8; PATH_MAX];
     let length = match usercopy::copy_c_string(&mut path, path_pointer) {
         Some(length) if length > 0 => length,
@@ -555,6 +596,7 @@ pub fn open(path_pointer: u32, flags: u32) -> i32 {
     let writable = access == O_WRONLY || access == O_RDWR;
     let create = flags & O_CREAT != 0;
     let truncate = flags & O_TRUNC != 0;
+    let credentials = current_credentials();
 
     let mut directory = false;
     let mut size = match fs::metadata(&location) {
@@ -565,15 +607,64 @@ pub fn open(path_pointer: u32, flags: u32) -> i32 {
                 }
 
                 directory = true;
-                0
-            } else {
-                metadata.size
             }
+
+            if let Err(error) = fs::check_traverse(
+                &location,
+                credentials.euid,
+                credentials.egid,
+            ) {
+                return transfer_errno(error);
+            }
+
+            let mut mask = 0;
+
+            if readable {
+                mask |= fs::MAY_READ;
+            }
+            if writable {
+                mask |= fs::MAY_WRITE;
+            }
+
+            if !fs::mode_allows(
+                &metadata,
+                credentials.euid,
+                credentials.egid,
+                mask,
+            ) {
+                return -errno::EACCES;
+            }
+
+            if directory { 0 } else { metadata.size }
         }
         Err(fs::TransferError::NotFound) if create => {
+            if let Err(error) = fs::check_parent(
+                &location,
+                credentials.euid,
+                credentials.egid,
+                true,
+            ) {
+                return transfer_errno(error);
+            }
+
             if let Err(error) = fs::write_file(&location, &[]) {
                 return transfer_errno(error);
             }
+
+            if location.kind == FsKind::Ext4 {
+                let permissions =
+                    (mode & 0o7777) & !current_umask();
+
+                if let Err(error) = fs::set_mode(&location, permissions) {
+                    return transfer_errno(error);
+                }
+                if let Err(error) =
+                    fs::set_owner(&location, credentials.euid, credentials.egid)
+                {
+                    return transfer_errno(error);
+                }
+            }
+
             0
         }
         Err(error) => return transfer_errno(error),
@@ -1425,6 +1516,14 @@ pub fn stat64(path_pointer: u32, buffer_pointer: u32) -> i32 {
         Err(error) => return -error,
     };
 
+    let credentials = current_credentials();
+
+    if let Err(error) =
+        fs::check_traverse(&location, credentials.euid, credentials.egid)
+    {
+        return transfer_errno(error);
+    }
+
     match fs::metadata(&location) {
         Ok(metadata) => copy_stat64(buffer_pointer, &metadata),
         Err(error) => transfer_errno(error),
@@ -1584,10 +1683,29 @@ pub fn mkdir(path_pointer: u32, mode: u32) -> i32 {
         Err(error) => return -error,
     };
 
-    match fs::make_directory(&location, mode) {
-        Ok(()) => 0,
-        Err(error) => transfer_errno(error),
+    let credentials = current_credentials();
+
+    if let Err(error) =
+        fs::check_parent(&location, credentials.euid, credentials.egid, true)
+    {
+        return transfer_errno(error);
     }
+
+    let permissions = (mode & 0o7777) & !current_umask();
+
+    if let Err(error) = fs::make_directory(&location, permissions) {
+        return transfer_errno(error);
+    }
+
+    if location.kind == FsKind::Ext4 {
+        if let Err(error) =
+            fs::set_owner(&location, credentials.euid, credentials.egid)
+        {
+            return transfer_errno(error);
+        }
+    }
+
+    0
 }
 
 /// `rmdir(path)` (номер Linux i386 40).
@@ -1596,6 +1714,14 @@ pub fn rmdir(path_pointer: u32) -> i32 {
         Ok(location) => location,
         Err(error) => return -error,
     };
+
+    let credentials = current_credentials();
+
+    if let Err(error) =
+        fs::check_parent(&location, credentials.euid, credentials.egid, true)
+    {
+        return transfer_errno(error);
+    }
 
     match fs::remove_directory(&location) {
         Ok(()) => 0,
@@ -1610,6 +1736,14 @@ pub fn unlink(path_pointer: u32) -> i32 {
         Err(error) => return -error,
     };
 
+    let credentials = current_credentials();
+
+    if let Err(error) =
+        fs::check_parent(&location, credentials.euid, credentials.egid, true)
+    {
+        return transfer_errno(error);
+    }
+
     match fs::unlink(&location) {
         Ok(()) => 0,
         Err(error) => transfer_errno(error),
@@ -1623,8 +1757,178 @@ pub fn chmod(path_pointer: u32, mode: u32) -> i32 {
         Err(error) => return -error,
     };
 
+    let credentials = current_credentials();
+
+    if let Err(error) =
+        fs::check_traverse(&location, credentials.euid, credentials.egid)
+    {
+        return transfer_errno(error);
+    }
+
+    let metadata = match fs::metadata(&location) {
+        Ok(metadata) => metadata,
+        Err(error) => return transfer_errno(error),
+    };
+
+    if credentials.euid != 0 && credentials.euid != metadata.uid {
+        return -errno::EPERM;
+    }
+
     match fs::set_mode(&location, mode) {
         Ok(()) => 0,
         Err(error) => transfer_errno(error),
+    }
+}
+
+/// Описание открытого файла и его расположение для `fchmod`/`fchown`.
+fn fd_location(fd: u32) -> Result<FileLocation, i32> {
+    let Some(description) = fd_description(fd) else {
+        return Err(errno::EBADF);
+    };
+
+    if description < 0 {
+        return Err(errno::EINVAL);
+    }
+
+    let file = slot(description as usize);
+
+    if !file.used {
+        return Err(errno::EBADF);
+    }
+
+    if file.pipe >= 0 {
+        return Err(errno::EINVAL);
+    }
+
+    file.location().ok_or(errno::EIO)
+}
+
+/// `fchmod(fd, mode)` (номер Linux i386 94).
+pub fn fchmod(fd: u32, mode: u32) -> i32 {
+    let location = match fd_location(fd) {
+        Ok(location) => location,
+        Err(error) => return -error,
+    };
+
+    let credentials = current_credentials();
+
+    if let Err(error) =
+        fs::check_traverse(&location, credentials.euid, credentials.egid)
+    {
+        return transfer_errno(error);
+    }
+
+    let metadata = match fs::metadata(&location) {
+        Ok(metadata) => metadata,
+        Err(error) => return transfer_errno(error),
+    };
+
+    if credentials.euid != 0 && credentials.euid != metadata.uid {
+        return -errno::EPERM;
+    }
+
+    match fs::set_mode(&location, mode) {
+        Ok(()) => 0,
+        Err(error) => transfer_errno(error),
+    }
+}
+
+fn owner_change(
+    location: &FileLocation,
+    owner: u32,
+    group: u32,
+) -> i32 {
+    let credentials = current_credentials();
+
+    if let Err(error) =
+        fs::check_traverse(location, credentials.euid, credentials.egid)
+    {
+        return transfer_errno(error);
+    }
+
+    let metadata = match fs::metadata(location) {
+        Ok(metadata) => metadata,
+        Err(error) => return transfer_errno(error),
+    };
+
+    let new_uid = if owner == u32::MAX { metadata.uid } else { owner };
+    let new_gid = if group == u32::MAX { metadata.gid } else { group };
+
+    if credentials.euid != 0 {
+        if credentials.euid != metadata.uid {
+            return -errno::EPERM;
+        }
+
+        if owner != u32::MAX && new_uid != metadata.uid {
+            return -errno::EPERM;
+        }
+
+        if group != u32::MAX
+            && new_gid != credentials.gid
+            && new_gid != credentials.egid
+        {
+            return -errno::EPERM;
+        }
+    }
+
+    match fs::set_owner(location, new_uid, new_gid) {
+        Ok(()) => 0,
+        Err(error) => transfer_errno(error),
+    }
+}
+
+/// `chown(path, owner, group)` (номера Linux i386 182/212).
+pub fn chown(path_pointer: u32, owner: u32, group: u32) -> i32 {
+    let location = match resolve_user_path(path_pointer) {
+        Ok(location) => location,
+        Err(error) => return -error,
+    };
+
+    owner_change(&location, owner, group)
+}
+
+/// `fchown(fd, owner, group)` (номера Linux i386 95/207).
+pub fn fchown(fd: u32, owner: u32, group: u32) -> i32 {
+    let location = match fd_location(fd) {
+        Ok(location) => location,
+        Err(error) => return -error,
+    };
+
+    owner_change(&location, owner, group)
+}
+
+/// `access(path, mode)` (номер Linux i386 33).
+pub fn access(path_pointer: u32, mode: u32) -> i32 {
+    if mode & !7 != 0 {
+        return -errno::EINVAL;
+    }
+
+    let location = match resolve_user_path(path_pointer) {
+        Ok(location) => location,
+        Err(error) => return -error,
+    };
+
+    // POSIX `access` проверяет права по реальным uid/gid.
+    let credentials = current_credentials();
+
+    if let Err(error) =
+        fs::check_traverse(&location, credentials.uid, credentials.gid)
+    {
+        return transfer_errno(error);
+    }
+
+    let metadata = match fs::metadata(&location) {
+        Ok(metadata) => metadata,
+        Err(error) => return transfer_errno(error),
+    };
+
+    if mode == 0 {
+        return 0;
+    }
+
+    if fs::mode_allows(&metadata, credentials.uid, credentials.gid, mode) {
+        0
+    } else {
+        -errno::EACCES
     }
 }
