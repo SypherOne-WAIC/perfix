@@ -175,9 +175,32 @@ pub extern "C" fn syscall_handler(frame: *mut u32) {
         33 => {
             registers[7] = crate::sysfile::access(registers[4], registers[6]) as u32;
         }
+        // link(oldpath, newpath)
+        9 => {
+            registers[7] =
+                crate::sysfile::link(registers[4], registers[6]) as u32;
+        }
         // unlink(path)
         10 => {
             registers[7] = crate::sysfile::unlink(registers[4]) as u32;
+        }
+        // rename(oldpath, newpath)
+        38 => {
+            registers[7] =
+                crate::sysfile::rename(registers[4], registers[6]) as u32;
+        }
+        // symlink(target, linkpath)
+        83 => {
+            registers[7] =
+                crate::sysfile::symlink(registers[4], registers[6]) as u32;
+        }
+        // readlink(path, buf, bufsiz)
+        85 => {
+            registers[7] = crate::sysfile::readlink(
+                registers[4],
+                registers[6],
+                registers[5],
+            ) as u32;
         }
         // chmod(path, mode)
         15 => {

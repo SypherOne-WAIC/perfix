@@ -927,11 +927,30 @@ pub fn execve_user(path: &[u8], argv_pointer: u32, envp_pointer: u32) -> i32 {
         return -crate::errno::ENOENT;
     };
 
+    let credentials = crate::process::current_credentials();
+    let location = match fs::resolve_path(
+        &location,
+        true,
+        credentials.euid,
+        credentials.egid,
+    ) {
+        Ok(location) => location,
+        Err(fs::TransferError::PermissionDenied) => {
+            return -crate::errno::EACCES;
+        }
+        Err(fs::TransferError::NotFound) => return -crate::errno::ENOENT,
+        Err(fs::TransferError::NotFile) => return -crate::errno::ENOTDIR,
+        Err(fs::TransferError::Loop) => return -crate::errno::ELOOP,
+        Err(fs::TransferError::NameTooLong) => {
+            return -crate::errno::ENAMETOOLONG;
+        }
+        Err(_) => return -crate::errno::EIO,
+    };
+
     if fs::file_size(&location).is_err() {
         return -crate::errno::ENOENT;
     }
 
-    let credentials = crate::process::current_credentials();
     if let Err(error) =
         fs::check_traverse(&location, credentials.euid, credentials.egid)
     {
@@ -1078,6 +1097,24 @@ pub fn chdir_user(path: &[u8]) -> i32 {
     };
 
     let credentials = crate::process::current_credentials();
+    let location = match fs::resolve_path(
+        &location,
+        true,
+        credentials.euid,
+        credentials.egid,
+    ) {
+        Ok(location) => location,
+        Err(fs::TransferError::PermissionDenied) => {
+            return -crate::errno::EACCES;
+        }
+        Err(fs::TransferError::NotFound) => return -crate::errno::ENOENT,
+        Err(fs::TransferError::NotFile) => return -crate::errno::ENOTDIR,
+        Err(fs::TransferError::Loop) => return -crate::errno::ELOOP,
+        Err(fs::TransferError::NameTooLong) => {
+            return -crate::errno::ENAMETOOLONG;
+        }
+        Err(_) => return -crate::errno::EIO,
+    };
 
     match fs::check_directory_access(
         &location,
