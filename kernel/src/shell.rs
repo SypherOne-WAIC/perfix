@@ -317,6 +317,14 @@ pub(crate) fn resolve_path(input: &[u8], out: &mut [u8; PATH_MAX]) -> Option<usi
     absolute_path(input, out)
 }
 
+/// Нормализует уже абсолютный путь, не обращаясь к текущему каталогу.
+pub(crate) fn normalize_absolute(
+    input: &[u8],
+    out: &mut [u8; PATH_MAX],
+) -> Option<usize> {
+    absolute_path(input, out)
+}
+
 /// Зарезервирован ли путь под системное пространство `/dsk`.
 pub(crate) fn reserved_path(path: &[u8]) -> bool {
     is_reserved_dsk(path)

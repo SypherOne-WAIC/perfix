@@ -9,7 +9,7 @@ use core::ffi::{c_char, c_int, c_void};
 #[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
 use crate::errno::{fail, from_syscall, EINVAL, ENOMEM, ERANGE};
 #[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
-use crate::syscall::{syscall1, syscall3};
+use crate::syscall::{syscall1, syscall3, syscall5};
 
 #[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
 const SYS_UNLINK: u32 = 10;
@@ -59,6 +59,26 @@ const SYS_RENAME: u32 = 38;
 const SYS_SYMLINK: u32 = 83;
 #[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
 const SYS_READLINK: u32 = 85;
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+const SYS_MKDIRAT: u32 = 296;
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+const SYS_FCHOWNAT: u32 = 298;
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+const SYS_FSTATAT64: u32 = 300;
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+const SYS_UNLINKAT: u32 = 301;
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+const SYS_RENAMEAT: u32 = 302;
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+const SYS_LINKAT: u32 = 303;
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+const SYS_SYMLINKAT: u32 = 304;
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+const SYS_READLINKAT: u32 = 305;
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+const SYS_FCHMODAT: u32 = 306;
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+const SYS_FACCESSAT: u32 = 307;
 
 #[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
 unsafe extern "C" {
@@ -450,4 +470,238 @@ unsafe fn two_path_call(
     }
 
     0
+}
+
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+fn at_dirfd(dirfd: c_int) -> usize {
+    dirfd as isize as usize
+}
+
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+unsafe fn at_result_int(result: isize) -> c_int {
+    if result < 0 {
+        from_syscall(result) as c_int
+    } else {
+        0
+    }
+}
+
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fstatat(
+    dirfd: c_int,
+    path: *const c_char,
+    buffer: *mut c_void,
+    flags: c_int,
+) -> c_int {
+    if path.is_null() || buffer.is_null() {
+        return fail(EINVAL);
+    }
+
+    let result = unsafe {
+        syscall5(
+            SYS_FSTATAT64,
+            at_dirfd(dirfd),
+            path as usize,
+            buffer as usize,
+            flags as usize,
+            0,
+        )
+    };
+    unsafe { at_result_int(result) }
+}
+
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fchmodat(
+    dirfd: c_int,
+    path: *const c_char,
+    mode: u32,
+) -> c_int {
+    if path.is_null() {
+        return fail(EINVAL);
+    }
+
+    let result = unsafe {
+        syscall3(SYS_FCHMODAT, at_dirfd(dirfd), path as usize, mode as usize)
+    };
+    unsafe { at_result_int(result) }
+}
+
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mkdirat(
+    dirfd: c_int,
+    path: *const c_char,
+    mode: u32,
+) -> c_int {
+    if path.is_null() {
+        return fail(EINVAL);
+    }
+
+    let result = unsafe {
+        syscall3(SYS_MKDIRAT, at_dirfd(dirfd), path as usize, mode as usize)
+    };
+    unsafe { at_result_int(result) }
+}
+
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fchownat(
+    dirfd: c_int,
+    path: *const c_char,
+    owner: u32,
+    group: u32,
+    flags: c_int,
+) -> c_int {
+    if path.is_null() {
+        return fail(EINVAL);
+    }
+
+    let result = unsafe {
+        syscall5(
+            SYS_FCHOWNAT,
+            at_dirfd(dirfd),
+            path as usize,
+            owner as usize,
+            group as usize,
+            flags as usize,
+        )
+    };
+    unsafe { at_result_int(result) }
+}
+
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unlinkat(
+    dirfd: c_int,
+    path: *const c_char,
+    flags: c_int,
+) -> c_int {
+    if path.is_null() {
+        return fail(EINVAL);
+    }
+
+    let result = unsafe {
+        syscall3(SYS_UNLINKAT, at_dirfd(dirfd), path as usize, flags as usize)
+    };
+    unsafe { at_result_int(result) }
+}
+
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renameat(
+    old_dirfd: c_int,
+    old_path: *const c_char,
+    new_dirfd: c_int,
+    new_path: *const c_char,
+) -> c_int {
+    if old_path.is_null() || new_path.is_null() {
+        return fail(EINVAL);
+    }
+
+    let result = unsafe {
+        syscall5(
+            SYS_RENAMEAT,
+            at_dirfd(old_dirfd),
+            old_path as usize,
+            at_dirfd(new_dirfd),
+            new_path as usize,
+            0,
+        )
+    };
+    unsafe { at_result_int(result) }
+}
+
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn linkat(
+    old_dirfd: c_int,
+    old_path: *const c_char,
+    new_dirfd: c_int,
+    new_path: *const c_char,
+    flags: c_int,
+) -> c_int {
+    if old_path.is_null() || new_path.is_null() {
+        return fail(EINVAL);
+    }
+
+    let result = unsafe {
+        syscall5(
+            SYS_LINKAT,
+            at_dirfd(old_dirfd),
+            old_path as usize,
+            at_dirfd(new_dirfd),
+            new_path as usize,
+            flags as usize,
+        )
+    };
+    unsafe { at_result_int(result) }
+}
+
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn symlinkat(
+    target: *const c_char,
+    dirfd: c_int,
+    path: *const c_char,
+) -> c_int {
+    if target.is_null() || path.is_null() {
+        return fail(EINVAL);
+    }
+
+    let result = unsafe {
+        syscall3(SYS_SYMLINKAT, target as usize, at_dirfd(dirfd), path as usize)
+    };
+    unsafe { at_result_int(result) }
+}
+
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn readlinkat(
+    dirfd: c_int,
+    path: *const c_char,
+    buffer: *mut c_char,
+    size: usize,
+) -> isize {
+    if path.is_null() || buffer.is_null() {
+        unsafe {
+            crate::errno::errno = EINVAL;
+        }
+        return -1;
+    }
+
+    let result = unsafe {
+        syscall5(
+            SYS_READLINKAT,
+            at_dirfd(dirfd),
+            path as usize,
+            buffer as usize,
+            size,
+            0,
+        )
+    };
+
+    if result < 0 && result >= -4095 {
+        from_syscall(result)
+    } else {
+        result
+    }
+}
+
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn faccessat(
+    dirfd: c_int,
+    path: *const c_char,
+    mode: c_int,
+) -> c_int {
+    if path.is_null() {
+        return fail(EINVAL);
+    }
+
+    let result = unsafe {
+        syscall3(SYS_FACCESSAT, at_dirfd(dirfd), path as usize, mode as usize)
+    };
+    unsafe { at_result_int(result) }
 }

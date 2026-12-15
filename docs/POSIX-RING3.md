@@ -152,6 +152,30 @@ ring 0, отдельные адресные пространства, табли
 - `plibc` предоставляет `link`, `rename`, `symlink`, `readlink` и
   определяет `S_IFLNK`/`S_ISLNK`; обёртки пишут ошибки в `errno`.
 
+### `*at`-вызовы
+
+- добавлены Linux i386-вызовы `openat` (295), `mkdirat` (296),
+  `fchownat` (298), `fstatat64` (300), `unlinkat` (301), `renameat`
+  (302), `linkat` (303), `symlinkat` (304), `readlinkat` (305),
+  `fchmodat` (306) и `faccessat` (307);
+- путь, начинающийся с `/`, абсолютен и игнорирует `dirfd` (даже
+  неверный); `AT_FDCWD` (-100) разрешает относительный путь от
+  текущего каталога процесса;
+- относительный путь с открытым каталогом в `dirfd` строится от
+  сохранённого пути этого каталога и лексически нормализуется (`..`,
+  `.`, повторные `/`); для `dirfd` проверяются `EBADF` (нет дескриптора)
+  и `ENOTDIR` (не каталог/канал/консоль);
+- `fstatat64` и `fchownat` понимают `AT_SYMLINK_NOFOLLOW` и
+  `AT_EMPTY_PATH` (пустой путь с реальным `fd` оперирует самим
+  дескриптором); `linkat` по умолчанию связывает саму символическую
+  ссылку, а с `AT_SYMLINK_FOLLOW` — её цель; `unlinkat` с
+  `AT_REMOVEDIR` удаляет каталог; неизвестные флаги дают `-EINVAL`;
+  `fchmodat` и `faccessat` используют трёхадресный Linux i386 ABI без
+  флагов (следуют по конечной ссылке);
+- `plibc` предоставляет обёртки `openat`, `fstatat`, `fchmodat`,
+  `mkdirat`, `fchownat`, `unlinkat`, `renameat`, `linkat`, `symlinkat`,
+  `readlinkat`, `faccessat` и константы `AT_FDCWD`/`AT_*` в `fcntl.h`.
+
 ### Владельцы и права доступа
 
 - у процесса есть real/effective/saved uid и gid, а также `umask`;
@@ -201,8 +225,11 @@ ring 0, отдельные адресные пространства, табли
   возвращает `-EPIPE`, `lseek` на канале или консоли — `-ESPIPE`;
 - `stat64` (195), `lstat64` (196), `fstat64` (197), `getdents64` (220),
   `mkdir` (39), `rmdir` (40), `unlink` (10), `link` (9), `rename` (38),
-  `symlink` (83), `readlink` (85), `chmod` (15) и `fchmod` (94)
-  реализуют базовые операции VFS над ext4/exFAT;
+  `symlink` (83), `readlink` (85), `chmod` (15), `fchmod` (94), а также
+  `openat` (295), `mkdirat` (296), `fchownat` (298), `fstatat64` (300),
+  `unlinkat` (301), `renameat` (302), `linkat` (303), `symlinkat` (304),
+  `readlinkat` (305), `fchmodat` (306) и `faccessat` (307) реализуют
+  базовые операции VFS над ext4/exFAT;
 - `setuid`/`setgid`, `getuid`/`geteuid`/`getgid`/`getegid`, `umask`,
   `access`, `chown`/`fchown` проверяют права по uid/gid процесса;
 - `0x503` (`spawn_async`) загружает ELF в отдельное адресное
@@ -290,6 +317,15 @@ ring 0, отдельные адресные пространства, табли
   поиска по ссылке на закрытый файл после `setuid(1000)`, а также
   `chdir`/`mkdir`/`unlink` через ссылку на каталог — успешно;
   `e2fsck -fn` после прогона не находит ошибок;
+- `at.elf`: `openat`/`fstatat64` относительно `dirfd` и `AT_FDCWD`,
+  абсолютные пути с игнорированием неверного `dirfd`, `..` в
+  относительном пути, `mkdirat`, `unlinkat` с `AT_REMOVEDIR`, `renameat`
+  между каталогами, `linkat` с `AT_SYMLINK_FOLLOW` и без него,
+  `symlinkat`/`readlinkat`, `fchmodat`/`faccessat`, `fchownat` с
+  `AT_SYMLINK_NOFOLLOW`, `fstatat64` с `AT_SYMLINK_NOFOLLOW` и
+  `AT_EMPTY_PATH`, ошибки `-EBADF`/`-ENOTDIR`/`-EINVAL`/`-EEXIST`/
+  `-ENOENT`/`-EACCES`/`-ENOTEMPTY`/`-EISDIR` — успешно; `e2fsck -fn`
+  после прогона не находит ошибок;
 - `plibc_test.elf` — стартует и проходит memory/strings/alloc/files;
   остаётся отдельное расхождение в `snprintf("%-5s")` (строка 97),
   не связанное с ring 3.
@@ -312,7 +348,7 @@ ring 0, отдельные адресные пространства, табли
   возвращает `-EOPNOTSUPP`, а права/времена там синтетические;
 - `link`/`rename`/`symlink`/`readlink` работают в ext4; exFAT возвращает
   `-EOPNOTSUPP`; нет `truncate`, старых `stat`/`getdents` (106/141),
-  `*at`-вариантов (`openat` и т. п.) и `statx`;
+  `statx`, `fchmodat2`/`faccessat2` и флагов `AT_EACCESS`/`AT_NO_AUTOMOUNT`;
 - открытый файл помнит путь, а не inode: `fstat64` после `unlink`
   переразрешает путь и может вернуть `-ENOENT`; размер каталога в
   `stat64` отдаётся как 0;
@@ -328,8 +364,8 @@ ring 0, отдельные адресные пространства, табли
 
 ## Следующие шаги
 
-1. Добавить `*at`-варианты VFS-вызовов (`openat`, `mkdirat`, `unlinkat`,
-   `renameat`, `linkat`, `symlinkat`, `readlinkat`, `fstatat64` и др.).
-2. Перевести shell и базовые команды в user space, используя `fork`,
+1. Перевести shell и базовые команды в user space, используя `fork`,
    `execve`, `pipe`, `dup2` и новые операции над каталогами.
-3. Добавить вытеснение по таймеру, настоящие состояния сна и сигналы.
+2. Добавить вытеснение по таймеру, настоящие состояния сна и сигналы.
+3. Дополнить VFS: `truncate`/`ftruncate`, `utimensat`, `fchmodat2`/
+   `faccessat2`, старые `stat`/`getdents`, `statx` и `fchdir`.

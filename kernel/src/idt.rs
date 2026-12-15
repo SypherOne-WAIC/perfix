@@ -286,6 +286,102 @@ pub extern "C" fn syscall_handler(frame: *mut u32) {
                 registers[5],
             ) as u32;
         }
+        // openat(dirfd, path, flags, mode)
+        295 => {
+            registers[7] = crate::sysfile::openat(
+                registers[4],
+                registers[6],
+                registers[5],
+                registers[1],
+            ) as u32;
+        }
+        // mkdirat(dirfd, path, mode)
+        296 => {
+            registers[7] = crate::sysfile::mkdirat(
+                registers[4],
+                registers[6],
+                registers[5],
+            ) as u32;
+        }
+        // fchownat(dirfd, path, owner, group, flags)
+        298 => {
+            registers[7] = crate::sysfile::fchownat(
+                registers[4],
+                registers[6],
+                registers[5],
+                registers[1],
+                registers[0],
+            ) as u32;
+        }
+        // fstatat64(dirfd, path, struct stat64 *, flags)
+        300 => {
+            registers[7] = crate::sysfile::fstatat64(
+                registers[4],
+                registers[6],
+                registers[5],
+                registers[1],
+            ) as u32;
+        }
+        // unlinkat(dirfd, path, flags)
+        301 => {
+            registers[7] = crate::sysfile::unlinkat(
+                registers[4],
+                registers[6],
+                registers[5],
+            ) as u32;
+        }
+        // renameat(olddirfd, oldpath, newdirfd, newpath)
+        302 => {
+            registers[7] = crate::sysfile::renameat(
+                registers[4],
+                registers[6],
+                registers[5],
+                registers[1],
+            ) as u32;
+        }
+        // linkat(olddirfd, oldpath, newdirfd, newpath, flags)
+        303 => {
+            registers[7] = crate::sysfile::linkat(
+                registers[4],
+                registers[6],
+                registers[5],
+                registers[1],
+                registers[0],
+            ) as u32;
+        }
+        // symlinkat(target, newdirfd, linkpath)
+        304 => {
+            registers[7] = crate::sysfile::symlinkat(
+                registers[4],
+                registers[6],
+                registers[5],
+            ) as u32;
+        }
+        // readlinkat(dirfd, path, buf, bufsiz)
+        305 => {
+            registers[7] = crate::sysfile::readlinkat(
+                registers[4],
+                registers[6],
+                registers[5],
+                registers[1],
+            ) as u32;
+        }
+        // fchmodat(dirfd, path, mode)
+        306 => {
+            registers[7] = crate::sysfile::fchmodat(
+                registers[4],
+                registers[6],
+                registers[5],
+            ) as u32;
+        }
+        // faccessat(dirfd, path, mode)
+        307 => {
+            registers[7] = crate::sysfile::faccessat(
+                registers[4],
+                registers[6],
+                registers[5],
+            ) as u32;
+        }
         // writev(fd, iovec *, iovcnt)
         146 => {
             registers[7] =
