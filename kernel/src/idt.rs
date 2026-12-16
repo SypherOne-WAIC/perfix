@@ -318,6 +318,14 @@ pub extern "C" fn syscall_handler(frame: *mut u32) {
         42 => {
             registers[7] = crate::sysfile::pipe(registers[4]) as u32;
         }
+        // ioctl(fd, request, arg)
+        54 => {
+            registers[7] = crate::sysfile::ioctl(
+                registers[4],
+                registers[6],
+                registers[5],
+            ) as u32;
+        }
         // fcntl(fd, cmd, arg)
         55 => {
             registers[7] = crate::sysfile::fcntl(

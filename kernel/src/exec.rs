@@ -192,6 +192,11 @@ pub fn write_output(pointer: u32, length: u32) -> i32 {
     length as i32
 }
 
+/// Выводит уже проверенные байты из буфера ядра (эхо терминала и т. п.).
+pub fn write_kernel_output(bytes: &[u8]) {
+    emit(bytes);
+}
+
 /// Реализация `writev(fd, iovec *iov, iovcnt)` (номер 146).
 ///
 /// glibc использует его для сообщений об ошибках на старте. Каждый элемент

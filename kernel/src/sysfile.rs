@@ -40,6 +40,9 @@ const PROCESS_SLOTS: usize = 16;
 const FD_EMPTY: i16 = -1;
 const CONSOLE_IN: i16 = -2;
 const CONSOLE_OUT: i16 = -3;
+const CONSOLE_TTY_RDONLY: i16 = -4;
+const CONSOLE_TTY_WRONLY: i16 = -5;
+const CONSOLE_TTY_RDWR: i16 = -6;
 
 /// Флаг дескриптора, закрываемого при успешном `execve`.
 const FD_CLOEXEC: u8 = 1;
@@ -156,6 +159,85 @@ const EMPTY_FILE: File = File {
 };
 
 static mut FILES: [File; MAX_OPEN_FILES] = [EMPTY_FILE; MAX_OPEN_FILES];
+
+fn is_console_description(description: i16) -> bool {
+    matches!(
+        description,
+        CONSOLE_IN
+            | CONSOLE_OUT
+            | CONSOLE_TTY_RDONLY
+            | CONSOLE_TTY_WRONLY
+            | CONSOLE_TTY_RDWR
+    )
+}
+
+fn console_readable(description: i16) -> bool {
+    matches!(description, CONSOLE_IN | CONSOLE_TTY_RDONLY | CONSOLE_TTY_RDWR)
+}
+
+fn console_writable(description: i16) -> bool {
+    matches!(description, CONSOLE_OUT | CONSOLE_TTY_WRONLY | CONSOLE_TTY_RDWR)
+}
+
+/// Специальные пути терминала (`/dev/tty`, `/dev/console`). На amd64
+/// отдельного tty-слоя пока нет, поэтому используются только обычные файлы.
+fn console_open_path(path: &[u8], flags: u32) -> Option<i32> {
+    #[cfg(target_arch = "x86")]
+    {
+        crate::tty::open_path(path, flags)
+    }
+
+    #[cfg(not(target_arch = "x86"))]
+    {
+        let _ = (path, flags);
+        None
+    }
+}
+
+fn console_tty_ioctl(request: u32, argument: u32) -> i32 {
+    #[cfg(target_arch = "x86")]
+    {
+        crate::tty::ioctl(request, argument)
+    }
+
+    #[cfg(not(target_arch = "x86"))]
+    {
+        let _ = (request, argument);
+        -errno::ENOTTY
+    }
+}
+
+fn console_read(pointer: u32, count: u32) -> i32 {
+    #[cfg(target_arch = "x86")]
+    {
+        crate::tty::read(pointer, count)
+    }
+
+    #[cfg(not(target_arch = "x86"))]
+    {
+        read_console(pointer, count)
+    }
+}
+
+fn console_write(pointer: u32, count: u32) -> i32 {
+    #[cfg(target_arch = "x86")]
+    {
+        crate::tty::write(pointer, count)
+    }
+
+    #[cfg(not(target_arch = "x86"))]
+    {
+        if count == 0 {
+            return 0;
+        }
+
+        if pointer == 0 {
+            return -errno::EFAULT;
+        }
+
+        crate::exec::write_output(pointer, count) as i32
+    }
+}
 
 const INITIAL_FDS: [i16; MAX_FDS] = {
     let mut fds = [FD_EMPTY; MAX_FDS];
@@ -607,16 +689,61 @@ fn release_description(index: usize) -> i32 {
 
 /// `open(path, flags, mode)`.
 pub fn open(path_pointer: u32, flags: u32, mode: u32) -> i32 {
-    let location = match resolve_user_path(path_pointer) {
+    let (path, length) = match read_path_string(path_pointer) {
+        Ok(path) => path,
+        Err(error) => return -error,
+    };
+
+    if let Some(result) = console_open_path(&path[..length], flags) {
+        if result < 0 {
+            return result;
+        }
+        return open_tty_fd(flags);
+    }
+
+    let location = match resolve_at_path(AT_FDCWD, &path[..length]) {
         Ok(location) => location,
         Err(error) => return -error,
     };
     open_from_location(location, flags, mode)
 }
 
+fn open_tty_fd(flags: u32) -> i32 {
+    let Some(fd) = allocate_fd() else {
+        return -errno::EMFILE;
+    };
+
+    let access = flags & 0o3;
+    let description = if access == O_WRONLY {
+        CONSOLE_TTY_WRONLY
+    } else if access == O_RDWR {
+        CONSOLE_TTY_RDWR
+    } else {
+        CONSOLE_TTY_RDONLY
+    };
+
+    set_fd(fd, description);
+    set_fd_flags(fd, 0);
+    fd as i32
+}
+
 /// `openat(dirfd, path, flags, mode)` (номер Linux i386 295).
 pub fn openat(dirfd: u32, path_pointer: u32, flags: u32, mode: u32) -> i32 {
-    let location = match resolve_at_user_path(dirfd as i32, path_pointer) {
+    let (path, length) = match read_path_string(path_pointer) {
+        Ok(path) => path,
+        Err(error) => return -error,
+    };
+
+    if path[..length].first() == Some(&b'/') {
+        if let Some(result) = console_open_path(&path[..length], flags) {
+            if result < 0 {
+                return result;
+            }
+            return open_tty_fd(flags);
+        }
+    }
+
+    let location = match resolve_at_path(dirfd as i32, &path[..length]) {
         Ok(location) => location,
         Err(error) => return -error,
     };
@@ -903,10 +1030,16 @@ pub fn fcntl(fd: u32, command: u32, argument: u32) -> i32 {
             0
         }
         F_GETFL => {
-            let access = if description == CONSOLE_IN {
+            let access = if description == CONSOLE_IN
+                || description == CONSOLE_TTY_RDONLY
+            {
                 O_RDONLY
-            } else if description == CONSOLE_OUT {
+            } else if description == CONSOLE_OUT
+                || description == CONSOLE_TTY_WRONLY
+            {
                 O_WRONLY
+            } else if description == CONSOLE_TTY_RDWR {
+                O_RDWR
             } else {
                 let file = slot(description as usize);
 
@@ -1006,150 +1139,6 @@ pub fn pipe(fds_pointer: u32) -> i32 {
     0
 }
 
-/// Читает один байт с клавиатуры консоли.
-///
-/// Используется стандартным вводом программ (например, интерактивным REPL):
-/// `read(0, &c, 1)` блокируется до нажатия клавиши. Специальные клавиши
-/// превращаются в те же escape-последовательности, что присылает обычный
-/// терминал VT100, чтобы readline MicroPython понимал стрелки, Home/End
-/// и Delete.
-fn read_console(pointer: u32, count: u32) -> i32 {
-    if count == 0 {
-        return 0;
-    }
-
-    if pointer == 0 {
-        return -errno::EFAULT;
-    }
-
-    // Хвост escape-последовательности, не поместившийся в текущий read().
-    static mut QUEUE: [u8; 8] = [0; 8];
-    static mut QUEUE_LEN: usize = 0;
-    static mut QUEUE_POS: usize = 0;
-
-    let count = count as usize;
-
-    if !usercopy::access(pointer, count, true) {
-        return -errno::EFAULT;
-    }
-
-    let output = unsafe { core::slice::from_raw_parts_mut(pointer as *mut u8, count) };
-
-    // Сначала отдаём то, что осталось от предыдущей специальной клавиши.
-    let mut written = 0usize;
-
-    unsafe {
-        while written < count && QUEUE_POS < QUEUE_LEN {
-            output[written] = QUEUE[QUEUE_POS];
-            written += 1;
-            QUEUE_POS += 1;
-        }
-    }
-
-    if written > 0 {
-        return written as i32;
-    }
-
-    let (bytes, length) = loop {
-        match crate::keyboard::read_key() {
-            crate::keyboard::Key::None => {
-                unsafe {
-                    core::arch::asm!("pause", options(nomem, nostack, preserves_flags));
-                }
-                continue;
-            }
-            crate::keyboard::Key::LayoutChanged => continue,
-            key => break key_bytes(key),
-        }
-    };
-
-    let take = length.min(count);
-
-    unsafe {
-        output[..take].copy_from_slice(&bytes[..take]);
-
-        QUEUE = [0; 8];
-        QUEUE[..length - take].copy_from_slice(&bytes[take..length]);
-        QUEUE_LEN = length - take;
-        QUEUE_POS = 0;
-    }
-
-    take as i32
-}
-
-/// Представление клавиши в байтах терминала.
-fn key_bytes(key: crate::keyboard::Key) -> ([u8; 8], usize) {
-    use crate::keyboard::Key;
-
-    let mut bytes = [0u8; 8];
-
-    match key {
-        Key::Character(byte) => {
-            bytes[0] = byte;
-            (bytes, 1)
-        }
-        Key::Enter => {
-            bytes[0] = b'\n';
-            (bytes, 1)
-        }
-        Key::Backspace => {
-            bytes[0] = 8;
-            (bytes, 1)
-        }
-        Key::Tab => {
-            bytes[0] = b'\t';
-            (bytes, 1)
-        }
-        Key::Escape => {
-            bytes[0] = 27;
-            (bytes, 1)
-        }
-        Key::Delete => {
-            bytes[..4].copy_from_slice(b"\x1b[3~");
-            (bytes, 4)
-        }
-        Key::ArrowUp => {
-            bytes[..3].copy_from_slice(b"\x1b[A");
-            (bytes, 3)
-        }
-        Key::ArrowDown => {
-            bytes[..3].copy_from_slice(b"\x1b[B");
-            (bytes, 3)
-        }
-        Key::ArrowRight => {
-            bytes[..3].copy_from_slice(b"\x1b[C");
-            (bytes, 3)
-        }
-        Key::ArrowLeft => {
-            bytes[..3].copy_from_slice(b"\x1b[D");
-            (bytes, 3)
-        }
-        Key::Home => {
-            bytes[..3].copy_from_slice(b"\x1b[H");
-            (bytes, 3)
-        }
-        Key::End => {
-            bytes[..3].copy_from_slice(b"\x1b[F");
-            (bytes, 3)
-        }
-        Key::PageUp => {
-            bytes[..4].copy_from_slice(b"\x1b[5~");
-            (bytes, 4)
-        }
-        Key::PageDown => {
-            bytes[..4].copy_from_slice(b"\x1b[6~");
-            (bytes, 4)
-        }
-        Key::Control(letter) => {
-            bytes[0] = letter.wrapping_sub(b'a').wrapping_add(1);
-            (bytes, 1)
-        }
-        Key::LayoutChanged | Key::None | Key::PrintScreen => (bytes, 0),
-    }
-}
-
-/// Чтение из канала. Если данных нет, но пишущий конец открыт,
-/// процесс уступает процессор и повторяет попытку.
 fn pipe_read(description: usize, pointer: u32, count: u32) -> i32 {
     if count == 0 {
         return 0;
@@ -1291,17 +1280,175 @@ fn pipe_write(description: usize, pointer: u32, count: u32) -> i32 {
     }
 }
 
+
+#[cfg(not(target_arch = "x86"))]
+fn read_console(pointer: u32, count: u32) -> i32 {
+    if count == 0 {
+        return 0;
+    }
+
+    if pointer == 0 {
+        return -errno::EFAULT;
+    }
+
+    static mut QUEUE: [u8; 8] = [0; 8];
+    static mut QUEUE_LEN: usize = 0;
+    static mut QUEUE_POS: usize = 0;
+
+    let count = count as usize;
+
+    if !usercopy::access(pointer, count, true) {
+        return -errno::EFAULT;
+    }
+
+    let output = unsafe {
+        core::slice::from_raw_parts_mut(pointer as *mut u8, count)
+    };
+
+    let mut written = 0usize;
+
+    unsafe {
+        while written < count && QUEUE_POS < QUEUE_LEN {
+            output[written] = QUEUE[QUEUE_POS];
+            written += 1;
+            QUEUE_POS += 1;
+        }
+    }
+
+    if written > 0 {
+        return written as i32;
+    }
+
+    let (bytes, length) = loop {
+        match crate::keyboard::read_key() {
+            crate::keyboard::Key::None => {
+                unsafe {
+                    core::arch::asm!("pause", options(nomem, nostack, preserves_flags));
+                }
+                continue;
+            }
+            crate::keyboard::Key::LayoutChanged => continue,
+            key => break key_bytes(key),
+        }
+    };
+
+    let take = length.min(count);
+
+    unsafe {
+        output[..take].copy_from_slice(&bytes[..take]);
+        QUEUE = [0; 8];
+        QUEUE[..length - take].copy_from_slice(&bytes[take..length]);
+        QUEUE_LEN = length - take;
+        QUEUE_POS = 0;
+    }
+
+    take as i32
+}
+
+#[cfg(not(target_arch = "x86"))]
+fn key_bytes(key: crate::keyboard::Key) -> ([u8; 8], usize) {
+    use crate::keyboard::Key;
+
+    let mut bytes = [0u8; 8];
+
+    match key {
+        Key::Character(byte) => {
+            bytes[0] = byte;
+            (bytes, 1)
+        }
+        Key::Enter => {
+            bytes[0] = b'\n';
+            (bytes, 1)
+        }
+        Key::Backspace => {
+            bytes[0] = 8;
+            (bytes, 1)
+        }
+        Key::Tab => {
+            bytes[0] = b'\t';
+            (bytes, 1)
+        }
+        Key::Escape => {
+            bytes[0] = 27;
+            (bytes, 1)
+        }
+        Key::Delete => {
+            bytes[..4].copy_from_slice(b"\x1b[3~");
+            (bytes, 4)
+        }
+        Key::ArrowUp => {
+            bytes[..3].copy_from_slice(b"\x1b[A");
+            (bytes, 3)
+        }
+        Key::ArrowDown => {
+            bytes[..3].copy_from_slice(b"\x1b[B");
+            (bytes, 3)
+        }
+        Key::ArrowRight => {
+            bytes[..3].copy_from_slice(b"\x1b[C");
+            (bytes, 3)
+        }
+        Key::ArrowLeft => {
+            bytes[..3].copy_from_slice(b"\x1b[D");
+            (bytes, 3)
+        }
+        Key::Home => {
+            bytes[..3].copy_from_slice(b"\x1b[H");
+            (bytes, 3)
+        }
+        Key::End => {
+            bytes[..3].copy_from_slice(b"\x1b[F");
+            (bytes, 3)
+        }
+        Key::PageUp => {
+            bytes[..4].copy_from_slice(b"\x1b[5~");
+            (bytes, 4)
+        }
+        Key::PageDown => {
+            bytes[..4].copy_from_slice(b"\x1b[6~");
+            (bytes, 4)
+        }
+        Key::Control(letter) => {
+            bytes[0] = letter.wrapping_sub(b'a').wrapping_add(1);
+            (bytes, 1)
+        }
+        Key::LayoutChanged | Key::None | Key::PrintScreen => (bytes, 0),
+    }
+}
+
+/// `ioctl(fd, request, arg)` для консольных дескрипторов.
+pub fn ioctl(fd: u32, request: u32, argument: u32) -> i32 {
+    let Some(description) = fd_description(fd) else {
+        return -errno::EBADF;
+    };
+
+    if !is_console_description(description) {
+        return -errno::ENOTTY;
+    }
+
+    console_tty_ioctl(request, argument)
+}
+
+/// `isatty(fd)`.
+pub fn isatty(fd: u32) -> i32 {
+    match fd_description(fd) {
+        Some(description) if is_console_description(description) => 1,
+        Some(_) => 0,
+        None => 0,
+    }
+}
+
 /// `read(fd, buffer, count)`.
 pub fn read(fd: u32, pointer: u32, count: u32) -> i32 {
     let Some(description) = fd_description(fd) else {
         return -errno::EBADF;
     };
 
-    if description == CONSOLE_IN {
-        return read_console(pointer, count);
-    }
+    if is_console_description(description) {
+        if console_readable(description) {
+            return console_read(pointer, count);
+        }
 
-    if description == CONSOLE_OUT {
         return -errno::EBADF;
     }
 
@@ -1375,19 +1522,11 @@ pub fn write(fd: u32, pointer: u32, count: u32) -> i32 {
         return -errno::EBADF;
     };
 
-    if description == CONSOLE_OUT {
-        if count == 0 {
-            return 0;
+    if is_console_description(description) {
+        if console_writable(description) {
+            return console_write(pointer, count);
         }
 
-        if pointer == 0 {
-            return -errno::EFAULT;
-        }
-
-        return crate::exec::write_output(pointer, count) as i32;
-    }
-
-    if description == CONSOLE_IN {
         return -errno::EBADF;
     }
 
@@ -2040,11 +2179,11 @@ fn fd_metadata(fd: u32) -> Result<fs::Metadata, i32> {
         return Err(-errno::EBADF);
     };
 
-    if description == CONSOLE_IN || description == CONSOLE_OUT {
+    if is_console_description(description) {
         return Ok(fs::Metadata {
             ino: 0,
             dev: 0,
-            mode: 0o020600,
+            mode: 0o020666,
             nlink: 1,
             uid: 0,
             gid: 0,

@@ -43,6 +43,7 @@ mod arena;
 mod errno;
 mod process;
 mod signals;
+mod tty;
 mod exec;
 mod sysfile;
 mod usercopy;
@@ -315,6 +316,7 @@ idt::init();
 cpu::init_features();
 paging::init(framebuffer_address, framebuffer_size);
 process::init();
+tty::init();
 arena::init();
 }
 

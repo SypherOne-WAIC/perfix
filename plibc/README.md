@@ -67,8 +67,14 @@ bash tools/build-plibc-csrc.sh
   `atoi`, `atol`, `strtol`, `strtoul`, `strtoll`, `strtoull`, `strtod`,
   `getenv`, `qsort`, `bsearch`.
 - `unistd.h`: `read`, `write`, `close`, `lseek`, `getcwd`, `unlink`,
-  `isatty`, `sleep`, `usleep`, `alarm`, `pause`, `getpid`, `getppid`,
-  `getpgrp`, `setpgid`, `getpgid`, `setsid`, `getsid`, `setpgrp`.
+  `isatty`, `ttyname`, `ttyname_r`, `sleep`, `usleep`, `alarm`, `pause`,
+  `getpid`, `getppid`, `getpgrp`, `setpgid`, `getpgid`, `setsid`,
+  `getsid`, `setpgrp`.
+- `termios.h`, `sys/ioctl.h`: `struct termios`, `struct winsize`, флаги
+  и индексы `c_cc`, `ioctl`, `tcgetattr`, `tcsetattr`, `tcdrain`,
+  `tcflush`, `tcflow`, `tcgetpgrp`, `tcsetpgrp`,
+  `cfgetispeed`/`cfgetospeed`, `cfsetispeed`/`cfsetospeed` (на i386
+  работают через syscall 54; на других архитектурах — заглушки).
 - `signal.h`: сигналы `SIG*`, `SA_*`, `struct sigaction`, `sigset_t`,
   `signal`, `raise`, `kill`, `sigaction`, `sigprocmask`, `sigpending`,
   `sigemptyset`, `sigfillset`, `sigaddset`, `sigdelset`, `sigismember`,
@@ -105,6 +111,7 @@ bash tools/build-plibc-csrc.sh
 | 6 | `close` | `ebx` — fd |
 | 19 | `lseek` | `ebx` — fd, `ecx` — смещение, `edx` — точка отсчёта |
 | 45 | `brk` | `ebx` — новая граница кучи |
+| 54 | `ioctl` | `ebx` — fd, `ecx` — запрос, `edx` — аргумент |
 
 ## ABI
 

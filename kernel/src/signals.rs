@@ -39,6 +39,7 @@ pub const SIGSTOP: u32 = 19;
 pub const SIGTSTP: u32 = 20;
 pub const SIGTTIN: u32 = 21;
 pub const SIGTTOU: u32 = 22;
+pub const SIGWINCH: u32 = 28;
 
 pub const SIG_DFL: u32 = 0;
 pub const SIG_IGN: u32 = 1;
@@ -240,6 +241,77 @@ fn queue_signal_pid(pid: u32, signal: u32) -> bool {
     };
 
     queue_signal(process, signal)
+}
+
+/// Отправляет сигнал всем процессам группы (используется терминалом).
+pub fn send_group_signal(pgrp: u32, signal: u32) -> bool {
+    let mut found = false;
+
+    for index in 0..MAX_PROCESSES {
+        let Some(target) = process::process_at(index) else {
+            continue;
+        };
+
+        if unsafe { (*target).pgrp == pgrp } {
+            found = true;
+
+            if unsafe { (*target).pid } != process::KERNEL_PID {
+                queue_signal(target, signal);
+            }
+        }
+    }
+
+    found
+}
+
+/// Существует ли группа процессов в указанной сессии.
+pub fn group_exists_in_session(pgrp: u32, session: u32) -> bool {
+    if pgrp == 0 {
+        return false;
+    }
+
+    for index in 0..MAX_PROCESSES {
+        let Some(target) = process::process_at(index) else {
+            continue;
+        };
+
+        if unsafe { (*target).pgrp == pgrp && (*target).session == session } {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Игнорируется ли сигнал текущим процессом (в том числе по умолчанию).
+pub fn current_signal_ignored(signal: u32) -> bool {
+    let Some(caller) = process::current_process_mut() else {
+        return false;
+    };
+
+    action_is_ignored(caller, signal)
+}
+
+/// Заблокирован ли сигнал текущим процессом.
+pub fn current_signal_blocked(signal: u32) -> bool {
+    let Some(bit) = signal_bit(signal) else {
+        return false;
+    };
+    let Some(caller) = process::current_process_mut() else {
+        return false;
+    };
+
+    unsafe { (*caller).signals.blocked & bit != 0 }
+}
+
+/// Действие по умолчанию для сигнала текущего процесса — остановка.
+pub fn current_signal_default_stop(signal: u32) -> bool {
+    let Some(caller) = process::current_process_mut() else {
+        return false;
+    };
+
+    let action = action_for(caller, signal);
+    action.handler == SIG_DFL && default_is_stop(signal)
 }
 
 /// Уведомляет родителя о завершении ребёнка сигналом `SIGCHLD`.

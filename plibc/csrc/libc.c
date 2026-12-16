@@ -20,10 +20,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 #include <utime.h>
@@ -2364,10 +2366,133 @@ int access(const char *path, int mode)
 }
 #endif
 
+#ifndef __i386__
 int isatty(int fd)
 {
     return fd >= 0 && fd <= 2;
 }
+
+int ioctl(int fd, unsigned long request, ...)
+{
+    (void)fd;
+    (void)request;
+    errno = ENOTTY;
+    return -1;
+}
+
+int tcgetattr(int fd, struct termios *termios_p)
+{
+    (void)fd;
+    (void)termios_p;
+    errno = ENOTTY;
+    return -1;
+}
+
+int tcsetattr(int fd, int optional_actions, const struct termios *termios_p)
+{
+    (void)fd;
+    (void)optional_actions;
+    (void)termios_p;
+    errno = ENOTTY;
+    return -1;
+}
+
+int tcdrain(int fd)
+{
+    (void)fd;
+    errno = ENOTTY;
+    return -1;
+}
+
+int tcflush(int fd, int queue_selector)
+{
+    (void)fd;
+    (void)queue_selector;
+    errno = ENOTTY;
+    return -1;
+}
+
+int tcflow(int fd, int action)
+{
+    (void)fd;
+    (void)action;
+    errno = ENOTTY;
+    return -1;
+}
+
+pid_t tcgetpgrp(int fd)
+{
+    (void)fd;
+    errno = ENOTTY;
+    return -1;
+}
+
+int tcsetpgrp(int fd, pid_t pgrp)
+{
+    (void)fd;
+    (void)pgrp;
+    errno = ENOTTY;
+    return -1;
+}
+
+speed_t cfgetospeed(const struct termios *termios_p)
+{
+    (void)termios_p;
+    return 0;
+}
+
+speed_t cfgetispeed(const struct termios *termios_p)
+{
+    (void)termios_p;
+    return 0;
+}
+
+int cfsetospeed(struct termios *termios_p, speed_t speed)
+{
+    (void)termios_p;
+    (void)speed;
+    errno = ENOSYS;
+    return -1;
+}
+
+int cfsetispeed(struct termios *termios_p, speed_t speed)
+{
+    (void)termios_p;
+    (void)speed;
+    errno = ENOSYS;
+    return -1;
+}
+
+char *ttyname(int fd)
+{
+    if (isatty(fd)) {
+        return "/dev/tty";
+    }
+
+    errno = ENOTTY;
+    return NULL;
+}
+
+int ttyname_r(int fd, char *buffer, size_t length)
+{
+    static const char name[] = "/dev/tty";
+
+    if (buffer == NULL) {
+        return EINVAL;
+    }
+
+    if (!isatty(fd)) {
+        return ENOTTY;
+    }
+
+    if (length < sizeof(name)) {
+        return ERANGE;
+    }
+
+    memcpy(buffer, name, sizeof(name));
+    return 0;
+}
+#endif
 
 #ifndef __i386__
 int getpid(void)
