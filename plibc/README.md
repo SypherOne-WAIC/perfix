@@ -84,8 +84,10 @@ bash tools/build-plibc-csrc.sh
   `signal`, `raise`, `kill`, `sigaction`, `sigprocmask`, `sigpending`,
   `sigemptyset`, `sigfillset`, `sigaddset`, `sigdelset`, `sigismember`,
   `sigsuspend`.
-- `time.h`: `time`, `clock`, `nanosleep`, `localtime`/`gmtime`/`mktime`
-  и `strftime`.
+- `time.h`: `time` (Unix-время через syscall 13), `clock` (процессорное
+  время через `times`), `nanosleep`, `localtime`/`gmtime`/`mktime`,
+  `asctime`/`ctime`, `strftime` и `tzset`/`tzname`/`timezone`/`daylight`
+  (часовой пояс пока только UTC).
 - `sys/times.h`: `struct tms` и `times`; `sys/resource.h`: `struct rusage`,
   `RUSAGE_SELF`/`RUSAGE_CHILDREN`/`RUSAGE_THREAD` и `getrusage` (на i386
   через системные вызовы 43 и 77; на других архитектурах — заглушки).
