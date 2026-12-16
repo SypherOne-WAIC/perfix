@@ -23,6 +23,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #include <utime.h>
@@ -2812,6 +2813,31 @@ int nanosleep(const struct timespec *request, struct timespec *remaining)
     (void)remaining;
     errno = ENOSYS;
     return -1;
+}
+
+pid_t wait4(pid_t pid, int *status, int options, void *rusage)
+{
+    (void)pid;
+    (void)status;
+    (void)options;
+    (void)rusage;
+    errno = ENOSYS;
+    return -1;
+}
+
+pid_t waitpid(pid_t pid, int *status, int options)
+{
+    return wait4(pid, status, options, NULL);
+}
+
+pid_t wait(int *status)
+{
+    return wait4(-1, status, 0, NULL);
+}
+
+pid_t wait3(int *status, int options, void *rusage)
+{
+    return wait4(-1, status, options, rusage);
 }
 #endif
 

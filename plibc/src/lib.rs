@@ -26,6 +26,7 @@ pub mod stdlib;
 pub mod string;
 pub mod syscall;
 pub mod unistd;
+pub mod wait;
 
 // Точка входа статической C-программы. Ядро передаёт управление на
 // `_start`, а начальный стек содержит `argc`, `argv` и вспомогательный

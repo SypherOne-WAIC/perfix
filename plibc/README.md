@@ -75,6 +75,8 @@ bash tools/build-plibc-csrc.sh
   `sigsuspend`.
 - `time.h`: `time`, `clock`, `nanosleep`, `localtime`/`gmtime`/`mktime`
   и `strftime`.
+- `sys/wait.h`: `wait`, `waitpid`, `wait3`, `wait4`, `WNOHANG`,
+  `WUNTRACED`, `WCONTINUED` и макросы `WIF*`/`W*STATUS`/`WTERMSIG`.
 - `fcntl.h`: `open` и флаги `O_*`.
 - `errno.h`: глобальная переменная `errno` и базовые коды ошибок.
 - `ctype.h`, `setjmp.h`, `sys/stat.h`, `sys/mman.h`, `sys/time.h`:
