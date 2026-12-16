@@ -997,7 +997,8 @@ fn acquire_controlling_terminal() -> i32 {
         return -errno::EPERM;
     }
 
-    if session() != process::KERNEL_PID
+    if session() != 0
+        && session() != process::KERNEL_PID
         && process::current_credentials().euid != 0
     {
         return -errno::EPERM;
@@ -1191,6 +1192,26 @@ pub fn ioctl(request: u32, argument: u32) -> i32 {
             0
         }
         _ => -errno::ENOTTY,
+    }
+}
+
+/// Освобождает терминал при завершении лидера сессии и уведомляет
+/// foreground-группу сигналами `SIGHUP` и `SIGCONT`.
+pub fn on_session_leader_exit(leader_session: u32) {
+    let foreground = unsafe {
+        if SESSION != leader_session {
+            return;
+        }
+
+        let foreground = FOREGROUND;
+        SESSION = 0;
+        FOREGROUND = 0;
+        foreground
+    };
+
+    if foreground != 0 {
+        signals::send_group_signal(foreground, signals::SIGHUP);
+        signals::send_group_signal(foreground, signals::SIGCONT);
     }
 }
 

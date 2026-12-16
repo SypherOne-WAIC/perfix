@@ -255,7 +255,11 @@ pub fn send_group_signal(pgrp: u32, signal: u32) -> bool {
         if unsafe { (*target).pgrp == pgrp } {
             found = true;
 
-            if unsafe { (*target).pid } != process::KERNEL_PID {
+            let state = unsafe { (*target).state };
+
+            if unsafe { (*target).pid } != process::KERNEL_PID
+                && !matches!(state, process::State::Free | process::State::Zombie)
+            {
                 queue_signal(target, signal);
             }
         }
