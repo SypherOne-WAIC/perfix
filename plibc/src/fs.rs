@@ -76,9 +76,11 @@ const SYS_SYMLINKAT: u32 = 304;
 #[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
 const SYS_READLINKAT: u32 = 305;
 #[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
-const SYS_FCHMODAT: u32 = 306;
+const SYS_STATX: u32 = 383;
 #[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
-const SYS_FACCESSAT: u32 = 307;
+const SYS_FACCESSAT2: u32 = 439;
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+const SYS_FCHMODAT2: u32 = 452;
 #[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
 const SYS_TRUNCATE: u32 = 92;
 #[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
@@ -529,17 +531,51 @@ pub unsafe extern "C" fn fstatat(
 
 #[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn statx(
+    dirfd: c_int,
+    path: *const c_char,
+    flags: c_int,
+    mask: u32,
+    buffer: *mut c_void,
+) -> c_int {
+    if path.is_null() || buffer.is_null() {
+        return fail(EINVAL);
+    }
+
+    let result = unsafe {
+        syscall5(
+            SYS_STATX,
+            at_dirfd(dirfd),
+            path as usize,
+            flags as usize,
+            mask as usize,
+            buffer as usize,
+        )
+    };
+    unsafe { at_result_int(result) }
+}
+
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn fchmodat(
     dirfd: c_int,
     path: *const c_char,
     mode: u32,
+    flags: c_int,
 ) -> c_int {
     if path.is_null() {
         return fail(EINVAL);
     }
 
     let result = unsafe {
-        syscall3(SYS_FCHMODAT, at_dirfd(dirfd), path as usize, mode as usize)
+        syscall5(
+            SYS_FCHMODAT2,
+            at_dirfd(dirfd),
+            path as usize,
+            mode as usize,
+            flags as usize,
+            0,
+        )
     };
     unsafe { at_result_int(result) }
 }
@@ -711,13 +747,21 @@ pub unsafe extern "C" fn faccessat(
     dirfd: c_int,
     path: *const c_char,
     mode: c_int,
+    flags: c_int,
 ) -> c_int {
     if path.is_null() {
         return fail(EINVAL);
     }
 
     let result = unsafe {
-        syscall3(SYS_FACCESSAT, at_dirfd(dirfd), path as usize, mode as usize)
+        syscall5(
+            SYS_FACCESSAT2,
+            at_dirfd(dirfd),
+            path as usize,
+            mode as usize,
+            flags as usize,
+            0,
+        )
     };
     unsafe { at_result_int(result) }
 }

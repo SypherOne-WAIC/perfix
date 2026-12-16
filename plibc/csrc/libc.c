@@ -2160,11 +2160,24 @@ int fstatat(int dirfd, const char *path, struct stat *buffer, int flags)
     return -1;
 }
 
-int fchmodat(int dirfd, const char *path, mode_t mode)
+int statx(int dirfd, const char *path, int flags, unsigned int mask,
+          struct statx *buffer)
+{
+    (void)dirfd;
+    (void)path;
+    (void)flags;
+    (void)mask;
+    (void)buffer;
+    errno = ENOSYS;
+    return -1;
+}
+
+int fchmodat(int dirfd, const char *path, mode_t mode, int flags)
 {
     (void)dirfd;
     (void)path;
     (void)mode;
+    (void)flags;
     errno = ENOSYS;
     return -1;
 }
@@ -2189,11 +2202,12 @@ int fchownat(int dirfd, const char *path, uid_t owner, gid_t group, int flags)
     return -1;
 }
 
-int faccessat(int dirfd, const char *path, int mode)
+int faccessat(int dirfd, const char *path, int mode, int flags)
 {
     (void)dirfd;
     (void)path;
     (void)mode;
+    (void)flags;
     errno = ENOSYS;
     return -1;
 }

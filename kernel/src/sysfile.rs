@@ -66,9 +66,20 @@ const O_APPEND: u32 = 0o2000;
 
 const AT_FDCWD: i32 = -100;
 const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
+const AT_EACCESS: u32 = 0x200;
 const AT_REMOVEDIR: u32 = 0x200;
 const AT_SYMLINK_FOLLOW: u32 = 0x400;
+const AT_NO_AUTOMOUNT: u32 = 0x800;
 const AT_EMPTY_PATH: u32 = 0x1000;
+const AT_STATX_FORCE_SYNC: u32 = 0x2000;
+const AT_STATX_DONT_SYNC: u32 = 0x4000;
+
+/// Биты `stx_mask`/`mask` для `statx`.
+const STATX_BASIC_STATS: u32 = 0x7ff;
+const STATX__RESERVED: u32 = 0x8000_0000;
+
+/// Размер Linux `struct statx`.
+const STATX_SIZE: usize = 256;
 
 const SEEK_SET: u32 = 0;
 const SEEK_CUR: u32 = 1;
@@ -1639,6 +1650,18 @@ fn resolve_at_path(dirfd: i32, path: &[u8]) -> Result<FileLocation, i32> {
         .ok_or(errno::ENAMETOOLONG)
 }
 
+/// Расположение текущего каталога процесса для `AT_EMPTY_PATH` с
+/// `AT_FDCWD`.
+fn cwd_location() -> Result<FileLocation, i32> {
+    #[cfg(target_arch = "x86")]
+    let cwd = crate::process::current_cwd();
+    #[cfg(not(target_arch = "x86"))]
+    let cwd: &[u8] = b"/";
+
+    let mut resolved = [0u8; PATH_MAX];
+    shell::parse_file_location(cwd, &mut resolved).map_err(path_parse_error)
+}
+
 fn resolve_at_user_path(
     dirfd: i32,
     path_pointer: u32,
@@ -1749,6 +1772,149 @@ pub fn fstatat64(
         flags & AT_SYMLINK_NOFOLLOW == 0,
         false,
     )
+}
+
+/// Декодирует `dev_t` по правилам Linux `new_decode_dev`.
+fn linux_dev_decode(dev: u64) -> (u32, u32) {
+    let major = ((dev & 0x000f_ff00) >> 8) | ((dev >> 32) & 0xffff_f000);
+    let minor = (dev & 0xff) | ((dev >> 12) & 0xffff_ff00);
+    (major as u32, minor as u32)
+}
+
+fn statx_buffer(meta: &fs::Metadata) -> [u8; STATX_SIZE] {
+    let mut output = [0u8; STATX_SIZE];
+
+    put_u32(&mut output, 0x00, STATX_BASIC_STATS);
+    put_u32(&mut output, 0x04, 4096);
+    put_u32(&mut output, 0x10, meta.nlink);
+    put_u32(&mut output, 0x14, meta.uid);
+    put_u32(&mut output, 0x18, meta.gid);
+    put_u16(&mut output, 0x1c, meta.mode as u16);
+    put_u64(&mut output, 0x20, meta.ino);
+    put_u64(&mut output, 0x28, meta.size);
+    put_u64(&mut output, 0x30, meta.blocks);
+
+    // Времена в ext4 пока хранятся с точностью до секунды.
+    put_u64(&mut output, 0x40, meta.atime as u64);
+    put_u64(&mut output, 0x60, meta.ctime as u64);
+    put_u64(&mut output, 0x70, meta.mtime as u64);
+
+    let (dev_major, dev_minor) = linux_dev_decode(meta.dev);
+    put_u32(&mut output, 0x88, dev_major);
+    put_u32(&mut output, 0x8c, dev_minor);
+
+    output
+}
+
+fn resolved_metadata(
+    location: FileLocation,
+    follow_final: bool,
+) -> Result<fs::Metadata, i32> {
+    let credentials = current_credentials();
+    let location = resolve_location(
+        location,
+        follow_final,
+        credentials.euid,
+        credentials.egid,
+    )?;
+
+    if let Err(error) =
+        fs::check_traverse(&location, credentials.euid, credentials.egid)
+    {
+        return Err(transfer_errno(error));
+    }
+
+    fs::metadata(&location).map_err(transfer_errno)
+}
+
+/// `statx(dirfd, path, flags, mask, struct statx *)` (номер Linux i386 383).
+pub fn statx(
+    dirfd: u32,
+    path_pointer: u32,
+    flags: u32,
+    mask: u32,
+    buffer_pointer: u32,
+) -> i32 {
+    if flags
+        & !(AT_SYMLINK_NOFOLLOW
+            | AT_NO_AUTOMOUNT
+            | AT_EMPTY_PATH
+            | AT_STATX_FORCE_SYNC
+            | AT_STATX_DONT_SYNC)
+        != 0
+    {
+        return -errno::EINVAL;
+    }
+
+    if flags & AT_STATX_FORCE_SYNC != 0 && flags & AT_STATX_DONT_SYNC != 0 {
+        return -errno::EINVAL;
+    }
+
+    if mask & STATX__RESERVED != 0 {
+        return -errno::EINVAL;
+    }
+
+    if path_pointer == 0 && flags & AT_EMPTY_PATH == 0 {
+        return -errno::EFAULT;
+    }
+
+    let mut path = [0u8; PATH_MAX];
+    let length = if path_pointer == 0 {
+        0
+    } else {
+        match usercopy::copy_c_string(&mut path, path_pointer) {
+            Some(length) => length,
+            None => return -errno::EFAULT,
+        }
+    };
+
+    let metadata = if length == 0 {
+        if flags & AT_EMPTY_PATH == 0 {
+            return -errno::ENOENT;
+        }
+
+        if dirfd as i32 == AT_FDCWD {
+            let location = match cwd_location() {
+                Ok(location) => location,
+                Err(error) => return -error,
+            };
+            match resolved_metadata(
+                location,
+                flags & AT_SYMLINK_NOFOLLOW == 0,
+            ) {
+                Ok(metadata) => metadata,
+                Err(error) => return error,
+            }
+        } else {
+            match fd_metadata(dirfd) {
+                Ok(metadata) => metadata,
+                Err(error) => return error,
+            }
+        }
+    } else {
+        let location = match resolve_at_path(dirfd as i32, &path[..length]) {
+            Ok(location) => location,
+            Err(error) => return -error,
+        };
+
+        match resolved_metadata(location, flags & AT_SYMLINK_NOFOLLOW == 0) {
+            Ok(metadata) => metadata,
+            Err(error) => return error,
+        }
+    };
+
+    if buffer_pointer == 0
+        || !usercopy::access(buffer_pointer, STATX_SIZE, true)
+    {
+        return -errno::EFAULT;
+    }
+
+    let output = statx_buffer(&metadata);
+    if usercopy::copy_to_user(buffer_pointer, &output) {
+        0
+    } else {
+        -errno::EFAULT
+    }
 }
 
 fn fd_metadata(fd: u32) -> Result<fs::Metadata, i32> {
@@ -2074,7 +2240,7 @@ pub fn chmod(path_pointer: u32, mode: u32) -> i32 {
         Ok(location) => location,
         Err(error) => return -error,
     };
-    chmod_from_location(location, mode)
+    chmod_from_location(location, mode, true, false)
 }
 
 /// `fchmodat(dirfd, path, mode)` (номер Linux i386 306).
@@ -2083,14 +2249,71 @@ pub fn fchmodat(dirfd: u32, path_pointer: u32, mode: u32) -> i32 {
         Ok(location) => location,
         Err(error) => return -error,
     };
-    chmod_from_location(location, mode)
+    chmod_from_location(location, mode, true, false)
 }
 
-fn chmod_from_location(location: FileLocation, mode: u32) -> i32 {
+/// `fchmodat2(dirfd, path, mode, flags)` (номер Linux i386 452).
+///
+/// Поддерживает `AT_SYMLINK_NOFOLLOW` (для самой символической ссылки
+/// Linux возвращает `-EOPNOTSUPP`) и `AT_EMPTY_PATH` (в том числе для
+/// `AT_FDCWD`, то есть текущий каталог).
+pub fn fchmodat2(
+    dirfd: u32,
+    path_pointer: u32,
+    mode: u32,
+    flags: u32,
+) -> i32 {
+    if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+        return -errno::EINVAL;
+    }
+
+    let (path, length) = match read_path_string(path_pointer) {
+        Ok(value) => value,
+        Err(error) => return -error,
+    };
+
+    let location = if length == 0 {
+        if flags & AT_EMPTY_PATH == 0 {
+            return -errno::ENOENT;
+        }
+
+        if dirfd as i32 == AT_FDCWD {
+            match cwd_location() {
+                Ok(location) => location,
+                Err(error) => return -error,
+            }
+        } else {
+            match fd_location(dirfd) {
+                Ok(location) => location,
+                Err(error) => return -error,
+            }
+        }
+    } else {
+        match resolve_at_path(dirfd as i32, &path[..length]) {
+            Ok(location) => location,
+            Err(error) => return -error,
+        }
+    };
+
+    let follow_final = flags & AT_SYMLINK_NOFOLLOW == 0;
+    chmod_from_location(
+        location,
+        mode,
+        follow_final,
+        flags & AT_SYMLINK_NOFOLLOW != 0,
+    )
+}
+
+fn chmod_from_location(
+    location: FileLocation,
+    mode: u32,
+    follow_final: bool,
+    reject_symlink: bool,
+) -> i32 {
     let credentials = current_credentials();
     let location = match resolve_location(
         location,
-        true,
+        follow_final,
         credentials.euid,
         credentials.egid,
     ) {
@@ -2108,6 +2331,10 @@ fn chmod_from_location(location: FileLocation, mode: u32) -> i32 {
         Ok(metadata) => metadata,
         Err(error) => return transfer_errno(error),
     };
+
+    if reject_symlink && metadata.is_symlink() {
+        return -errno::EOPNOTSUPP;
+    }
 
     if credentials.euid != 0 && credentials.euid != metadata.uid {
         return -errno::EPERM;
@@ -2790,7 +3017,7 @@ pub fn access(path_pointer: u32, mode: u32) -> i32 {
         Ok(location) => location,
         Err(error) => return -error,
     };
-    access_from_location(location, mode)
+    access_from_location(location, mode, false, true)
 }
 
 /// `faccessat(dirfd, path, mode)` (номер Linux i386 307).
@@ -2803,25 +3030,117 @@ pub fn faccessat(dirfd: u32, path_pointer: u32, mode: u32) -> i32 {
         Ok(location) => location,
         Err(error) => return -error,
     };
-    access_from_location(location, mode)
+    access_from_location(location, mode, false, true)
 }
 
-fn access_from_location(location: FileLocation, mode: u32) -> i32 {
-    // POSIX `access` проверяет права по реальным uid/gid.
+fn access_from_metadata(
+    metadata: &fs::Metadata,
+    uid: u32,
+    gid: u32,
+    mode: u32,
+) -> i32 {
+    if mode == 0 {
+        0
+    } else if fs::mode_allows(metadata, uid, gid, mode) {
+        0
+    } else {
+        -errno::EACCES
+    }
+}
+
+/// `faccessat2(dirfd, path, mode, flags)` (номер Linux i386 439).
+///
+/// Поддерживает `AT_EACCESS` (проверка по эффективным uid/gid),
+/// `AT_SYMLINK_NOFOLLOW` и `AT_EMPTY_PATH` (включая `AT_FDCWD`).
+pub fn faccessat2(
+    dirfd: u32,
+    path_pointer: u32,
+    mode: u32,
+    flags: u32,
+) -> i32 {
+    if mode & !7 != 0 {
+        return -errno::EINVAL;
+    }
+
+    if flags & !(AT_EACCESS | AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+        return -errno::EINVAL;
+    }
+
+    let (path, length) = match read_path_string(path_pointer) {
+        Ok(value) => value,
+        Err(error) => return -error,
+    };
+
     let credentials = current_credentials();
+    let (uid, gid) = if flags & AT_EACCESS != 0 {
+        (credentials.euid, credentials.egid)
+    } else {
+        (credentials.uid, credentials.gid)
+    };
+
+    if length == 0 {
+        if flags & AT_EMPTY_PATH == 0 {
+            return -errno::ENOENT;
+        }
+
+        if dirfd as i32 == AT_FDCWD {
+            let location = match cwd_location() {
+                Ok(location) => location,
+                Err(error) => return -error,
+            };
+            return access_from_location(
+                location,
+                mode,
+                flags & AT_EACCESS != 0,
+                flags & AT_SYMLINK_NOFOLLOW == 0,
+            );
+        }
+
+        let metadata = match fd_metadata(dirfd) {
+            Ok(metadata) => metadata,
+            Err(error) => return error,
+        };
+        return access_from_metadata(&metadata, uid, gid, mode);
+    }
+
+    let location = match resolve_at_path(dirfd as i32, &path[..length]) {
+        Ok(location) => location,
+        Err(error) => return -error,
+    };
+
+    access_from_location(
+        location,
+        mode,
+        flags & AT_EACCESS != 0,
+        flags & AT_SYMLINK_NOFOLLOW == 0,
+    )
+}
+
+fn access_from_location(
+    location: FileLocation,
+    mode: u32,
+    use_effective: bool,
+    follow_final: bool,
+) -> i32 {
+    // POSIX `access` проверяет права по реальным uid/gid; AT_EACCESS
+    // переключает проверку на эффективные.
+    let credentials = current_credentials();
+    let (uid, gid) = if use_effective {
+        (credentials.euid, credentials.egid)
+    } else {
+        (credentials.uid, credentials.gid)
+    };
     let location = match resolve_location(
         location,
-        true,
-        credentials.uid,
-        credentials.gid,
+        follow_final,
+        uid,
+        gid,
     ) {
         Ok(location) => location,
         Err(error) => return error,
     };
 
-    if let Err(error) =
-        fs::check_traverse(&location, credentials.uid, credentials.gid)
-    {
+    if let Err(error) = fs::check_traverse(&location, uid, gid) {
         return transfer_errno(error);
     }
 
@@ -2830,15 +3149,7 @@ fn access_from_location(location: FileLocation, mode: u32) -> i32 {
         Err(error) => return transfer_errno(error),
     };
 
-    if mode == 0 {
-        return 0;
-    }
-
-    if fs::mode_allows(&metadata, credentials.uid, credentials.gid, mode) {
-        0
-    } else {
-        -errno::EACCES
-    }
+    access_from_metadata(&metadata, uid, gid, mode)
 }
 
 
