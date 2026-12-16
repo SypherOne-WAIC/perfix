@@ -67,7 +67,8 @@ bash tools/build-plibc-csrc.sh
   `atoi`, `atol`, `strtol`, `strtoul`, `strtoll`, `strtoull`, `strtod`,
   `getenv`, `qsort`, `bsearch`.
 - `unistd.h`: `read`, `write`, `close`, `lseek`, `getcwd`, `unlink`,
-  `isatty`, `usleep`.
+  `isatty`, `usleep`, `getpid`, `getppid`, `getpgrp`, `setpgid`,
+  `getpgid`, `setsid`, `getsid`, `setpgrp`.
 - `fcntl.h`: `open` и флаги `O_*`.
 - `errno.h`: глобальная переменная `errno` и базовые коды ошибок.
 - `ctype.h`, `time.h`, `signal.h`, `setjmp.h`, `sys/stat.h`,

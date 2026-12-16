@@ -2368,10 +2368,56 @@ int isatty(int fd)
     return fd >= 0 && fd <= 2;
 }
 
+#ifndef __i386__
 int getpid(void)
 {
     return 1;
 }
+
+int getppid(void)
+{
+    return 0;
+}
+
+int getpgrp(void)
+{
+    return 0;
+}
+
+int setpgid(int pid, int pgid)
+{
+    (void)pid;
+    (void)pgid;
+    errno = ENOSYS;
+    return -1;
+}
+
+int getpgid(int pid)
+{
+    (void)pid;
+    errno = ENOSYS;
+    return -1;
+}
+
+int setsid(void)
+{
+    errno = ENOSYS;
+    return -1;
+}
+
+int getsid(int pid)
+{
+    (void)pid;
+    errno = ENOSYS;
+    return -1;
+}
+
+int setpgrp(void)
+{
+    errno = ENOSYS;
+    return -1;
+}
+#endif
 
 int execvp(const char *path, char *const argv[])
 {

@@ -86,6 +86,11 @@ pub struct Process {
     pub group_count: usize,
     /// Маска прав, снимаемых при создании файлов и каталогов.
     pub umask: u32,
+    /// Группа процессов и сессия.
+    pub pgrp: u32,
+    pub session: u32,
+    /// Был ли успешный `execve` после `fork` (для `setpgid`).
+    pub did_exec: bool,
 }
 
 const EMPTY: Process = Process {
@@ -114,6 +119,9 @@ const EMPTY: Process = Process {
     groups: [0; MAX_GROUPS],
     group_count: 0,
     umask: 0,
+    pgrp: 0,
+    session: 0,
+    did_exec: false,
 };
 
 static mut TABLE: [Process; MAX_PROCESSES] = [EMPTY; MAX_PROCESSES];
@@ -181,6 +189,9 @@ pub fn init() {
             groups: [0; MAX_GROUPS],
             group_count: 0,
             umask: 0,
+            pgrp: KERNEL_PID,
+            session: KERNEL_PID,
+            did_exec: false,
         };
 
         NEXT_PID = KERNEL_PID + 1;
@@ -250,6 +261,169 @@ pub fn current_parent() -> u32 {
         match find(CURRENT) {
             Some(index) => (*slot(index)).parent,
             None => 0,
+        }
+    }
+}
+
+/// Группа процессов текущего процесса.
+pub fn current_pgrp() -> i32 {
+    unsafe {
+        match find(CURRENT) {
+            Some(index) => (*slot(index)).pgrp as i32,
+            None => 0,
+        }
+    }
+}
+
+/// `getpgrp()` (номер Linux i386 65).
+pub fn getpgrp() -> i32 {
+    current_pgrp()
+}
+
+/// `getpgid(pid)` (номер Linux i386 132): `pid == 0` — текущий процесс.
+pub fn getpgid(pid: i32) -> i32 {
+    if pid < 0 {
+        return -errno::ESRCH;
+    }
+
+    let target = if pid == 0 { current_pid() } else { pid as u32 };
+
+    unsafe {
+        match find(target) {
+            Some(index) => (*slot(index)).pgrp as i32,
+            None => -errno::ESRCH,
+        }
+    }
+}
+
+/// `getsid(pid)` (номер Linux i386 147): `pid == 0` — текущий процесс.
+pub fn getsid(pid: i32) -> i32 {
+    if pid < 0 {
+        return -errno::ESRCH;
+    }
+
+    let target = if pid == 0 { current_pid() } else { pid as u32 };
+
+    unsafe {
+        match find(target) {
+            Some(index) => (*slot(index)).session as i32,
+            None => -errno::ESRCH,
+        }
+    }
+}
+
+/// `setsid()` (номер Linux i386 66): создаёт новую сессию и группу.
+pub fn setsid() -> i32 {
+    unsafe {
+        let Some(index) = find(CURRENT) else {
+            return -errno::ESRCH;
+        };
+        let process = slot(index);
+
+        // Лидер группы процессов (в том числе лидер сессии) не может
+        // создать новую сессию.
+        if (*process).pgrp == CURRENT {
+            return -errno::EPERM;
+        }
+
+        (*process).session = CURRENT;
+        (*process).pgrp = CURRENT;
+        CURRENT as i32
+    }
+}
+
+/// `setpgid(pid, pgid)` (номер Linux i386 57).
+pub fn setpgid(pid: i32, pgid: i32) -> i32 {
+    if pgid < 0 {
+        return -errno::EINVAL;
+    }
+    if pid < 0 {
+        return -errno::ESRCH;
+    }
+
+    let caller = current_pid();
+    let target_pid = if pid == 0 { caller } else { pid as u32 };
+
+    unsafe {
+        let Some(target_index) = find(target_pid) else {
+            return -errno::ESRCH;
+        };
+        let target = slot(target_index);
+
+        // Зомби уже завершился и не может менять группу.
+        if (*target).state == State::Zombie {
+            return -errno::ESRCH;
+        }
+
+        if target_pid != caller {
+            if (*target).parent != caller {
+                return -errno::ESRCH;
+            }
+
+            let Some(caller_index) = find(caller) else {
+                return -errno::ESRCH;
+            };
+
+            // Ребёнок должен оставаться в той же сессии, что и родитель.
+            if (*target).session != (*slot(caller_index)).session {
+                return -errno::EPERM;
+            }
+
+            // После execve родитель уже не может менять группу ребёнка.
+            if (*target).did_exec {
+                return -errno::EACCES;
+            }
+        }
+
+        // Лидер сессии не может менять группу процессов.
+        if (*target).session == target_pid {
+            return -errno::EPERM;
+        }
+
+        let new_pgid = if pgid == 0 { target_pid } else { pgid as u32 };
+        let session = (*target).session;
+
+        // Переход в существующую группу разрешён только в пределах той же
+        // сессии; новая группа создаётся, когда pgid совпадает с pid.
+        if new_pgid != target_pid && new_pgid != (*target).pgrp {
+            let mut exists = false;
+
+            for index in 0..MAX_PROCESSES {
+                let entry = slot(index);
+
+                if (*entry).state != State::Free
+                    && (*entry).pgrp == new_pgid
+                    && (*entry).session == session
+                {
+                    exists = true;
+                    break;
+                }
+            }
+
+            if !exists {
+                return -errno::EPERM;
+            }
+        }
+
+        (*target).pgrp = new_pgid;
+        0
+    }
+}
+
+/// Отмечает успешный `execve` текущего процесса.
+pub fn mark_current_executed() {
+    unsafe {
+        if let Some(index) = find(CURRENT) {
+            (*slot(index)).did_exec = true;
+        }
+    }
+}
+
+/// Отмечает, что процесс уже заменил образ через `execve`/`spawn`.
+pub fn mark_executed(pid: u32) {
+    unsafe {
+        if let Some(index) = find(pid) {
+            (*slot(index)).did_exec = true;
         }
     }
 }
@@ -822,6 +996,8 @@ pub fn create(parent: u32, style: Style) -> Option<u32> {
             let mut fsgid = 0u32;
             let mut groups = [0u32; MAX_GROUPS];
             let mut group_count = 0usize;
+            let mut pgrp = pid;
+            let mut session = pid;
 
             if let Some(parent_index) = find(parent) {
                 let parent_process = slot(parent_index);
@@ -840,6 +1016,8 @@ pub fn create(parent: u32, style: Style) -> Option<u32> {
                 fsgid = (*parent_process).fsgid;
                 groups = (*parent_process).groups;
                 group_count = (*parent_process).group_count;
+                pgrp = (*parent_process).pgrp;
+                session = (*parent_process).session;
             }
 
             *entry = Process {
@@ -872,6 +1050,9 @@ pub fn create(parent: u32, style: Style) -> Option<u32> {
                 groups,
                 group_count,
                 umask: credentials.6,
+                pgrp,
+                session,
+                did_exec: false,
             };
 
             return Some(pid);

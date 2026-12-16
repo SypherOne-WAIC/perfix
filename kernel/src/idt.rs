@@ -520,6 +520,31 @@ pub extern "C" fn syscall_handler(frame: *mut u32) {
         64 => {
             registers[7] = crate::process::current_parent();
         }
+        // getpgrp
+        65 => {
+            registers[7] = crate::process::getpgrp() as u32;
+        }
+        // setsid
+        66 => {
+            registers[7] = crate::process::setsid() as u32;
+        }
+        // setpgid(pid, pgid)
+        57 => {
+            registers[7] = crate::process::setpgid(
+                registers[4] as i32,
+                registers[6] as i32,
+            ) as u32;
+        }
+        // getpgid(pid)
+        132 => {
+            registers[7] =
+                crate::process::getpgid(registers[4] as i32) as u32;
+        }
+        // getsid(pid)
+        147 => {
+            registers[7] =
+                crate::process::getsid(registers[4] as i32) as u32;
+        }
         // wait4(pid, status, options, rusage) / waitpid
         7 | 114 => {
             registers[7] = crate::process::wait_child(

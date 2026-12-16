@@ -653,6 +653,9 @@ fn load_program(
     crate::process::set_stack(pid, kernel_stack);
     crate::process::set_entry(pid, image.entry, image.user_stack);
     crate::process::set_heap_state(pid, HEAP_VADDR, HEAP_VADDR + PAGE_SIZE);
+    // Загрузка нового образа эквивалентна успешному execve: родитель
+    // больше не может менять группу процессов этого ребёнка.
+    crate::process::mark_executed(pid);
 
     // Верхнеуровневый запуск из оболочки начинает с чистой таблицей
     // дескрипторов; `spawn` из программы наследует файлы родителя.
@@ -1062,6 +1065,7 @@ pub fn execve_user(path: &[u8], argv_pointer: u32, envp_pointer: u32) -> i32 {
         metadata.uid,
         metadata.gid,
     );
+    crate::process::mark_current_executed();
 
     // Успешный execve закрывает дескрипторы, помеченные FD_CLOEXEC.
     crate::sysfile::close_on_exec(pid);
