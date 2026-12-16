@@ -56,6 +56,14 @@ const SYS_SETRESGID: u32 = 170;
 #[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
 const SYS_GETRESGID: u32 = 171;
 #[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+const SYS_GETGROUPS: u32 = 205;
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+const SYS_SETGROUPS: u32 = 206;
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+const SYS_SETFSUID: u32 = 215;
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+const SYS_SETFSGID: u32 = 216;
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
 const SYS_UMASK: u32 = 60;
 #[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
 const SYS_FCHMOD: u32 = 94;
@@ -521,6 +529,45 @@ pub unsafe extern "C" fn getresgid(
         )
     };
     unsafe { at_result_int(result) }
+}
+
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn getgroups(size: c_int, list: *mut u32) -> c_int {
+    if size < 0 {
+        return fail(EINVAL);
+    }
+
+    let result = unsafe {
+        syscall3(SYS_GETGROUPS, size as usize, list as usize, 0)
+    };
+
+    if result < 0 {
+        return from_syscall(result) as c_int;
+    }
+
+    result as c_int
+}
+
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn setgroups(size: usize, list: *const u32) -> c_int {
+    let result = unsafe {
+        syscall3(SYS_SETGROUPS, size, list as usize, 0)
+    };
+    unsafe { at_result_int(result) }
+}
+
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn setfsuid(fsuid: u32) -> u32 {
+    unsafe { syscall1(SYS_SETFSUID, fsuid as usize) as u32 }
+}
+
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn setfsgid(fsgid: u32) -> u32 {
+    unsafe { syscall1(SYS_SETFSGID, fsgid as usize) as u32 }
 }
 
 #[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]

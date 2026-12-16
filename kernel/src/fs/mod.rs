@@ -229,6 +229,7 @@ pub fn mode_allows(
     metadata: &Metadata,
     caller_uid: u32,
     caller_gid: u32,
+    caller_groups: &[u32],
     mask: u32,
 ) -> bool {
     if caller_uid == 0 {
@@ -243,9 +244,11 @@ pub fn mode_allows(
         return true;
     }
 
+    let in_group = caller_gid == metadata.gid
+        || caller_groups.contains(&metadata.gid);
     let bits = if caller_uid == metadata.uid {
         (metadata.mode >> 6) & 7
-    } else if caller_gid == metadata.gid {
+    } else if in_group {
         (metadata.mode >> 3) & 7
     } else {
         metadata.mode & 7
@@ -260,6 +263,7 @@ pub fn check_traverse(
     location: &FileLocation,
     caller_uid: u32,
     caller_gid: u32,
+    caller_groups: &[u32],
 ) -> Result<(), TransferError> {
     let path = location.path();
 
@@ -296,7 +300,13 @@ pub fn check_traverse(
             return Err(TransferError::NotFile);
         }
 
-        if !mode_allows(&metadata, caller_uid, caller_gid, MAY_EXEC) {
+        if !mode_allows(
+            &metadata,
+            caller_uid,
+            caller_gid,
+            caller_groups,
+            MAY_EXEC,
+        ) {
             return Err(TransferError::PermissionDenied);
         }
 
@@ -326,9 +336,10 @@ pub fn check_parent(
     location: &FileLocation,
     caller_uid: u32,
     caller_gid: u32,
+    caller_groups: &[u32],
     write: bool,
 ) -> Result<(), TransferError> {
-    check_traverse(location, caller_uid, caller_gid)?;
+    check_traverse(location, caller_uid, caller_gid, caller_groups)?;
 
     let parent = location
         .parent()
@@ -341,7 +352,13 @@ pub fn check_parent(
 
     let mask = MAY_EXEC | if write { MAY_WRITE } else { 0 };
 
-    if !mode_allows(&metadata, caller_uid, caller_gid, mask) {
+    if !mode_allows(
+        &metadata,
+        caller_uid,
+        caller_gid,
+        caller_groups,
+        mask,
+    ) {
         return Err(TransferError::PermissionDenied);
     }
 
@@ -353,16 +370,23 @@ pub fn check_directory_access(
     location: &FileLocation,
     caller_uid: u32,
     caller_gid: u32,
+    caller_groups: &[u32],
     mask: u32,
 ) -> Result<(), TransferError> {
-    check_traverse(location, caller_uid, caller_gid)?;
+    check_traverse(location, caller_uid, caller_gid, caller_groups)?;
     let metadata = metadata(location)?;
 
     if !metadata.is_directory() {
         return Err(TransferError::NotFile);
     }
 
-    if !mode_allows(&metadata, caller_uid, caller_gid, mask) {
+    if !mode_allows(
+        &metadata,
+        caller_uid,
+        caller_gid,
+        caller_groups,
+        mask,
+    ) {
         return Err(TransferError::PermissionDenied);
     }
 
@@ -416,6 +440,7 @@ pub fn resolve_path(
     follow_final: bool,
     caller_uid: u32,
     caller_gid: u32,
+    caller_groups: &[u32],
 ) -> Result<FileLocation, TransferError> {
     if location.kind != FsKind::Ext4 {
         return Ok(*location);
@@ -456,7 +481,13 @@ pub fn resolve_path(
         if !current_meta.is_directory() {
             return Err(TransferError::NotFile);
         }
-        if !mode_allows(&current_meta, caller_uid, caller_gid, MAY_EXEC) {
+        if !mode_allows(
+            &current_meta,
+            caller_uid,
+            caller_gid,
+            caller_groups,
+            MAY_EXEC,
+        ) {
             return Err(TransferError::PermissionDenied);
         }
 
