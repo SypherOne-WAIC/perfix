@@ -5,7 +5,7 @@
 
 use core::ffi::{c_int, c_long, c_void};
 
-use crate::errno::{fail, from_syscall, EIO};
+use crate::errno::{fail, from_syscall, EIO, ENOSYS};
 use crate::syscall::{
     syscall2, syscall3, SYS_CLOSE, SYS_GETTIMEOFDAY, SYS_LSEEK, SYS_READ,
     SYS_WRITE,
@@ -53,6 +53,54 @@ pub unsafe extern "C" fn close(fd: c_int) -> c_int {
     }
 
     0
+}
+
+/// Создаёт пару связанных дескрипторов канала.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pipe(fds: *mut c_int) -> c_int {
+    #[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+    {
+        let result = unsafe { syscall3(42, fds as usize, 0, 0) };
+        from_syscall(result) as c_int
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        let _ = fds;
+        fail(ENOSYS)
+    }
+}
+
+/// Дублирует дескриптор в минимальный свободный номер.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dup(fd: c_int) -> c_int {
+    #[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+    {
+        let result = unsafe { syscall3(41, fd as usize, 0, 0) };
+        from_syscall(result) as c_int
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        let _ = fd;
+        fail(ENOSYS)
+    }
+}
+
+/// Дублирует `oldfd` в указанный номер `newfd`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dup2(oldfd: c_int, newfd: c_int) -> c_int {
+    #[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+    {
+        let result = unsafe { syscall3(63, oldfd as usize, newfd as usize, 0) };
+        from_syscall(result) as c_int
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        let _ = (oldfd, newfd);
+        fail(ENOSYS)
+    }
 }
 
 /// Перемещает позицию чтения/записи.

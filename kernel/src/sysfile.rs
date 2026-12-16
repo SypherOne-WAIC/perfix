@@ -66,6 +66,7 @@ const O_RDWR: u32 = 0o2;
 const O_CREAT: u32 = 0o100;
 const O_TRUNC: u32 = 0o1000;
 const O_APPEND: u32 = 0o2000;
+const O_NONBLOCK: u32 = 0o4000;
 
 const AT_FDCWD: i32 = -100;
 const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
@@ -120,6 +121,8 @@ struct File {
     readable: bool,
     writable: bool,
     append: bool,
+    nonblock: bool,
+    console: bool,
     dirty: bool,
     /// Открыт ли каталог (тогда `read` не используется, работает `getdents64`).
     directory: bool,
@@ -143,6 +146,8 @@ const EMPTY_FILE: File = File {
     readable: false,
     writable: false,
     append: false,
+    nonblock: false,
+    console: false,
     dirty: false,
     directory: false,
     pipe: -1,
@@ -161,6 +166,11 @@ const EMPTY_FILE: File = File {
 static mut FILES: [File; MAX_OPEN_FILES] = [EMPTY_FILE; MAX_OPEN_FILES];
 
 fn is_console_description(description: i16) -> bool {
+    if description >= 0 {
+        let file = slot(description as usize);
+        return file.used && file.console;
+    }
+
     matches!(
         description,
         CONSOLE_IN
@@ -172,11 +182,25 @@ fn is_console_description(description: i16) -> bool {
 }
 
 fn console_readable(description: i16) -> bool {
+    if description >= 0 {
+        let file = slot(description as usize);
+        return file.used && file.console && file.readable;
+    }
+
     matches!(description, CONSOLE_IN | CONSOLE_TTY_RDONLY | CONSOLE_TTY_RDWR)
 }
 
 fn console_writable(description: i16) -> bool {
+    if description >= 0 {
+        let file = slot(description as usize);
+        return file.used && file.console && file.writable;
+    }
+
     matches!(description, CONSOLE_OUT | CONSOLE_TTY_WRONLY | CONSOLE_TTY_RDWR)
+}
+
+fn console_nonblock(description: i16) -> bool {
+    description >= 0 && slot(description as usize).nonblock
 }
 
 /// Специальные пути терминала (`/dev/tty`, `/dev/console`). На amd64
@@ -207,14 +231,15 @@ fn console_tty_ioctl(request: u32, argument: u32) -> i32 {
     }
 }
 
-fn console_read(pointer: u32, count: u32) -> i32 {
+fn console_read(pointer: u32, count: u32, nonblock: bool) -> i32 {
     #[cfg(target_arch = "x86")]
     {
-        crate::tty::read(pointer, count)
+        crate::tty::read(pointer, count, nonblock)
     }
 
     #[cfg(not(target_arch = "x86"))]
     {
+        let _ = nonblock;
         read_console(pointer, count)
     }
 }
@@ -394,6 +419,20 @@ fn yield_current() {
     }
 }
 
+/// Создаёт описание консольного дескриптора.
+fn allocate_console_file(readable: bool, writable: bool, nonblock: bool) -> Option<i16> {
+    let index = allocate_file()?;
+    let file = slot(index);
+    *file = EMPTY_FILE;
+    file.used = true;
+    file.refs = 1;
+    file.readable = readable;
+    file.writable = writable;
+    file.nonblock = nonblock;
+    file.console = true;
+    Some(index as i16)
+}
+
 /// Готовит таблицу дескрипторов нового процесса.
 ///
 /// Если передан родитель, дескрипторы копируются, а общие описания
@@ -429,6 +468,21 @@ pub fn initialize_process(pid: u32, parent: Option<u32>) {
                         }
                     }
                 }
+            }
+        } else {
+            // Свежий процесс получает собственные описания консоли, чтобы
+            // `O_NONBLOCK` и другие статус-флаги не делились с чужими
+            // процессами. `fork` ниже копирует их как общие описания.
+            if let (Some(input), Some(output)) = (
+                allocate_console_file(true, false, false),
+                allocate_console_file(false, true, false),
+            ) {
+                let output_file = slot(output as usize);
+                output_file.refs = 2;
+                FD_TABLES[slot_index] = [FD_EMPTY; MAX_FDS];
+                FD_TABLES[slot_index][0] = input;
+                FD_TABLES[slot_index][1] = output;
+                FD_TABLES[slot_index][2] = output;
             }
         }
     }
@@ -714,12 +768,12 @@ fn open_tty_fd(flags: u32) -> i32 {
     };
 
     let access = flags & 0o3;
-    let description = if access == O_WRONLY {
-        CONSOLE_TTY_WRONLY
-    } else if access == O_RDWR {
-        CONSOLE_TTY_RDWR
-    } else {
-        CONSOLE_TTY_RDONLY
+    let readable = access != O_WRONLY;
+    let writable = access == O_WRONLY || access == O_RDWR;
+    let nonblock = flags & O_NONBLOCK != 0;
+
+    let Some(description) = allocate_console_file(readable, writable, nonblock) else {
+        return -errno::EMFILE;
     };
 
     set_fd(fd, description);
@@ -877,6 +931,8 @@ fn open_from_location(location: FileLocation, flags: u32, mode: u32) -> i32 {
     file.readable = readable;
     file.writable = writable;
     file.append = !directory && flags & O_APPEND != 0;
+    file.nonblock = flags & O_NONBLOCK != 0;
+    file.console = false;
     file.dirty = false;
     file.directory = directory;
     file.pipe = -1;
@@ -1030,39 +1086,56 @@ pub fn fcntl(fd: u32, command: u32, argument: u32) -> i32 {
             0
         }
         F_GETFL => {
-            let access = if description == CONSOLE_IN
-                || description == CONSOLE_TTY_RDONLY
-            {
-                O_RDONLY
-            } else if description == CONSOLE_OUT
-                || description == CONSOLE_TTY_WRONLY
-            {
-                O_WRONLY
-            } else if description == CONSOLE_TTY_RDWR {
-                O_RDWR
-            } else {
+            if description >= 0 {
                 let file = slot(description as usize);
 
-                if file.readable && file.writable {
+                if !file.used {
+                    return -errno::EBADF;
+                }
+
+                let access = if file.readable && file.writable {
                     O_RDWR
                 } else if file.readable {
                     O_RDONLY
                 } else {
                     O_WRONLY
+                };
+                let mut status = 0;
+
+                if file.append && !file.console && file.pipe < 0 && !file.directory {
+                    status |= O_APPEND;
                 }
-            };
+                if file.nonblock {
+                    status |= O_NONBLOCK;
+                }
 
-            let append = if description >= 0 && slot(description as usize).append {
-                O_APPEND
+                return (access | status) as i32;
+            }
+
+            if description == CONSOLE_IN || description == CONSOLE_TTY_RDONLY {
+                O_RDONLY as i32
+            } else if description == CONSOLE_OUT
+                || description == CONSOLE_TTY_WRONLY
+            {
+                O_WRONLY as i32
             } else {
-                0
-            };
-
-            (access | append) as i32
+                O_RDWR as i32
+            }
         }
         F_SETFL => {
             if description >= 0 {
-                slot(description as usize).append = argument & O_APPEND != 0;
+                let file = slot(description as usize);
+
+                if !file.used {
+                    return -errno::EBADF;
+                }
+
+                if !file.console && file.pipe < 0 && !file.directory {
+                    file.append = argument & O_APPEND != 0;
+                } else {
+                    file.append = false;
+                }
+                file.nonblock = argument & O_NONBLOCK != 0;
             }
 
             0
@@ -1098,6 +1171,8 @@ pub fn pipe(fds_pointer: u32) -> i32 {
     reader.used = true;
     reader.refs = 1;
     reader.readable = true;
+    reader.nonblock = false;
+    reader.console = false;
     reader.pipe = pipe_index as i16;
 
     let writer = slot(write_description);
@@ -1105,6 +1180,8 @@ pub fn pipe(fds_pointer: u32) -> i32 {
     writer.used = true;
     writer.refs = 1;
     writer.writable = true;
+    writer.nonblock = false;
+    writer.console = false;
     writer.pipe = pipe_index as i16;
 
     unsafe {
@@ -1197,6 +1274,10 @@ fn pipe_read(description: usize, pointer: u32, count: u32) -> i32 {
             if PIPE_WRITERS[index] == 0 {
                 return 0;
             }
+
+            if slot(description).nonblock {
+                return -errno::EAGAIN;
+            }
         }
 
         yield_current();
@@ -1236,17 +1317,37 @@ fn pipe_write(description: usize, pointer: u32, count: u32) -> i32 {
 
         unsafe {
             if PIPE_READERS[index] == 0 {
-                return if written > 0 {
-                    written as i32
-                } else {
-                    -errno::EPIPE
-                };
+                if written > 0 {
+                    return written as i32;
+                }
+
+                #[cfg(target_arch = "x86")]
+                crate::signals::raise_current_signal(crate::signals::SIGPIPE);
+                return -errno::EPIPE;
             }
 
             let used = PIPE_LEN[index];
+            let free = PIPE_SIZE - used;
+            let remaining = count - written;
+            let nonblock = slot(description).nonblock;
+            // Запись не больше PIPE_SIZE атомарна: нельзя занять только
+            // часть буфера, если целиком запись пока не помещается.
+            let atomic = count <= PIPE_SIZE;
 
-            if used < PIPE_SIZE {
-                let take = (count - written).min(PIPE_SIZE - used);
+            if atomic && free < remaining {
+                if nonblock {
+                    return if written > 0 {
+                        written as i32
+                    } else {
+                        -errno::EAGAIN
+                    };
+                }
+            } else if free > 0 {
+                let take = if atomic {
+                    remaining
+                } else {
+                    remaining.min(free)
+                };
                 let tail = PIPE_TAIL[index];
                 let first = (PIPE_SIZE - tail).min(take);
 
@@ -1273,6 +1374,14 @@ fn pipe_write(description: usize, pointer: u32, count: u32) -> i32 {
                 }
 
                 continue;
+            }
+
+            if nonblock {
+                return if written > 0 {
+                    written as i32
+                } else {
+                    -errno::EAGAIN
+                };
             }
         }
 
@@ -1446,7 +1555,7 @@ pub fn read(fd: u32, pointer: u32, count: u32) -> i32 {
 
     if is_console_description(description) {
         if console_readable(description) {
-            return console_read(pointer, count);
+            return console_read(pointer, count, console_nonblock(description));
         }
 
         return -errno::EBADF;
@@ -1610,7 +1719,7 @@ pub fn lseek(fd: u32, offset: i32, whence: u32) -> i32 {
 
     let file = slot(description as usize);
 
-    if !file.used || file.pipe >= 0 || file.directory {
+    if !file.used || file.pipe >= 0 || file.directory || file.console {
         return -errno::ESPIPE;
     }
 
@@ -2678,7 +2787,7 @@ fn fd_location(fd: u32) -> Result<FileLocation, i32> {
         return Err(errno::EBADF);
     }
 
-    if file.pipe >= 0 {
+    if file.pipe >= 0 || file.console {
         return Err(errno::EINVAL);
     }
 
@@ -3285,7 +3394,7 @@ fn ftruncate_common(fd: u32, length: u64) -> i32 {
         return -errno::EBADF;
     }
 
-    if file.directory || file.pipe >= 0 {
+    if file.directory || file.pipe >= 0 || file.console {
         return -errno::EINVAL;
     }
 

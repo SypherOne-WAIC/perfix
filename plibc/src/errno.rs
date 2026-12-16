@@ -15,6 +15,7 @@ pub const ENOTTY: c_int = 25;
 pub const EOPNOTSUPP: c_int = 95;
 pub const EBADF: c_int = 9;
 pub const ECHILD: c_int = 10;
+pub const EAGAIN: c_int = 11;
 pub const ENOMEM: c_int = 12;
 pub const EACCES: c_int = 13;
 pub const EFAULT: c_int = 14;
@@ -22,6 +23,7 @@ pub const ENOTDIR: c_int = 20;
 pub const EINVAL: c_int = 22;
 pub const EMFILE: c_int = 24;
 pub const ENOSPC: c_int = 28;
+pub const EPIPE: c_int = 32;
 pub const ENOSYS: c_int = 38;
 pub const ERANGE: c_int = 34;
 

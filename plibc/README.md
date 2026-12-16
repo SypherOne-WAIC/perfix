@@ -66,7 +66,7 @@ bash tools/build-plibc-csrc.sh
 - `stdlib.h`: `malloc`, `calloc`, `realloc`, `free`, `exit`, `abort`,
   `atoi`, `atol`, `strtol`, `strtoul`, `strtoll`, `strtoull`, `strtod`,
   `getenv`, `qsort`, `bsearch`.
-- `unistd.h`: `read`, `write`, `close`, `lseek`, `getcwd`, `unlink`,
+- `unistd.h`: `read`, `write`, `close`, `pipe`, `dup`, `dup2`, `lseek`, `getcwd`, `unlink`,
   `isatty`, `ttyname`, `ttyname_r`, `sleep`, `usleep`, `alarm`, `pause`,
   `getpid`, `getppid`, `getpgrp`, `setpgid`, `getpgid`, `setsid`,
   `getsid`, `setpgrp`.
@@ -83,7 +83,9 @@ bash tools/build-plibc-csrc.sh
   и `strftime`.
 - `sys/wait.h`: `wait`, `waitpid`, `wait3`, `wait4`, `WNOHANG`,
   `WUNTRACED`, `WCONTINUED` и макросы `WIF*`/`W*STATUS`/`WTERMSIG`.
-- `fcntl.h`: `open` и флаги `O_*`.
+- `fcntl.h`: `open`, `openat`, `fcntl` (`F_GETFD`/`F_SETFD`,
+  `F_GETFL`/`F_SETFL`, `F_DUPFD`/`F_DUPFD_CLOEXEC`), флаги `O_*`
+  (включая `O_NONBLOCK`/`O_APPEND`) и `FD_CLOEXEC`.
 - `errno.h`: глобальная переменная `errno` и базовые коды ошибок.
 - `ctype.h`, `setjmp.h`, `sys/stat.h`, `sys/mman.h`, `sys/time.h`:
   минимальные реализации, достаточные для TCC и типовых программ.

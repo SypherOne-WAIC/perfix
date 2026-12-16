@@ -775,7 +775,7 @@ fn wait_slice() {
 }
 
 /// `read` со стандартного терминала.
-pub fn read(pointer: u32, count: u32) -> i32 {
+pub fn read(pointer: u32, count: u32, nonblock: bool) -> i32 {
     if count == 0 {
         return 0;
     }
@@ -795,13 +795,13 @@ pub fn read(pointer: u32, count: u32) -> i32 {
     let state = termios();
 
     if state.lflag & ICANON != 0 {
-        return read_canonical(pointer, count);
+        return read_canonical(pointer, count, nonblock);
     }
 
-    read_raw(pointer, count)
+    read_raw(pointer, count, nonblock)
 }
 
-fn read_canonical(pointer: u32, count: usize) -> i32 {
+fn read_canonical(pointer: u32, count: usize, nonblock: bool) -> i32 {
     loop {
         if unsafe { READY_LEN } > 0 {
             let available = unsafe { READY_LEN }.min(count);
@@ -827,16 +827,31 @@ fn read_canonical(pointer: u32, count: usize) -> i32 {
 
         poll_input();
 
-        if unsafe { READY_LEN } == 0 && !unsafe { EOF_PENDING } {
-            wait_slice();
+        if unsafe { READY_LEN } > 0 || unsafe { EOF_PENDING } {
+            continue;
         }
+
+        if nonblock {
+            return -errno::EAGAIN;
+        }
+
+        wait_slice();
     }
 }
 
-fn read_raw(pointer: u32, count: usize) -> i32 {
+fn read_raw(pointer: u32, count: usize, nonblock: bool) -> i32 {
     let state = termios();
     let vmin = state.cc[VMIN] as usize;
     let vtime = state.cc[VTIME] as u32;
+
+    if nonblock {
+        poll_input();
+        if unsafe { READY_LEN } == 0 {
+            return -errno::EAGAIN;
+        }
+        let available = unsafe { READY_LEN }.min(count);
+        return ready_pop(pointer, available);
+    }
 
     // VMIN=0, VTIME=0 — неблокирующее чтение.
     if vmin == 0 && vtime == 0 {

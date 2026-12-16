@@ -243,6 +243,19 @@ fn queue_signal_pid(pid: u32, signal: u32) -> bool {
     queue_signal(process, signal)
 }
 
+/// Ставит сигнал текущему процессу (например, синхронный `SIGPIPE`).
+pub fn raise_current_signal(signal: u32) -> bool {
+    let Some(caller) = process::current_process_mut() else {
+        return false;
+    };
+
+    if unsafe { (*caller).style == Style::Kernel } {
+        return false;
+    }
+
+    queue_signal(caller, signal)
+}
+
 /// Отправляет сигнал всем процессам группы (используется терминалом).
 pub fn send_group_signal(pgrp: u32, signal: u32) -> bool {
     let mut found = false;
