@@ -1140,6 +1140,8 @@ pub fn set_current(pid: u32) {
 /// Планируемый процесс создаётся готовым (`Ready`), синхронный — сразу
 /// текущим (`Running`), потому что его запускает тот же вызов.
 pub fn create(parent: u32, style: Style) -> Option<u32> {
+    reap_kernel_orphans();
+
     unsafe {
         for index in 0..MAX_PROCESSES {
             let entry = slot(index);
@@ -1497,6 +1499,57 @@ pub fn stop_current(signal: u32) {
     }
 }
 
+/// Переназначает детей завершившегося процесса на PID 1.
+fn reparent_children(pid: u32) {
+    unsafe {
+        for index in 0..MAX_PROCESSES {
+            let entry = slot(index);
+
+            if (*entry).state == State::Free || (*entry).parent != pid {
+                continue;
+            }
+
+            (*entry).parent = KERNEL_PID;
+        }
+    }
+}
+
+/// Забирает зомби-процессы, чьим родителем стал PID 1 (ядро).
+///
+/// Их адресные пространства уже освобождены при завершении; здесь
+/// возвращаются только слот таблицы процессов и стек ядра. Текущий
+/// процесс не трогаем: его стек ещё используется до переключения.
+fn reap_kernel_orphans() {
+    unsafe {
+        for index in 0..MAX_PROCESSES {
+            let entry = slot(index);
+
+            if (*entry).state != State::Zombie
+                || (*entry).parent != KERNEL_PID
+                || (*entry).style != Style::Scheduled
+            {
+                continue;
+            }
+
+            let pid = (*entry).pid;
+
+            if pid == CURRENT {
+                continue;
+            }
+
+            let stack_top = (*entry).stack_top;
+
+            crate::sysfile::close_process(pid);
+
+            if stack_top != 0 {
+                crate::gdt::release_kernel_stack(stack_top);
+            }
+
+            *entry = EMPTY;
+        }
+    }
+}
+
 fn finish_process(code: i32, term_signal: u32) {
     let pid = current_pid();
     let session = unsafe {
@@ -1532,6 +1585,7 @@ fn finish_process(code: i32, term_signal: u32) {
         }
     }
 
+    reparent_children(pid);
     release_controlling_terminal(pid, session);
     refresh_orphaned_groups();
 }
@@ -1689,6 +1743,8 @@ fn idle() -> ! {
 
 /// Кооперативное переключение на следующий готовый процесс.
 pub fn schedule() {
+    reap_kernel_orphans();
+
     let current = current_pid();
 
     let next = match pick_ready(current) {
