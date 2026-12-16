@@ -1050,6 +1050,14 @@ pub fn execve_user(path: &[u8], argv_pointer: u32, envp_pointer: u32) -> i32 {
     crate::process::set_entry(pid, image.entry, image.user_stack);
     crate::process::set_heap_state(pid, HEAP_VADDR, HEAP_VADDR + PAGE_SIZE);
 
+    // Set-ID биты применяются только после успешной загрузки образа;
+    // при ошибке execve идентификаторы процесса не меняются.
+    crate::process::apply_exec_credentials(
+        metadata.mode,
+        metadata.uid,
+        metadata.gid,
+    );
+
     // Успешный execve закрывает дескрипторы, помеченные FD_CLOEXEC.
     crate::sysfile::close_on_exec(pid);
 
