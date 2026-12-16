@@ -79,6 +79,10 @@ const SYS_READLINKAT: u32 = 305;
 const SYS_FCHMODAT: u32 = 306;
 #[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
 const SYS_FACCESSAT: u32 = 307;
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+const SYS_TRUNCATE: u32 = 92;
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+const SYS_FTRUNCATE: u32 = 93;
 
 #[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
 unsafe extern "C" {
@@ -702,6 +706,41 @@ pub unsafe extern "C" fn faccessat(
 
     let result = unsafe {
         syscall3(SYS_FACCESSAT, at_dirfd(dirfd), path as usize, mode as usize)
+    };
+    unsafe { at_result_int(result) }
+}
+
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn truncate(
+    path: *const c_char,
+    length: core::ffi::c_long,
+) -> c_int {
+    if path.is_null() {
+        return fail(EINVAL);
+    }
+    if length < 0 {
+        return fail(EINVAL);
+    }
+
+    let result = unsafe {
+        syscall3(SYS_TRUNCATE, path as usize, length as usize, 0)
+    };
+    unsafe { at_result_int(result) }
+}
+
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ftruncate(
+    fd: c_int,
+    length: core::ffi::c_long,
+) -> c_int {
+    if length < 0 {
+        return fail(EINVAL);
+    }
+
+    let result = unsafe {
+        syscall3(SYS_FTRUNCATE, fd as usize, length as usize, 0)
     };
     unsafe { at_result_int(result) }
 }

@@ -4134,6 +4134,302 @@ pub fn write_file_contents(
     Ok(())
 }
 
+/// Освобождает только косвенные блоки классической карты, не трогая
+/// сами блоки данных.
+fn free_classic_indirect_nodes(
+    &self,
+    block: u64,
+    level: usize,
+) -> Result<(), Ext4Error> {
+    if block == 0 {
+        return Ok(());
+    }
+    if level == 0 || level > 3 {
+        return Err(Ext4Error::InvalidGeometry);
+    }
+
+    let block_size = self.block_size() as usize;
+    let per_block = block_size / 4;
+    let mut buffer = [0u8; 4096];
+    self.read_block(block, &mut buffer)?;
+
+    if level > 1 {
+        for slot in 0..per_block {
+            let child = Self::read_u32(&buffer, slot * 4)? as u64;
+            if child != 0 {
+                self.free_classic_indirect_nodes(child, level - 1)?;
+            }
+        }
+    }
+
+    self.free_block(block)
+}
+
+/// Меняет размер обычного файла ext4 без чтения его содержимого в
+/// память. При уменьшении освобождает ставшие ненужными блоки, при
+/// увеличении оставляет дыры (они читаются как нули).
+pub fn truncate_file_path(
+    &self,
+    path: &[u8],
+    size: u64,
+) -> Result<(), Ext4Error> {
+    self.ensure_writable()?;
+
+    let inode_number = self
+        .find_inode_path(path)?
+        .ok_or(Ext4Error::OutOfBounds)?;
+
+    let inode_size = self.superblock.inode_size as usize;
+    if inode_size > INODE_SIZE_MAX {
+        return Err(Ext4Error::UnsupportedFeature);
+    }
+
+    let mut old_inode = [0u8; INODE_SIZE_MAX];
+    self.read_inode_raw(inode_number, &mut old_inode)?;
+
+    let mode = Self::read_u16(&old_inode, INODE_MODE)?;
+    if mode & 0xF000 != 0x8000 {
+        return Err(Ext4Error::InvalidGeometry);
+    }
+
+    let size_lo = Self::read_u32(&old_inode, INODE_SIZE_LO)? as u64;
+    let size_hi = Self::read_u32(&old_inode, INODE_SIZE_HIGH)? as u64;
+    let old_size = (size_hi << 32) | size_lo;
+
+    if old_size == size {
+        let mut inode = old_inode;
+        Self::write_u32(&mut inode, INODE_CTIME, DEFAULT_EXT4_TIME);
+        Self::write_u32(&mut inode, INODE_MTIME, DEFAULT_EXT4_TIME);
+        self.write_inode_raw(inode_number, &mut inode)?;
+        return Ok(());
+    }
+
+    let block_size = self.block_size() as u64;
+    let ceil_blocks = |bytes: u64| bytes / block_size
+        + if bytes % block_size == 0 { 0 } else { 1 };
+    let old_blocks = ceil_blocks(old_size);
+    let new_blocks = ceil_blocks(size);
+
+    if new_blocks > u32::MAX as u64 {
+        return Err(Ext4Error::OutOfBounds);
+    }
+
+    // После truncate неиспользуемый хвост последнего частичного блока
+    // должен читаться как нули, если файл позже снова увеличат.
+    let zero_tail = if old_size < size {
+        if old_size % block_size != 0 {
+            Some(((old_size / block_size) as u32, (old_size % block_size) as usize))
+        } else {
+            None
+        }
+    } else if size % block_size != 0 {
+        Some(((size / block_size) as u32, (size % block_size) as usize))
+    } else {
+        None
+    };
+
+    let old_flags = Self::read_u32(&old_inode, INODE_FLAGS)?;
+
+    if old_flags & EXT4_EXTENTS_FL == 0 {
+        if let Some((logical, offset)) = zero_tail {
+            if let ExtentMap::Data(physical) =
+                self.inode_block_map(&old_inode[..inode_size], logical)?
+            {
+                let mut block = [0u8; 4096];
+                self.read_block(physical, &mut block)?;
+                block[offset..block_size as usize].fill(0);
+                self.write_block(physical, &block)?;
+            }
+        }
+
+        let mut new_inode = [0u8; INODE_SIZE_MAX];
+        new_inode[..inode_size].copy_from_slice(&old_inode[..inode_size]);
+        for byte in &mut new_inode[INODE_BLOCK..INODE_BLOCK + 60] {
+            *byte = 0;
+        }
+
+        let keep_blocks = core::cmp::min(old_blocks, new_blocks);
+        let mut kept_data = 0u64;
+        let mut metadata = 0u64;
+
+        for logical in 0..keep_blocks {
+            if let ExtentMap::Data(physical) =
+                self.inode_block_map(&old_inode[..inode_size], logical as u32)?
+            {
+                metadata += self.classic_insert(
+                    &mut new_inode,
+                    logical as u32,
+                    physical,
+                )? as u64;
+                kept_data += 1;
+            }
+        }
+
+        self.set_inode_size(&mut new_inode, size)?;
+        self.set_inode_blocks(
+            &mut new_inode,
+            (kept_data + metadata) * self.inode_blocks_sectors(),
+        )?;
+        Self::write_u32(&mut new_inode, INODE_CTIME, DEFAULT_EXT4_TIME);
+        Self::write_u32(&mut new_inode, INODE_MTIME, DEFAULT_EXT4_TIME);
+        self.write_inode_raw(inode_number, &mut new_inode)?;
+
+        for (slot, level) in [(12usize, 1usize), (13, 2), (14, 3)] {
+            let block = self.classic_pointer(&old_inode, slot)? as u64;
+            if block != 0 {
+                self.free_classic_indirect_nodes(block, level)?;
+            }
+        }
+
+        for logical in keep_blocks..old_blocks {
+            if let ExtentMap::Data(physical) =
+                self.inode_block_map(&old_inode[..inode_size], logical as u32)?
+            {
+                self.free_block(physical)?;
+            }
+        }
+
+        return Ok(());
+    }
+
+    if let Some((logical, offset)) = zero_tail {
+        if let ExtentMap::Data(physical) =
+            self.inode_extent_map(&old_inode[..inode_size], logical)?
+        {
+            let mut block = [0u8; 4096];
+            self.read_block(physical, &mut block)?;
+            block[offset..block_size as usize].fill(0);
+            self.write_block(physical, &block)?;
+        }
+    }
+
+    let mut old_extents = [ExtentRecord {
+        logical: 0,
+        physical: 0,
+        length: 0,
+    }; MAX_EXTENTS];
+    let mut old_extent_count = 0usize;
+    let mut old_indexes = [0u64; MAX_INDEX_NODES];
+    let mut old_index_count = 0usize;
+    self.collect_inode_tree(
+        &old_inode[..inode_size],
+        &mut old_extents,
+        &mut old_extent_count,
+        &mut old_indexes,
+        &mut old_index_count,
+    )?;
+
+    let keep_limit = core::cmp::min(old_blocks, new_blocks);
+    let mut new_extents = [ExtentRecord {
+        logical: 0,
+        physical: 0,
+        length: 0,
+    }; MAX_EXTENTS];
+    let mut new_extent_count = 0usize;
+
+    for extent in &old_extents[..old_extent_count] {
+        if extent.logical as u64 >= keep_limit {
+            continue;
+        }
+
+        let max_len = keep_limit - extent.logical as u64;
+        let keep_len = core::cmp::min(extent.length as u64, max_len) as u16;
+        if keep_len == 0 {
+            continue;
+        }
+
+        let mut merged = false;
+        if new_extent_count > 0 {
+            let last = &mut new_extents[new_extent_count - 1];
+            let expected_logical = last.logical as u64 + last.length as u64;
+            let expected_physical = last.physical + last.length as u64;
+            if expected_logical == extent.logical as u64
+                && expected_physical == extent.physical
+                && last.length as u32 + keep_len as u32
+                    <= EXTENT_INIT_MAX_LEN as u32
+            {
+                last.length = (last.length as u32 + keep_len as u32) as u16;
+                merged = true;
+            }
+        }
+
+        if !merged {
+            if new_extent_count >= MAX_EXTENTS {
+                return Err(Ext4Error::UnsupportedFeature);
+            }
+            new_extents[new_extent_count] = ExtentRecord {
+                logical: extent.logical,
+                physical: extent.physical,
+                length: keep_len,
+            };
+            new_extent_count += 1;
+        }
+    }
+
+    let mut inode = [0u8; INODE_SIZE_MAX];
+    inode[..inode_size].copy_from_slice(&old_inode[..inode_size]);
+    let data_blocks: u64 = new_extents[..new_extent_count]
+        .iter()
+        .map(|extent| extent.length as u64)
+        .sum();
+    let tree_blocks = self.build_extent_tree(
+        &mut inode,
+        &new_extents[..new_extent_count],
+        inode_number,
+    )?;
+
+    self.set_inode_size(&mut inode, size)?;
+    self.set_inode_blocks(
+        &mut inode,
+        (data_blocks + tree_blocks as u64) * self.inode_blocks_sectors(),
+    )?;
+    Self::write_u32(&mut inode, INODE_CTIME, DEFAULT_EXT4_TIME);
+    Self::write_u32(&mut inode, INODE_MTIME, DEFAULT_EXT4_TIME);
+
+    let mut new_indexes = [0u64; MAX_INDEX_NODES];
+    let mut new_index_count = 0usize;
+    let mut scratch_extents = [ExtentRecord {
+        logical: 0,
+        physical: 0,
+        length: 0,
+    }; MAX_EXTENTS];
+    let mut scratch_count = 0usize;
+    let _ = self.collect_inode_tree(
+        &inode[..inode_size],
+        &mut scratch_extents,
+        &mut scratch_count,
+        &mut new_indexes,
+        &mut new_index_count,
+    );
+
+    if let Err(error) = self.write_inode_raw(inode_number, &mut inode) {
+        for &block in &new_indexes[..new_index_count] {
+            let _ = self.free_block(block);
+        }
+        return Err(error);
+    }
+
+    for &block in &old_indexes[..old_index_count] {
+        self.free_block(block)?;
+    }
+
+    for extent in &old_extents[..old_extent_count] {
+        let keep_len = if (extent.logical as u64) < keep_limit {
+            core::cmp::min(
+                extent.length as u64,
+                keep_limit - extent.logical as u64,
+            ) as u16
+        } else {
+            0
+        };
+        for offset in keep_len..extent.length {
+            self.free_block(extent.physical + offset as u64)?;
+        }
+    }
+
+    Ok(())
+}
+
 /// Разбирает абсолютный путь на родительский каталог и последнее имя.
 fn resolve_parent_path<'p>(
     &self,

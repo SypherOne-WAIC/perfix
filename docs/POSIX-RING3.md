@@ -176,6 +176,34 @@ ring 0, отдельные адресные пространства, табли
   `mkdirat`, `fchownat`, `unlinkat`, `renameat`, `linkat`, `symlinkat`,
   `readlinkat`, `faccessat` и константы `AT_FDCWD`/`AT_*` в `fcntl.h`.
 
+### Усечение файлов (`truncate`/`ftruncate`)
+
+- добавлены Linux i386-вызовы `truncate` (92), `ftruncate` (93),
+  `truncate64` (193) и `ftruncate64` (194); длина проверяется на
+  отрицательное значение (`-EINVAL`) и на превышение лимита
+  `FILE_BUFFER_SIZE` (512 КиБ, `-EFBIG`);
+- `truncate` разрешает путь через символические ссылки и проверяет
+  право записи по effective uid/gid; каталог даёт `-EISDIR`, не
+  обычный файл — `-EINVAL`, отсутствие цели — `-ENOENT`, отсутствие
+  прав — `-EACCES`;
+- в ext4 `truncate` меняет размер inode напрямую, не читая файл в
+  память: при уменьшении освобождаются ставшие ненужными блоки данных
+  и узлы дерева экстентов/косвенных блоков, при увеличении создаются
+  разреженные дыры (чтение возвращает нули); хвост последнего
+  частичного блока обнуляется, чтобы последующее увеличение читало
+  нули; поддержаны и файлы с extent tree, и классические карты;
+- `ftruncate` работает с уже открытым writable-дескриптором и его
+  буфером в арене: уменьшение меняет `file.length`, увеличение
+  обнуляет новый хвост, offset дескриптора сохраняется, а на диск
+  данные попадают при закрытии последней ссылки на описание файла;
+  для каталога/канала возвращается `-EINVAL`, для закрытого или
+  открытого не на запись дескриптора — `-EBADF`;
+- в exFAT усечение выполняется перезаписью файла через временный буфер
+  арены (с тем же пределом 512 КиБ); `link`/`rename`/`symlink` там
+  по-прежнему возвращают `-EOPNOTSUPP`;
+- `plibc` предоставляет `truncate`/`ftruncate`, а также объявления
+  обычных `symlink`/`readlink` в `unistd.h`.
+
 ### Владельцы и права доступа
 
 - у процесса есть real/effective/saved uid и gid, а также `umask`;
@@ -225,7 +253,9 @@ ring 0, отдельные адресные пространства, табли
   возвращает `-EPIPE`, `lseek` на канале или консоли — `-ESPIPE`;
 - `stat64` (195), `lstat64` (196), `fstat64` (197), `getdents64` (220),
   `mkdir` (39), `rmdir` (40), `unlink` (10), `link` (9), `rename` (38),
-  `symlink` (83), `readlink` (85), `chmod` (15), `fchmod` (94), а также
+  `symlink` (83), `readlink` (85), `chmod` (15), `fchmod` (94),
+  `truncate` (92), `ftruncate` (93), `truncate64` (193),
+  `ftruncate64` (194), а также
   `openat` (295), `mkdirat` (296), `fchownat` (298), `fstatat64` (300),
   `unlinkat` (301), `renameat` (302), `linkat` (303), `symlinkat` (304),
   `readlinkat` (305), `fchmodat` (306) и `faccessat` (307) реализуют
@@ -326,6 +356,17 @@ ring 0, отдельные адресные пространства, табли
   `AT_EMPTY_PATH`, ошибки `-EBADF`/`-ENOTDIR`/`-EINVAL`/`-EEXIST`/
   `-ENOENT`/`-EACCES`/`-ENOTEMPTY`/`-EISDIR` — успешно; `e2fsck -fn`
   после прогона не находит ошибок;
+- `trunc.elf`: `truncate`/`ftruncate` (уменьшение, увеличение с
+  нулями, тот же размер, ноль, многоблочные файлы с обрезкой и
+  дырами), сохранение offset у `ftruncate`, сброс буфера при
+  `close`, переход по символической ссылке, ошибки
+  `-ENOENT`/`-EISDIR`/`-EINVAL`/`-EFBIG`/`-EACCES`/`-EBADF`,
+  `truncate64`/`ftruncate64` и проверка прав после `setuid(1000)` —
+  успешно; `e2fsck -fn` после прогона не находит ошибок;
+- `regress.elf`: связка жёстких/символических ссылок и `rename` с
+  `truncate`, `*at`-вызовы через `dirfd` и `AT_FDCWD`, права
+  владельца/не-владельца и `chmod`/`chown` после смены uid — успешно;
+  `e2fsck -fn` после прогона не находит ошибок;
 - `plibc_test.elf` — стартует и проходит memory/strings/alloc/files;
   остаётся отдельное расхождение в `snprintf("%-5s")` (строка 97),
   не связанное с ring 3.
@@ -347,8 +388,10 @@ ring 0, отдельные адресные пространства, табли
   ней, sticky bit и наследования setgid с каталогов; `chown` на exFAT
   возвращает `-EOPNOTSUPP`, а права/времена там синтетические;
 - `link`/`rename`/`symlink`/`readlink` работают в ext4; exFAT возвращает
-  `-EOPNOTSUPP`; нет `truncate`, старых `stat`/`getdents` (106/141),
-  `statx`, `fchmodat2`/`faccessat2` и флагов `AT_EACCESS`/`AT_NO_AUTOMOUNT`;
+  `-EOPNOTSUPP`; `truncate`/`ftruncate` ограничены 512 КиБ
+  (`FILE_BUFFER_SIZE`), в exFAT реализованы перезаписью через арену;
+  нет старых `stat`/`getdents` (106/141), `statx`, `fchmodat2`/
+  `faccessat2` и флагов `AT_EACCESS`/`AT_NO_AUTOMOUNT`;
 - открытый файл помнит путь, а не inode: `fstat64` после `unlink`
   переразрешает путь и может вернуть `-ENOENT`; размер каталога в
   `stat64` отдаётся как 0;
@@ -367,5 +410,6 @@ ring 0, отдельные адресные пространства, табли
 1. Перевести shell и базовые команды в user space, используя `fork`,
    `execve`, `pipe`, `dup2` и новые операции над каталогами.
 2. Добавить вытеснение по таймеру, настоящие состояния сна и сигналы.
-3. Дополнить VFS: `truncate`/`ftruncate`, `utimensat`, `fchmodat2`/
-   `faccessat2`, старые `stat`/`getdents`, `statx` и `fchdir`.
+3. Дополнить VFS: `utimensat`, `fchmodat2`/`faccessat2`, старые
+   `stat`/`getdents`, `statx`, `fchdir` и снятие ограничения 512 КиБ
+   для `truncate`/записываемых файлов.
