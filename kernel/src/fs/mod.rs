@@ -173,6 +173,22 @@ impl FileLocation {
     }
 }
 
+/// Момент времени файла с секундами и наносекундами.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileTime {
+    pub seconds: u32,
+    pub nanoseconds: u32,
+}
+
+impl FileTime {
+    pub const fn new(seconds: u32, nanoseconds: u32) -> Self {
+        Self {
+            seconds,
+            nanoseconds,
+        }
+    }
+}
+
 /// Метаданные файла в терминах POSIX `struct stat`.
 #[derive(Debug, Clone, Copy)]
 pub struct Metadata {
@@ -185,8 +201,11 @@ pub struct Metadata {
     pub size: u64,
     pub blocks: u64,
     pub atime: u32,
+    pub atime_nsec: u32,
     pub mtime: u32,
+    pub mtime_nsec: u32,
     pub ctime: u32,
+    pub ctime_nsec: u32,
 }
 
 impl Metadata {
@@ -616,8 +635,11 @@ pub fn metadata(location: &FileLocation) -> Result<Metadata, TransferError> {
                 size,
                 blocks: (size + 511) / 512,
                 atime: 0,
+                atime_nsec: 0,
                 mtime: 0,
+                mtime_nsec: 0,
                 ctime: 0,
+                ctime_nsec: 0,
             })
         }
         FsKind::Ext4 => {
@@ -640,8 +662,11 @@ pub fn metadata(location: &FileLocation) -> Result<Metadata, TransferError> {
                 size,
                 blocks: (inode.size + 511) / 512,
                 atime: inode.atime,
+                atime_nsec: inode.atime_nsec,
                 mtime: inode.mtime,
+                mtime_nsec: inode.mtime_nsec,
                 ctime: inode.ctime,
+                ctime_nsec: inode.ctime_nsec,
             })
         }
         FsKind::Other => Err(TransferError::Unsupported),
@@ -907,9 +932,9 @@ pub fn set_owner(
 /// exFAT пока не хранит POSIX-времена в метаданных ядра.
 pub fn set_times(
     location: &FileLocation,
-    atime: Option<u32>,
-    mtime: Option<u32>,
-    ctime: u32,
+    atime: Option<FileTime>,
+    mtime: Option<FileTime>,
+    ctime: FileTime,
 ) -> Result<(), TransferError> {
     match location.kind {
         FsKind::Ext4 => {
