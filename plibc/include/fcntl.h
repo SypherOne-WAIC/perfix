@@ -14,9 +14,13 @@ extern "C" {
 #define O_ACCMODE 00000003
 #define O_CREAT  00000100
 #define O_EXCL   00000200
+#define O_NOCTTY 00000400
 #define O_TRUNC  00001000
 #define O_APPEND 00002000
 #define O_NONBLOCK 00004000
+#define O_DSYNC  00010000
+#define O_SYNC   04010000
+#define O_CLOEXEC 02000000
 
 #define F_DUPFD 0
 #define F_GETFD 1
@@ -40,6 +44,7 @@ extern "C" {
 
 int open(const char *path, int flags, ...);
 int openat(int dirfd, const char *path, int flags, ...);
+int creat(const char *path, int mode);
 int fcntl(int fd, int command, ...);
 
 #ifdef __cplusplus

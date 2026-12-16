@@ -87,9 +87,10 @@ bash tools/build-plibc-csrc.sh
   через системные вызовы 43 и 77; на других архитектурах — заглушки).
 - `sys/wait.h`: `wait`, `waitpid`, `wait3`, `wait4`, `WNOHANG`,
   `WUNTRACED`, `WCONTINUED` и макросы `WIF*`/`W*STATUS`/`WTERMSIG`.
-- `fcntl.h`: `open`, `openat`, `fcntl` (`F_GETFD`/`F_SETFD`,
+- `fcntl.h`: `open`, `openat`, `creat`, `fcntl` (`F_GETFD`/`F_SETFD`,
   `F_GETFL`/`F_SETFL`, `F_DUPFD`/`F_DUPFD_CLOEXEC`), флаги `O_*`
-  (включая `O_NONBLOCK`/`O_APPEND`) и `FD_CLOEXEC`.
+  (`O_CREAT`/`O_EXCL`/`O_TRUNC`/`O_APPEND`/`O_NONBLOCK`/`O_SYNC`/
+  `O_DSYNC`/`O_NOCTTY`/`O_CLOEXEC`) и `FD_CLOEXEC`.
 - `errno.h`: глобальная переменная `errno` и базовые коды ошибок.
 - `ctype.h`, `setjmp.h`, `sys/stat.h`, `sys/mman.h`, `sys/time.h`:
   минимальные реализации, достаточные для TCC и типовых программ.
@@ -115,6 +116,7 @@ bash tools/build-plibc-csrc.sh
 | 4 | `write` | `ebx` — fd, `ecx` — буфер, `edx` — длина |
 | 5 | `open` | `ebx` — путь, `ecx` — флаги, `edx` — режим |
 | 6 | `close` | `ebx` — fd |
+| 8 | `creat` | `ebx` — путь, `ecx` — режим |
 | 19 | `lseek` | `ebx` — fd, `ecx` — смещение, `edx` — точка отсчёта |
 | 36 | `sync` | — |
 | 45 | `brk` | `ebx` — новая граница кучи |
@@ -135,6 +137,7 @@ bash tools/build-plibc-csrc.sh
 - Память под `malloc` берётся из кучи программы: `brk` начинается с
   адреса `0x40000000`, физические страницы отображаются по мере роста.
   Запись в файл буферизуется (до 512 КиБ) и сохраняется при `close`,
-  `fsync`/`fdatasync`/`sync` или завершении программы.
+  `fsync`/`fdatasync`/`sync` или завершении программы; `O_SYNC` и
+  `O_DSYNC` сбрасывают файл после каждой записи.
 - Программа работает в ring 0 без изоляции адресного пространства:
   это среда для доверенных программ, а не песочница.

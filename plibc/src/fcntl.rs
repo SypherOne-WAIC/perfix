@@ -22,9 +22,13 @@ pub const O_WRONLY: c_int = 0o1;
 pub const O_RDWR: c_int = 0o2;
 pub const O_CREAT: c_int = 0o100;
 pub const O_EXCL: c_int = 0o200;
+pub const O_NOCTTY: c_int = 0o400;
 pub const O_TRUNC: c_int = 0o1000;
 pub const O_APPEND: c_int = 0o2000;
 pub const O_NONBLOCK: c_int = 0o4000;
+pub const O_DSYNC: c_int = 0o10000;
+pub const O_SYNC: c_int = 0o4010000;
+pub const O_CLOEXEC: c_int = 0o2000000;
 
 pub const F_DUPFD: c_int = 0;
 pub const F_GETFD: c_int = 1;
@@ -53,6 +57,24 @@ pub unsafe extern "C" fn open(
     };
 
     from_syscall(result) as c_int
+}
+
+/// Создаёт или усекает файл (`open` с `O_CREAT|O_WRONLY|O_TRUNC`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn creat(path: *const c_char, mode: c_int) -> c_int {
+    #[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+    {
+        let result = unsafe {
+            syscall3(8, path as usize, mode as usize, 0)
+        };
+        from_syscall(result) as c_int
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        let _ = (path, mode);
+        fail(ENOSYS)
+    }
 }
 
 /// Открывает файл относительно каталога `dirfd`.
