@@ -1005,6 +1005,24 @@ pub fn execve_user(path: &[u8], argv_pointer: u32, envp_pointer: u32) -> i32 {
         return -crate::errno::EACCES;
     }
 
+    // Разрешение пути и загрузчик аргументов разнесены по разным
+    // функциям: поиск программы (включая разбор APP.MANIFEST) сам по
+    // себе использует заметный стек, и в общей рамке с буферами
+    // argv/envp он мог переполнить 32-КиБ стек ядра процесса.
+    execve_resolved(&location, metadata, argv_pointer, envp_pointer)
+}
+
+/// Вторая половина `execve`: чтение аргументов и загрузка нового образа.
+///
+/// Вынесена в отдельную `#[inline(never)]` функцию, чтобы большие
+/// буферы `argv`/`envp` не складывались со стеком поиска программы.
+#[inline(never)]
+fn execve_resolved(
+    location: &FileLocation,
+    metadata: fs::Metadata,
+    argv_pointer: u32,
+    envp_pointer: u32,
+) -> i32 {
     let pid = crate::process::current_pid();
     let old_space = crate::process::space_of(pid);
 
@@ -1055,7 +1073,7 @@ pub fn execve_user(path: &[u8], argv_pointer: u32, envp_pointer: u32) -> i32 {
 
     let mark = arena::mark();
     let image = match load_image(
-        &location,
+        location,
         &argv_slices[..argv_count],
         &envp_slices[..envp_count],
         true,

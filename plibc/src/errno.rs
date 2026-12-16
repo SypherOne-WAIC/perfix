@@ -26,6 +26,11 @@ pub const ENOSPC: c_int = 28;
 pub const EPIPE: c_int = 32;
 pub const ENOSYS: c_int = 38;
 pub const ERANGE: c_int = 34;
+pub const ENAMETOOLONG: c_int = 36;
+pub const ELOOP: c_int = 40;
+pub const EOVERFLOW: c_int = 75;
+pub const E2BIG: c_int = 7;
+pub const ENOEXEC: c_int = 8;
 
 /// Глобальная переменная `errno` (в C объявляется как `extern int errno;`).
 #[unsafe(no_mangle)]
