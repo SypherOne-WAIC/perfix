@@ -83,6 +83,18 @@ const SYS_FACCESSAT: u32 = 307;
 const SYS_TRUNCATE: u32 = 92;
 #[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
 const SYS_FTRUNCATE: u32 = 93;
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+const SYS_FCHDIR: u32 = 133;
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+const SYS_LCHOWN: u32 = 198;
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+const SYS_UTIME: u32 = 30;
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+const SYS_UTIMES: u32 = 271;
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+const SYS_FUTIMESAT: u32 = 299;
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+const SYS_UTIMENSAT: u32 = 320;
 
 #[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
 unsafe extern "C" {
@@ -741,6 +753,115 @@ pub unsafe extern "C" fn ftruncate(
 
     let result = unsafe {
         syscall3(SYS_FTRUNCATE, fd as usize, length as usize, 0)
+    };
+    unsafe { at_result_int(result) }
+}
+
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fchdir(fd: c_int) -> c_int {
+    let result = unsafe { syscall3(SYS_FCHDIR, fd as usize, 0, 0) };
+    unsafe { at_result_int(result) }
+}
+
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lchown(
+    path: *const c_char,
+    owner: u32,
+    group: u32,
+) -> c_int {
+    unsafe { owner_call(SYS_LCHOWN, path, owner, group) }
+}
+
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn utime(
+    path: *const c_char,
+    times: *const c_void,
+) -> c_int {
+    if path.is_null() {
+        return fail(EINVAL);
+    }
+
+    let result = unsafe {
+        syscall3(SYS_UTIME, path as usize, times as usize, 0)
+    };
+    unsafe { at_result_int(result) }
+}
+
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn utimes(
+    path: *const c_char,
+    times: *const c_void,
+) -> c_int {
+    if path.is_null() {
+        return fail(EINVAL);
+    }
+
+    let result = unsafe {
+        syscall3(SYS_UTIMES, path as usize, times as usize, 0)
+    };
+    unsafe { at_result_int(result) }
+}
+
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn futimesat(
+    dirfd: c_int,
+    path: *const c_char,
+    times: *const c_void,
+) -> c_int {
+    let result = unsafe {
+        syscall5(
+            SYS_FUTIMESAT,
+            at_dirfd(dirfd),
+            path as usize,
+            times as usize,
+            0,
+            0,
+        )
+    };
+    unsafe { at_result_int(result) }
+}
+
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn utimensat(
+    dirfd: c_int,
+    path: *const c_char,
+    times: *const c_void,
+    flags: c_int,
+) -> c_int {
+    let result = unsafe {
+        syscall5(
+            SYS_UTIMENSAT,
+            at_dirfd(dirfd),
+            path as usize,
+            times as usize,
+            flags as usize,
+            0,
+        )
+    };
+    unsafe { at_result_int(result) }
+}
+
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn futimens(
+    fd: c_int,
+    times: *const c_void,
+) -> c_int {
+    let result = unsafe {
+        syscall5(
+            SYS_UTIMENSAT,
+            fd as isize as usize,
+            0,
+            times as usize,
+            0,
+            0,
+        )
     };
     unsafe { at_result_int(result) }
 }

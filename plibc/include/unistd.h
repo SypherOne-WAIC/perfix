@@ -48,6 +48,7 @@ void *sbrk(long increment);
 
 char *getcwd(char *buffer, size_t size);
 int chdir(const char *path);
+int fchdir(int fd);
 int unlink(const char *path);
 int rmdir(const char *path);
 int link(const char *old_path, const char *new_path);
@@ -71,6 +72,7 @@ gid_t getegid(void);
 int setuid(uid_t uid);
 int setgid(gid_t gid);
 int fchownat(int dirfd, const char *path, uid_t owner, gid_t group, int flags);
+int lchown(const char *path, uid_t owner, gid_t group);
 unsigned int sleep(unsigned int seconds);
 int usleep(unsigned int microseconds);
 

@@ -24,6 +24,7 @@
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
+#include <utime.h>
 
 /* ------------------------------------------------------------------ */
 /* FILE                                                                */
@@ -2217,6 +2218,66 @@ ssize_t readlink(const char *path, char *buffer, size_t size)
     (void)path;
     (void)buffer;
     (void)size;
+    errno = ENOSYS;
+    return -1;
+}
+
+int fchdir(int fd)
+{
+    (void)fd;
+    errno = ENOSYS;
+    return -1;
+}
+
+int lchown(const char *path, uid_t owner, gid_t group)
+{
+    (void)path;
+    (void)owner;
+    (void)group;
+    errno = ENOSYS;
+    return -1;
+}
+
+int utime(const char *path, const struct utimbuf *times)
+{
+    (void)path;
+    (void)times;
+    errno = ENOSYS;
+    return -1;
+}
+
+int utimes(const char *path, const struct timeval times[2])
+{
+    (void)path;
+    (void)times;
+    errno = ENOSYS;
+    return -1;
+}
+
+int futimesat(int dirfd, const char *path, const struct timeval times[2])
+{
+    (void)dirfd;
+    (void)path;
+    (void)times;
+    errno = ENOSYS;
+    return -1;
+}
+
+int utimensat(int dirfd, const char *path,
+              const struct timespec times[2], int flags)
+{
+    (void)dirfd;
+    (void)path;
+    (void)times;
+    (void)flags;
+    errno = ENOSYS;
+    return -1;
+}
+
+int futimens(int fd, const struct timespec times[2])
+{
+    (void)fd;
+    (void)times;
     errno = ENOSYS;
     return -1;
 }

@@ -2127,6 +2127,17 @@ pub fn chown(path_pointer: u32, owner: u32, group: u32) -> i32 {
     chown_from_location(location, owner, group, true)
 }
 
+/// `lchown(path, owner, group)` (номера Linux i386 16/198).
+///
+/// В отличие от `chown`, не следует по конечной символической ссылке.
+pub fn lchown(path_pointer: u32, owner: u32, group: u32) -> i32 {
+    let location = match resolve_user_path(path_pointer) {
+        Ok(location) => location,
+        Err(error) => return -error,
+    };
+    chown_from_location(location, owner, group, false)
+}
+
 /// `fchownat(dirfd, path, owner, group, flags)` (номер Linux i386 298).
 pub fn fchownat(
     dirfd: u32,
@@ -2198,6 +2209,315 @@ pub fn fchown(fd: u32, owner: u32, group: u32) -> i32 {
     };
 
     owner_change(&location, owner, group)
+}
+
+/// `fchdir(fd)` (номер Linux i386 133).
+///
+/// Меняет текущий каталог на открытый каталог, проверяя право поиска
+/// (`x`) на самом каталоге и его предках.
+pub fn fchdir(fd: u32) -> i32 {
+    let location = match fd_directory_location(fd) {
+        Ok(location) => location,
+        Err(error) => return -error,
+    };
+
+    let credentials = current_credentials();
+
+    match fs::check_directory_access(
+        &location,
+        credentials.euid,
+        credentials.egid,
+        fs::MAY_EXEC,
+    ) {
+        Ok(()) => {
+            #[cfg(target_arch = "x86")]
+            {
+                if crate::process::set_current_cwd(location.path()) {
+                    0
+                } else {
+                    -errno::ENAMETOOLONG
+                }
+            }
+
+            #[cfg(not(target_arch = "x86"))]
+            {
+                let _ = location;
+                -errno::ENOSYS
+            }
+        }
+        Err(error) => transfer_errno(error),
+    }
+}
+
+const UTIME_NOW: u32 = 1_073_741_823;
+const UTIME_OMIT: u32 = 1_073_741_822;
+
+#[derive(Clone, Copy, PartialEq)]
+enum TimeValue {
+    Omit,
+    Now,
+    Set(u32),
+}
+
+fn read_u32_le(buffer: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes([
+        buffer[offset],
+        buffer[offset + 1],
+        buffer[offset + 2],
+        buffer[offset + 3],
+    ])
+}
+
+fn parse_one_timespec(raw: &[u8]) -> Result<TimeValue, i32> {
+    let seconds = read_u32_le(raw, 0) as i32;
+    let nanoseconds = read_u32_le(raw, 4);
+
+    if nanoseconds == UTIME_NOW {
+        return Ok(TimeValue::Now);
+    }
+    if nanoseconds == UTIME_OMIT {
+        return Ok(TimeValue::Omit);
+    }
+    if nanoseconds >= 1_000_000_000 || seconds < 0 {
+        return Err(errno::EINVAL);
+    }
+
+    Ok(TimeValue::Set(seconds as u32))
+}
+
+fn parse_timespec_pair(pointer: u32) -> Result<(TimeValue, TimeValue), i32> {
+    if pointer == 0 {
+        return Ok((TimeValue::Now, TimeValue::Now));
+    }
+
+    let mut raw = [0u8; 16];
+    if !usercopy::copy_from_user(&mut raw, pointer) {
+        return Err(errno::EFAULT);
+    }
+
+    Ok((parse_one_timespec(&raw[0..8])?, parse_one_timespec(&raw[8..16])?))
+}
+
+fn parse_timeval_pair(pointer: u32) -> Result<(TimeValue, TimeValue), i32> {
+    if pointer == 0 {
+        return Ok((TimeValue::Now, TimeValue::Now));
+    }
+
+    let mut raw = [0u8; 16];
+    if !usercopy::copy_from_user(&mut raw, pointer) {
+        return Err(errno::EFAULT);
+    }
+
+    let parse = |offset: usize| -> Result<TimeValue, i32> {
+        let seconds = read_u32_le(&raw, offset) as i32;
+        let microseconds = read_u32_le(&raw, offset + 4);
+        if seconds < 0 || microseconds >= 1_000_000 {
+            return Err(errno::EINVAL);
+        }
+        Ok(TimeValue::Set(seconds as u32))
+    };
+
+    Ok((parse(0)?, parse(8)?))
+}
+
+fn parse_utimbuf(pointer: u32) -> Result<(TimeValue, TimeValue), i32> {
+    if pointer == 0 {
+        return Ok((TimeValue::Now, TimeValue::Now));
+    }
+
+    let mut raw = [0u8; 8];
+    if !usercopy::copy_from_user(&mut raw, pointer) {
+        return Err(errno::EFAULT);
+    }
+
+    let parse = |offset: usize| -> Result<TimeValue, i32> {
+        let seconds = read_u32_le(&raw, offset) as i32;
+        if seconds < 0 {
+            return Err(errno::EINVAL);
+        }
+        Ok(TimeValue::Set(seconds as u32))
+    };
+
+    Ok((parse(0)?, parse(4)?))
+}
+
+fn apply_times(
+    location: FileLocation,
+    follow_final: bool,
+    atime: TimeValue,
+    mtime: TimeValue,
+) -> i32 {
+    let credentials = current_credentials();
+    let location = match resolve_location(
+        location,
+        follow_final,
+        credentials.euid,
+        credentials.egid,
+    ) {
+        Ok(location) => location,
+        Err(error) => return error,
+    };
+
+    if let Err(error) =
+        fs::check_traverse(&location, credentials.euid, credentials.egid)
+    {
+        return transfer_errno(error);
+    }
+
+    let metadata = match fs::metadata(&location) {
+        Ok(metadata) => metadata,
+        Err(error) => return transfer_errno(error),
+    };
+
+    if atime == TimeValue::Omit && mtime == TimeValue::Omit {
+        return 0;
+    }
+
+    if atime == TimeValue::Now && mtime == TimeValue::Now {
+        if credentials.euid != 0
+            && credentials.euid != metadata.uid
+            && !fs::mode_allows(
+                &metadata,
+                credentials.euid,
+                credentials.egid,
+                fs::MAY_WRITE,
+            )
+        {
+            return -errno::EACCES;
+        }
+    } else if credentials.euid != 0 && credentials.euid != metadata.uid {
+        return -errno::EPERM;
+    }
+
+    let now = crate::rtc::unix_now();
+    let resolved_atime = match atime {
+        TimeValue::Omit => None,
+        TimeValue::Now => Some(now),
+        TimeValue::Set(value) => Some(value),
+    };
+    let resolved_mtime = match mtime {
+        TimeValue::Omit => None,
+        TimeValue::Now => Some(now),
+        TimeValue::Set(value) => Some(value),
+    };
+
+    match fs::set_times(&location, resolved_atime, resolved_mtime, now) {
+        Ok(()) => 0,
+        Err(error) => transfer_errno(error),
+    }
+}
+
+/// `utime(path, const struct utimbuf *)` (номер Linux i386 30).
+pub fn utime(path_pointer: u32, times_pointer: u32) -> i32 {
+    let (atime, mtime) = match parse_utimbuf(times_pointer) {
+        Ok(value) => value,
+        Err(error) => return -error,
+    };
+    let location = match resolve_user_path(path_pointer) {
+        Ok(location) => location,
+        Err(error) => return -error,
+    };
+    apply_times(location, true, atime, mtime)
+}
+
+/// `utimes(path, const struct timeval[2])` (номер Linux i386 271).
+pub fn utimes(path_pointer: u32, times_pointer: u32) -> i32 {
+    let (atime, mtime) = match parse_timeval_pair(times_pointer) {
+        Ok(value) => value,
+        Err(error) => return -error,
+    };
+    let location = match resolve_user_path(path_pointer) {
+        Ok(location) => location,
+        Err(error) => return -error,
+    };
+    apply_times(location, true, atime, mtime)
+}
+
+/// `futimesat(dirfd, path, const struct timeval[2])` (номер 299).
+pub fn futimesat(dirfd: u32, path_pointer: u32, times_pointer: u32) -> i32 {
+    let (atime, mtime) = match parse_timeval_pair(times_pointer) {
+        Ok(value) => value,
+        Err(error) => return -error,
+    };
+
+    if path_pointer == 0 {
+        if dirfd as i32 == AT_FDCWD {
+            return -errno::EFAULT;
+        }
+        let location = match fd_location(dirfd) {
+            Ok(location) => location,
+            Err(error) => return -error,
+        };
+        return apply_times(location, false, atime, mtime);
+    }
+
+    let (path, length) = match read_path_string(path_pointer) {
+        Ok(value) => value,
+        Err(error) => return -error,
+    };
+    let location = match resolve_at_path(dirfd as i32, &path[..length]) {
+        Ok(location) => location,
+        Err(error) => return -error,
+    };
+    apply_times(location, true, atime, mtime)
+}
+
+/// `utimensat(dirfd, path, const struct timespec[2], flags)` (номер 320).
+pub fn utimensat(
+    dirfd: u32,
+    path_pointer: u32,
+    times_pointer: u32,
+    flags: u32,
+) -> i32 {
+    if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+        return -errno::EINVAL;
+    }
+
+    let (atime, mtime) = match parse_timespec_pair(times_pointer) {
+        Ok(value) => value,
+        Err(error) => return -error,
+    };
+
+    if path_pointer == 0 {
+        if dirfd as i32 == AT_FDCWD {
+            return -errno::EFAULT;
+        }
+        if flags & AT_SYMLINK_NOFOLLOW != 0 {
+            return -errno::EINVAL;
+        }
+        let location = match fd_location(dirfd) {
+            Ok(location) => location,
+            Err(error) => return -error,
+        };
+        return apply_times(location, false, atime, mtime);
+    }
+
+    let (path, length) = match read_path_string(path_pointer) {
+        Ok(value) => value,
+        Err(error) => return -error,
+    };
+
+    if length == 0 {
+        if flags & AT_EMPTY_PATH == 0 || dirfd as i32 == AT_FDCWD {
+            return -errno::ENOENT;
+        }
+        let location = match fd_location(dirfd) {
+            Ok(location) => location,
+            Err(error) => return -error,
+        };
+        return apply_times(location, false, atime, mtime);
+    }
+
+    let location = match resolve_at_path(dirfd as i32, &path[..length]) {
+        Ok(location) => location,
+        Err(error) => return -error,
+    };
+    apply_times(
+        location,
+        flags & AT_SYMLINK_NOFOLLOW == 0,
+        atime,
+        mtime,
+    )
 }
 
 fn truncate_length_32(raw: u32) -> Result<u64, i32> {

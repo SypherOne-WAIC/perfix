@@ -22,6 +22,8 @@ struct timezone {
 
 int gettimeofday(struct timeval *value, void *timezone);
 int settimeofday(const struct timeval *value, const void *timezone);
+int utimes(const char *path, const struct timeval times[2]);
+int futimesat(int dirfd, const char *path, const struct timeval times[2]);
 
 #ifdef __cplusplus
 }
