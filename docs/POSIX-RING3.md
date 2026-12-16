@@ -176,6 +176,28 @@ ring 0, отдельные адресные пространства, табли
   `mkdirat`, `fchownat`, `unlinkat`, `renameat`, `linkat`, `symlinkat`,
   `readlinkat`, `faccessat` и константы `AT_FDCWD`/`AT_*` в `fcntl.h`.
 
+### Старый ABI `stat`/`getdents` и POSIX `dirent`
+
+- добавлены Linux i386-вызовы `stat` (106), `lstat` (107) и `fstat`
+  (108) со старым 32-битным `struct stat` (64 байта): 32-битные
+  `st_dev`/`st_ino`/`st_size`/`st_blocks`, 16-битные `st_mode`/
+  `st_nlink`/`st_uid`/`st_gid`, `st_blksize = 4096` и времена в
+  секундах/наносекундах; `stat` следует по конечной ссылке, `lstat`
+  описывает саму ссылку, `fstat` работает с файлами, консолью и каналами;
+- `getdents` (141) отдаёт старый формат `struct linux_dirent`:
+  32-битные `d_ino`/`d_off`, 16-битный `d_reclen`, имя с NUL на
+  смещении 10 и выравнивание записей до 4 байт; `d_type` в старом
+  формате отсутствует, `d_off` — индекс следующей записи;
+- ошибки старого ABI согласованы с `stat64`/`getdents64`:
+  `-ENOENT`/`-ENOTDIR`/`-EBADF`/`-EINVAL`/`-EFAULT`, а `getdents` с
+  `count = 0` возвращает `-EINVAL`, не сдвигая позицию каталога;
+- `plibc` получил `<dirent.h>` с `DIR`, `struct dirent`, `DT_*` и
+  функциями `opendir`/`readdir`/`closedir`/`rewinddir`/`telldir`/
+  `seekdir`; `opendir` проверяет, что путь ведёт в каталог, читает его
+  через `getdents64` в кэш, поэтому `seekdir`/`rewinddir` не требуют
+  `lseek` по каталогу; `readdir` возвращает `d_type` и корректно
+  выставляет `errno` при ошибках `opendir`/`readdir`/`closedir`.
+
 ### Усечение файлов (`truncate`/`ftruncate`)
 
 - добавлены Linux i386-вызовы `truncate` (92), `ftruncate` (93),
@@ -285,7 +307,8 @@ ring 0, отдельные адресные пространства, табли
   `symlink` (83), `readlink` (85), `chmod` (15), `fchmod` (94),
   `truncate` (92), `ftruncate` (93), `truncate64` (193),
   `ftruncate64` (194), `fchdir` (133), `lchown` (16/198), `utime` (30),
-  `utimes` (271), `futimesat` (299), `utimensat` (320), а также
+  `utimes` (271), `futimesat` (299), `utimensat` (320), старые
+  `stat` (106), `lstat` (107), `fstat` (108), `getdents` (141), а также
   `openat` (295), `mkdirat` (296), `fchownat` (298), `fstatat64` (300),
   `unlinkat` (301), `renameat` (302), `linkat` (303), `symlinkat` (304),
   `readlinkat` (305), `fchmodat` (306) и `faccessat` (307) реализуют
@@ -405,6 +428,13 @@ ring 0, отдельные адресные пространства, табли
   на ссылке против `chown` и `fchdir` (включая `-ENOTDIR`/`-EBADF`/
   `-EACCES` и относительный `open` после смены каталога) — успешно;
   `e2fsck -fn` после прогона не находит ошибок;
+- `legacy.elf`: старые `stat`/`lstat`/`fstat` (106/107/108) с побайтовой
+  сверкой полей 64-байтного `struct stat` против `stat64`, ссылки и
+  консоль/канал, старый `getdents` (141) с разбором `linux_dirent`
+  (выравнивание, NUL, `d_off`), ошибки `-ENOENT`/`-ENOTDIR`/`-EBADF`/
+  `-EINVAL`/`-EFAULT`, а также `plibc` `opendir`/`readdir`/`closedir`/
+  `rewinddir`/`telldir`/`seekdir`, `d_type` и ошибки `dirent` —
+  успешно; `e2fsck -fn` после прогона не находит ошибок;
 - `plibc_test.elf` — стартует и проходит memory/strings/alloc/files;
   остаётся отдельное расхождение в `snprintf("%-5s")` (строка 97),
   не связанное с ring 3.
@@ -430,8 +460,10 @@ ring 0, отдельные адресные пространства, табли
 - `link`/`rename`/`symlink`/`readlink` работают в ext4; exFAT возвращает
   `-EOPNOTSUPP`; `truncate`/`ftruncate` ограничены 512 КиБ
   (`FILE_BUFFER_SIZE`), в exFAT реализованы перезаписью через арену;
-  нет старых `stat`/`getdents` (106/141), `statx`, `fchmodat2`/
-  `faccessat2` и флагов `AT_EACCESS`/`AT_NO_AUTOMOUNT`;
+  старые `stat`/`getdents` обрезают 64-битные поля до 32/16 бит и не
+  содержат `d_type`; `plibc` `opendir` кэширует содержимое каталога в
+  памяти; нет `statx`, `fchmodat2`/`faccessat2` и флагов
+  `AT_EACCESS`/`AT_NO_AUTOMOUNT`;
 - открытый файл помнит путь, а не inode: `fstat64` после `unlink`
   переразрешает путь и может вернуть `-ENOENT`; размер каталога в
   `stat64` отдаётся как 0;
@@ -450,6 +482,6 @@ ring 0, отдельные адресные пространства, табли
 1. Перевести shell и базовые команды в user space, используя `fork`,
    `execve`, `pipe`, `dup2` и новые операции над каталогами.
 2. Добавить вытеснение по таймеру, настоящие состояния сна и сигналы.
-3. Дополнить VFS: `fchmodat2`/`faccessat2`, старые `stat`/`getdents`,
-   `statx`, наносекундные времена в ext4 и снятие ограничения 512 КиБ
-   для `truncate`/записываемых файлов.
+3. Дополнить VFS: `fchmodat2`/`faccessat2`, `statx`, наносекундные
+   времена в ext4 и снятие ограничения 512 КиБ для
+   `truncate`/записываемых файлов.

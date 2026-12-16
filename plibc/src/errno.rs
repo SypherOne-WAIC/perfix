@@ -10,6 +10,7 @@ pub const EIO: c_int = 5;
 pub const EBADF: c_int = 9;
 pub const ENOMEM: c_int = 12;
 pub const EACCES: c_int = 13;
+pub const ENOTDIR: c_int = 20;
 pub const EINVAL: c_int = 22;
 pub const EMFILE: c_int = 24;
 pub const ENOSPC: c_int = 28;

@@ -9,6 +9,7 @@
  */
 
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <setjmp.h>
@@ -2278,6 +2279,47 @@ int futimens(int fd, const struct timespec times[2])
 {
     (void)fd;
     (void)times;
+    errno = ENOSYS;
+    return -1;
+}
+
+DIR *opendir(const char *path)
+{
+    (void)path;
+    errno = ENOSYS;
+    return NULL;
+}
+
+struct dirent *readdir(DIR *dir)
+{
+    (void)dir;
+    errno = ENOSYS;
+    return NULL;
+}
+
+int closedir(DIR *dir)
+{
+    (void)dir;
+    errno = ENOSYS;
+    return -1;
+}
+
+void rewinddir(DIR *dir)
+{
+    (void)dir;
+    errno = ENOSYS;
+}
+
+void seekdir(DIR *dir, long location)
+{
+    (void)dir;
+    (void)location;
+    errno = ENOSYS;
+}
+
+long telldir(DIR *dir)
+{
+    (void)dir;
     errno = ENOSYS;
     return -1;
 }
