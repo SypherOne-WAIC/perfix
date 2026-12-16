@@ -344,6 +344,18 @@ pub extern "C" fn syscall_handler(frame: *mut u32) {
                 registers[6],
             ) as u32;
         }
+        // sync(): сбрасывает все изменённые файлы на диск.
+        36 => {
+            registers[7] = crate::sysfile::sync() as u32;
+        }
+        // fsync(fd): сбрасывает данные и метаданные файла.
+        118 => {
+            registers[7] = crate::sysfile::fsync(registers[4]) as u32;
+        }
+        // fdatasync(fd): сбрасывает данные файла.
+        148 => {
+            registers[7] = crate::sysfile::fdatasync(registers[4]) as u32;
+        }
         // lseek(fd, offset, whence)
         19 => {
             registers[7] =

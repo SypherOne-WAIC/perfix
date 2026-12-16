@@ -66,7 +66,8 @@ bash tools/build-plibc-csrc.sh
 - `stdlib.h`: `malloc`, `calloc`, `realloc`, `free`, `exit`, `abort`,
   `atoi`, `atol`, `strtol`, `strtoul`, `strtoll`, `strtoull`, `strtod`,
   `getenv`, `qsort`, `bsearch`.
-- `unistd.h`: `read`, `write`, `close`, `pipe`, `dup`, `dup2`, `lseek`, `getcwd`, `unlink`,
+- `unistd.h`: `read`, `write`, `close`, `pipe`, `fsync`, `fdatasync`,
+  `sync`, `dup`, `dup2`, `lseek`, `getcwd`, `unlink`,
   `isatty`, `ttyname`, `ttyname_r`, `sleep`, `usleep`, `alarm`, `pause`,
   `getpid`, `getppid`, `getpgrp`, `setpgid`, `getpgid`, `setsid`,
   `getsid`, `setpgrp`.
@@ -115,8 +116,11 @@ bash tools/build-plibc-csrc.sh
 | 5 | `open` | `ebx` — путь, `ecx` — флаги, `edx` — режим |
 | 6 | `close` | `ebx` — fd |
 | 19 | `lseek` | `ebx` — fd, `ecx` — смещение, `edx` — точка отсчёта |
+| 36 | `sync` | — |
 | 45 | `brk` | `ebx` — новая граница кучи |
 | 54 | `ioctl` | `ebx` — fd, `ecx` — запрос, `edx` — аргумент |
+| 118 | `fsync` | `ebx` — fd |
+| 148 | `fdatasync` | `ebx` — fd |
 
 ## ABI
 
@@ -130,7 +134,7 @@ bash tools/build-plibc-csrc.sh
   с `3`; относительные пути разрешаются от текущего каталога оболочки.
 - Память под `malloc` берётся из кучи программы: `brk` начинается с
   адреса `0x40000000`, физические страницы отображаются по мере роста.
-  Запись в файл буферизуется (до 512 КиБ) и сохраняется при `close` или
-  завершении программы.
+  Запись в файл буферизуется (до 512 КиБ) и сохраняется при `close`,
+  `fsync`/`fdatasync`/`sync` или завершении программы.
 - Программа работает в ring 0 без изоляции адресного пространства:
   это среда для доверенных программ, а не песочница.
