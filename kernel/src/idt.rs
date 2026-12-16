@@ -471,6 +471,34 @@ pub extern "C" fn syscall_handler(frame: *mut u32) {
                 registers[5],
             ) as u32;
         }
+        // statx(dirfd, path, flags, mask, struct statx *)
+        383 => {
+            registers[7] = crate::sysfile::statx(
+                registers[4],
+                registers[6],
+                registers[5],
+                registers[1],
+                registers[0],
+            ) as u32;
+        }
+        // faccessat2(dirfd, path, mode, flags)
+        439 => {
+            registers[7] = crate::sysfile::faccessat2(
+                registers[4],
+                registers[6],
+                registers[5],
+                registers[1],
+            ) as u32;
+        }
+        // fchmodat2(dirfd, path, mode, flags)
+        452 => {
+            registers[7] = crate::sysfile::fchmodat2(
+                registers[4],
+                registers[6],
+                registers[5],
+                registers[1],
+            ) as u32;
+        }
         // writev(fd, iovec *, iovcnt)
         146 => {
             registers[7] =

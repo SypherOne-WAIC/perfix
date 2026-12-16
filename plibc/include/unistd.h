@@ -59,7 +59,7 @@ int symlink(const char *target, const char *link_path);
 ssize_t readlink(const char *path, char *buffer, size_t size);
 int symlinkat(const char *target, int new_dirfd, const char *link_path);
 ssize_t readlinkat(int dirfd, const char *path, char *buffer, size_t size);
-int faccessat(int dirfd, const char *path, int mode);
+int faccessat(int dirfd, const char *path, int mode, int flags);
 int access(const char *path, int mode);
 int isatty(int fd);
 int getpid(void);

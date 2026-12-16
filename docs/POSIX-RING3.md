@@ -174,7 +174,9 @@ ring 0, отдельные адресные пространства, табли
   флагов (следуют по конечной ссылке);
 - `plibc` предоставляет обёртки `openat`, `fstatat`, `fchmodat`,
   `mkdirat`, `fchownat`, `unlinkat`, `renameat`, `linkat`, `symlinkat`,
-  `readlinkat`, `faccessat` и константы `AT_FDCWD`/`AT_*` в `fcntl.h`.
+  `readlinkat`, `faccessat` и константы `AT_FDCWD`/`AT_*` в `fcntl.h`;
+  `fchmodat` и `faccessat` принимают четвёртый аргумент `flags` и
+  передают его в `fchmodat2`/`faccessat2`.
 
 ### Старый ABI `stat`/`getdents` и POSIX `dirent`
 
@@ -197,6 +199,41 @@ ring 0, отдельные адресные пространства, табли
   через `getdents64` в кэш, поэтому `seekdir`/`rewinddir` не требуют
   `lseek` по каталогу; `readdir` возвращает `d_type` и корректно
   выставляет `errno` при ошибках `opendir`/`readdir`/`closedir`.
+
+### `fchmodat2`, `faccessat2` и `statx`
+
+- добавлен Linux i386-вызов `fchmodat2` (452): `dirfd`, `path`, `mode`,
+  `flags`; понимает `AT_SYMLINK_NOFOLLOW` (на самой ссылке возвращает
+  `-EOPNOTSUPP`, на обычном файле работает без разыменования) и
+  `AT_EMPTY_PATH` (пустой путь с реальным `fd` или с `AT_FDCWD` для
+  текущего каталога); права проверяются по effective uid/gid, как у
+  `chmod`/`fchmodat`;
+- добавлен Linux i386-вызов `faccessat2` (439): `dirfd`, `path`, `mode`,
+  `flags`; понимает `AT_EACCESS` (проверка по effective uid/gid вместо
+  real), `AT_SYMLINK_NOFOLLOW` (проверяется сама символическая ссылка) и
+  `AT_EMPTY_PATH` (в том числе для каналов и консоли через `fstat`);
+  проверки `F_OK`/`R_OK`/`W_OK`/`X_OK` используют ту же модель прав,
+  включая требование хотя бы одного бита `x` для root при `X_OK` на
+  обычном файле; неизвестные флаги и биты режима дают `-EINVAL`;
+- добавлен `statx` (383): `dirfd`, `path`, `flags`, `mask`,
+  `struct statx *` (256 байт); поддерживает `AT_SYMLINK_NOFOLLOW`,
+  `AT_NO_AUTOMOUNT`, `AT_EMPTY_PATH` (пустой путь или `NULL` для
+  `AT_EMPTY_PATH`, с `fd` или `AT_FDCWD`) и `AT_STATX_FORCE_SYNC`/
+  `AT_STATX_DONT_SYNC` (одновременно — `-EINVAL`); зарезервированный бит
+  `mask` возвращает `-EINVAL`; заполняет `STATX_BASIC_STATS`
+  (`stx_mask = 0x7ff`), `stx_blksize = 4096`, `stx_nlink/uid/gid/mode/
+  ino/size/blocks`, времена доступа/изменения/статуса и
+  `stx_dev_major/minor` по Linux-декодированию `dev_t`; `stx_btime`,
+  атрибуты и остальные поля нулевые, соответствующие биты маски не
+  выставляются; времена в ext4 пока посекундные (`tv_nsec = 0`);
+- ошибки новых вызовов согласованы с остальным VFS:
+  `-ENOENT`/`-ENOTDIR`/`-EBADF`/`-EINVAL`/`-EFAULT`/`-EACCES`/`-EPERM`/
+  `-EOPNOTSUPP`;
+- `plibc` получил объявления `struct statx`/`struct statx_timestamp`,
+  константы `STATX_*` и `statx`, а также `AT_EACCESS`, `AT_NO_AUTOMOUNT`
+  и `AT_STATX_*` в `fcntl.h`; обёртки `fchmodat` и `faccessat` теперь
+  четырёхаргументные, как в glibc/POSIX, и вызывают
+  `fchmodat2`/`faccessat2` с флагами.
 
 ### Усечение файлов (`truncate`/`ftruncate`)
 
@@ -311,7 +348,8 @@ ring 0, отдельные адресные пространства, табли
   `stat` (106), `lstat` (107), `fstat` (108), `getdents` (141), а также
   `openat` (295), `mkdirat` (296), `fchownat` (298), `fstatat64` (300),
   `unlinkat` (301), `renameat` (302), `linkat` (303), `symlinkat` (304),
-  `readlinkat` (305), `fchmodat` (306) и `faccessat` (307) реализуют
+  `readlinkat` (305), `fchmodat` (306), `faccessat` (307),
+  `statx` (383), `faccessat2` (439) и `fchmodat2` (452) реализуют
   базовые операции VFS над ext4/exFAT;
 - `setuid`/`setgid`, `getuid`/`geteuid`/`getgid`/`getegid`, `umask`,
   `access`, `chown`/`fchown` проверяют права по uid/gid процесса;
@@ -435,6 +473,18 @@ ring 0, отдельные адресные пространства, табли
   `-EINVAL`/`-EFAULT`, а также `plibc` `opendir`/`readdir`/`closedir`/
   `rewinddir`/`telldir`/`seekdir`, `d_type` и ошибки `dirent` —
   успешно; `e2fsck -fn` после прогона не находит ошибок;
+- `vfs2.elf`: `fchmodat2` (452) с абсолютными/относительными путями,
+  ссылками, `AT_SYMLINK_NOFOLLOW` (включая `-EOPNOTSUPP` на ссылке),
+  `AT_EMPTY_PATH` с `fd` и `AT_FDCWD`, правами владельца/не-владельца;
+  `faccessat2` (439) с `AT_EACCESS`, `AT_SYMLINK_NOFOLLOW`,
+  `AT_EMPTY_PATH`, `F_OK`/`R_OK`/`W_OK`/`X_OK`, root/не-root и ошибками
+  `-EINVAL`/`-ENOENT`/`-EBADF`/`-EFAULT`/`-EACCES`/`-EPERM`; `statx`
+  (383) со сверкой `struct statx` (256 байт) против `stat64`, флагами
+  синхронизации/`AT_NO_AUTOMOUNT`/`AT_SYMLINK_NOFOLLOW`/`AT_EMPTY_PATH`
+  (файл, каталог, канал, консоль, `AT_FDCWD` и `NULL` при
+  `AT_EMPTY_PATH`), зарезервированной маской и ошибками; а также
+  четырёхаргументные `plibc` `fchmodat`/`faccessat` и `statx` —
+  успешно; `e2fsck -fn` после прогона не находит ошибок;
 - `plibc_test.elf` — стартует и проходит memory/strings/alloc/files;
   остаётся отдельное расхождение в `snprintf("%-5s")` (строка 97),
   не связанное с ring 3.
@@ -462,8 +512,10 @@ ring 0, отдельные адресные пространства, табли
   (`FILE_BUFFER_SIZE`), в exFAT реализованы перезаписью через арену;
   старые `stat`/`getdents` обрезают 64-битные поля до 32/16 бит и не
   содержат `d_type`; `plibc` `opendir` кэширует содержимое каталога в
-  памяти; нет `statx`, `fchmodat2`/`faccessat2` и флагов
-  `AT_EACCESS`/`AT_NO_AUTOMOUNT`;
+  памяти; `statx` отдаёт только `STATX_BASIC_STATS` с посекундными
+  временами (`tv_nsec = 0`) и без `btime`/атрибутов; `AT_EACCESS` и
+  `faccessat2` проверяют effective uid/gid, но отдельных вызовов
+  `seteuid`/`setreuid` для их разведения с real пока нет;
 - открытый файл помнит путь, а не inode: `fstat64` после `unlink`
   переразрешает путь и может вернуть `-ENOENT`; размер каталога в
   `stat64` отдаётся как 0;
@@ -482,6 +534,7 @@ ring 0, отдельные адресные пространства, табли
 1. Перевести shell и базовые команды в user space, используя `fork`,
    `execve`, `pipe`, `dup2` и новые операции над каталогами.
 2. Добавить вытеснение по таймеру, настоящие состояния сна и сигналы.
-3. Дополнить VFS: `fchmodat2`/`faccessat2`, `statx`, наносекундные
-   времена в ext4 и снятие ограничения 512 КиБ для
-   `truncate`/записываемых файлов.
+3. Дополнить VFS: наносекундные времена в ext4 (и в `statx`), снятие
+   ограничения 512 КиБ для `truncate`/записываемых файлов, а также
+   `seteuid`/`setreuid`/`setresuid` и `setegid`/`setregid`/`setresgid`
+   для полноценной проверки real/effective идентификаторов.
