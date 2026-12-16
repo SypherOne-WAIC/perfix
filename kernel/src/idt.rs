@@ -136,6 +136,10 @@ pub extern "C" fn syscall_handler(frame: *mut u32) {
                 registers[6],
             ) as u32;
         }
+        // fchdir(fd): меняет текущий каталог на открытый каталог.
+        133 => {
+            registers[7] = crate::sysfile::fchdir(registers[4]) as u32;
+        }
         // execve(path, argv, envp): заменяет образ текущего процесса.
         // При успехе не возвращается.
         11 => {
@@ -250,6 +254,45 @@ pub extern "C" fn syscall_handler(frame: *mut u32) {
                 registers[4],
                 registers[6],
                 registers[5],
+            ) as u32;
+        }
+        // lchown(path, owner, group) / lchown32: не следует по ссылке.
+        16 | 198 => {
+            registers[7] = crate::sysfile::lchown(
+                registers[4],
+                registers[6],
+                registers[5],
+            ) as u32;
+        }
+        // utime(path, const struct utimbuf *)
+        30 => {
+            registers[7] = crate::sysfile::utime(
+                registers[4],
+                registers[6],
+            ) as u32;
+        }
+        // utimes(path, const struct timeval[2])
+        271 => {
+            registers[7] = crate::sysfile::utimes(
+                registers[4],
+                registers[6],
+            ) as u32;
+        }
+        // futimesat(dirfd, path, const struct timeval[2])
+        299 => {
+            registers[7] = crate::sysfile::futimesat(
+                registers[4],
+                registers[6],
+                registers[5],
+            ) as u32;
+        }
+        // utimensat(dirfd, path, const struct timespec[2], flags)
+        320 => {
+            registers[7] = crate::sysfile::utimensat(
+                registers[4],
+                registers[6],
+                registers[5],
+                registers[1],
             ) as u32;
         }
         // mkdir(path, mode)

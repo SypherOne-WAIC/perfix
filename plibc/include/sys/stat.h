@@ -5,6 +5,7 @@
 #define PLIBC_SYS_STAT_H
 
 #include <stdint.h>
+#include <time.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -37,6 +38,11 @@ struct stat {
     uint64_t st_ino;
 };
 
+#ifndef UTIME_NOW
+#define UTIME_NOW  ((1l << 30) - 1l)
+#define UTIME_OMIT ((1l << 30) - 2l)
+#endif
+
 #define S_IFMT  0170000
 #define S_IFIFO 0010000
 #define S_IFCHR 0020000
@@ -58,6 +64,9 @@ int mkdir(const char *path, mode_t mode);
 int mkdirat(int dirfd, const char *path, mode_t mode);
 int chown(const char *path, uid_t owner, gid_t group);
 int fchown(int fd, uid_t owner, gid_t group);
+int utimensat(int dirfd, const char *path,
+              const struct timespec times[2], int flags);
+int futimens(int fd, const struct timespec times[2]);
 mode_t umask(mode_t mask);
 
 #ifdef __cplusplus

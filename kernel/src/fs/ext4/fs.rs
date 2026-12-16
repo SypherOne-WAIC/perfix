@@ -5194,6 +5194,38 @@ pub fn set_owner_path(
     self.write_inode_raw(inode_number, &mut inode)
 }
 
+/// Обновляет времена доступа/изменения inode и ctime.
+///
+/// `None` в `atime`/`mtime` означает `UTIME_OMIT` — соответствующее поле
+/// не меняется. `ctime` передаётся вызывающим кодом и обновляется всегда,
+/// когда меняется хотя бы одно из времён.
+pub fn set_times_path(
+    &self,
+    path: &[u8],
+    atime: Option<u32>,
+    mtime: Option<u32>,
+    ctime: u32,
+) -> Result<(), Ext4Error> {
+    self.ensure_writable()?;
+
+    let inode_number = self
+        .find_inode_path(path)?
+        .ok_or(Ext4Error::OutOfBounds)?;
+
+    let mut inode = [0u8; INODE_SIZE_MAX];
+    self.read_inode_raw(inode_number, &mut inode)?;
+
+    if let Some(value) = atime {
+        Self::write_u32(&mut inode, INODE_ATIME, value);
+    }
+    if let Some(value) = mtime {
+        Self::write_u32(&mut inode, INODE_MTIME, value);
+    }
+    Self::write_u32(&mut inode, INODE_CTIME, ctime);
+
+    self.write_inode_raw(inode_number, &mut inode)
+}
+
 /// Перезаписывает данные существующего ext4-файла.
 ///
 /// При offset == 0 файл целиком перезаписывается с возможным

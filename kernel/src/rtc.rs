@@ -579,6 +579,33 @@ pub fn set_unix_time(unix: u64) -> bool {
     set_datetime(year, month, days + 1, hour, minute, second)
 }
 
+/// Запасное значение Unix-времени: 1 января 2024 года, 00:00:00 UTC.
+pub const DEFAULT_UNIX_TIME: u32 = 1_704_067_200;
+
+/// Текущее время в секундах Unix (UTC), если RTC доступен.
+pub fn unix_now() -> u32 {
+    let Some((year, month, day, hour, minute, second)) = read_rtc() else {
+        return DEFAULT_UNIX_TIME;
+    };
+
+    let mut days = 0u32;
+
+    for y in 1970..year {
+        let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+        days = days.saturating_add(if leap { 366 } else { 365 });
+    }
+
+    for m in 1..month {
+        days = days.saturating_add(days_in_month(year as i32, m as i32) as u32);
+    }
+
+    days = days.saturating_add(day.saturating_sub(1));
+    days.saturating_mul(86_400)
+        .saturating_add(hour.saturating_mul(3_600))
+        .saturating_add(minute.saturating_mul(60))
+        .saturating_add(second)
+}
+
 /// Текущее время в формате timestamp exFAT.
 pub fn timestamp() -> u32 {
     match read_rtc() {

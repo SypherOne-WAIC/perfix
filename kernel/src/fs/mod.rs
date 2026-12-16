@@ -903,6 +903,27 @@ pub fn set_owner(
     }
 }
 
+/// Меняет времена доступа и изменения (`utime`/`utimes`/`utimensat`).
+/// exFAT пока не хранит POSIX-времена в метаданных ядра.
+pub fn set_times(
+    location: &FileLocation,
+    atime: Option<u32>,
+    mtime: Option<u32>,
+    ctime: u32,
+) -> Result<(), TransferError> {
+    match location.kind {
+        FsKind::Ext4 => {
+            let device = crate::fs::ext4::AtaDevice::new(location.device);
+            let filesystem = ext4_mount_write(&device, location)?;
+            filesystem
+                .set_times_path(location.path(), atime, mtime, ctime)
+                .map_err(map_ext4_error)
+        }
+        FsKind::Exfat => Err(TransferError::Unsupported),
+        FsKind::Other => Err(TransferError::Unsupported),
+    }
+}
+
 /// Создаёт символическую ссылку (`symlink`).
 pub fn make_symlink(
     target: &[u8],
