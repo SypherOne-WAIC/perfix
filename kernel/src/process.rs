@@ -38,6 +38,7 @@ pub enum State {
     Ready,
     Running,
     Blocked,
+    Stopped,
     Zombie,
 }
 
@@ -97,6 +98,12 @@ pub struct Process {
     pub alarm_deadline: u64,
     /// Сигнал, которым процесс был завершён (0 — обычный exit).
     pub term_signal: u32,
+    /// Сигнал, остановивший процесс (0 — не остановлен).
+    pub stop_signal: u32,
+    /// Родитель ещё не забрал событие остановки через `wait4`.
+    pub stop_event: bool,
+    /// Родитель ещё не забрал событие продолжения через `wait4`.
+    pub continue_event: bool,
     /// Маска, которую нужно восстановить после обработчика `sigsuspend`.
     pub signal_restore_mask: u32,
     /// Активна ли отложенная маска `sigsuspend`.
@@ -135,6 +142,9 @@ const EMPTY: Process = Process {
     signals: crate::signals::SignalState::new(),
     alarm_deadline: 0,
     term_signal: 0,
+    stop_signal: 0,
+    stop_event: false,
+    continue_event: false,
     signal_restore_mask: 0,
     signal_restore_active: false,
 };
@@ -235,6 +245,9 @@ pub fn init() {
             signals: crate::signals::SignalState::new(),
             alarm_deadline: 0,
             term_signal: 0,
+            stop_signal: 0,
+            stop_event: false,
+            continue_event: false,
             signal_restore_mask: 0,
             signal_restore_active: false,
         };
@@ -1106,6 +1119,9 @@ pub fn create(parent: u32, style: Style) -> Option<u32> {
                 signals,
                 alarm_deadline: 0,
                 term_signal: 0,
+                stop_signal: 0,
+                stop_event: false,
+                continue_event: false,
                 signal_restore_mask: 0,
                 signal_restore_active: false,
             };
@@ -1329,6 +1345,46 @@ pub fn set_state(pid: u32, state: State) {
     }
 }
 
+/// Будит процесс, ожидающий в блокирующем вызове.
+pub fn wake_pid(pid: u32) {
+    unsafe {
+        if let Some(index) = find(pid) {
+            let entry = slot(index);
+
+            if (*entry).state == State::Blocked {
+                (*entry).state = State::Ready;
+            }
+        }
+    }
+}
+
+/// Переводит текущий процесс в остановленное состояние и ждёт `SIGCONT`
+/// или `SIGKILL`, отдавая процессор другим готовым процессам.
+pub fn stop_current(signal: u32) {
+    let pid = current_pid();
+    let parent;
+
+    unsafe {
+        let Some(index) = find(pid) else {
+            return;
+        };
+
+        let entry = slot(index);
+        (*entry).state = State::Stopped;
+        (*entry).stop_signal = signal;
+        (*entry).stop_event = true;
+        (*entry).continue_event = false;
+        parent = (*entry).parent;
+    }
+
+    wake_pid(parent);
+    crate::signals::notify_child_stop(parent);
+
+    while state_of(pid) == State::Stopped {
+        schedule();
+    }
+}
+
 fn finish_process(code: i32, term_signal: u32) {
     let pid = current_pid();
     crate::sysfile::close_process(pid);
@@ -1340,6 +1396,9 @@ fn finish_process(code: i32, term_signal: u32) {
             (*entry).exit_code = code;
             (*entry).term_signal = term_signal;
             (*entry).alarm_deadline = 0;
+            (*entry).stop_signal = 0;
+            (*entry).stop_event = false;
+            (*entry).continue_event = false;
 
             let parent = (*entry).parent;
 
@@ -1558,8 +1617,63 @@ pub fn finish_current() -> ! {
     idle()
 }
 
-/// `wait4`/`waitpid`: забирает зомби-ребёнка, при необходимости блокируясь.
-pub fn wait_child(target: i32, status: u32) -> i32 {
+/// Опции `wait4` (Linux i386).
+pub const WNOHANG: u32 = 1;
+pub const WUNTRACED: u32 = 2;
+pub const WCONTINUED: u32 = 8;
+
+/// Забирает ожидающее событие остановки или продолжения ребёнка.
+fn reap_child_event(
+    parent: u32,
+    target: i32,
+    options: u32,
+    status: u32,
+) -> Result<Option<i32>, i32> {
+    unsafe {
+        for index in 0..MAX_PROCESSES {
+            let entry = slot(index);
+
+            if (*entry).state == State::Free
+                || (*entry).state == State::Zombie
+                || (*entry).parent != parent
+            {
+                continue;
+            }
+
+            if target != ANY_PID && (*entry).pid != target as u32 {
+                continue;
+            }
+
+            let pid = (*entry).pid;
+            let mut wait_status = None;
+
+            if options & WUNTRACED != 0
+                && (*entry).state == State::Stopped
+                && (*entry).stop_event
+            {
+                (*entry).stop_event = false;
+                wait_status = Some(((*entry).stop_signal << 8) | 0x7f);
+            } else if options & WCONTINUED != 0 && (*entry).continue_event {
+                (*entry).continue_event = false;
+                wait_status = Some(0xffff);
+            }
+
+            if let Some(value) = wait_status {
+                if status != 0 && !crate::usercopy::write_u32(status, value) {
+                    return Err(-errno::EFAULT);
+                }
+
+                return Ok(Some(pid as i32));
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+/// `wait4`/`waitpid`: забирает зомби-ребёнка, событие остановки/продолжения
+/// или блокируется до следующего события.
+pub fn wait_child(target: i32, status: u32, options: u32) -> i32 {
     let parent = current_pid();
 
     loop {
@@ -1577,8 +1691,18 @@ pub fn wait_child(target: i32, status: u32) -> i32 {
             return pid as i32;
         }
 
+        match reap_child_event(parent, target, options, status) {
+            Ok(Some(pid)) => return pid,
+            Ok(None) => {}
+            Err(error) => return error,
+        }
+
         if !has_children(parent, target) {
             return -errno::ECHILD;
+        }
+
+        if options & WNOHANG != 0 {
+            return 0;
         }
 
         if crate::signals::interrupted() {

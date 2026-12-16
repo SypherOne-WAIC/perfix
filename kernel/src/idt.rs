@@ -624,6 +624,7 @@ pub extern "C" fn syscall_handler(frame: *mut u32) {
             registers[7] = crate::process::wait_child(
                 registers[4] as i32,
                 registers[6],
+                registers[5],
             ) as u32;
         }
         // sched_yield

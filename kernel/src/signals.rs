@@ -36,6 +36,9 @@ pub const SIGTERM: u32 = 15;
 pub const SIGCHLD: u32 = 17;
 pub const SIGCONT: u32 = 18;
 pub const SIGSTOP: u32 = 19;
+pub const SIGTSTP: u32 = 20;
+pub const SIGTTIN: u32 = 21;
+pub const SIGTTOU: u32 = 22;
 
 pub const SIG_DFL: u32 = 0;
 pub const SIG_IGN: u32 = 1;
@@ -134,6 +137,17 @@ fn default_ignores(signal: u32) -> bool {
     )
 }
 
+fn default_is_stop(signal: u32) -> bool {
+    matches!(signal, SIGSTOP | SIGTSTP | SIGTTIN | SIGTTOU)
+}
+
+fn stop_signal_bits() -> u32 {
+    signal_bit(SIGSTOP).unwrap_or(0)
+        | signal_bit(SIGTSTP).unwrap_or(0)
+        | signal_bit(SIGTTIN).unwrap_or(0)
+        | signal_bit(SIGTTOU).unwrap_or(0)
+}
+
 fn action_for(process: *mut process::Process, signal: u32) -> SignalAction {
     unsafe { (*process).signals.actions[signal as usize] }
 }
@@ -154,11 +168,63 @@ fn queue_signal(process: *mut process::Process, signal: u32) -> bool {
         return false;
     };
 
+    if signal == SIGCONT {
+        let (was_stopped, parent) = unsafe {
+            // SIGCONT снимает ожидающие сигналы остановки и продолжает
+            // остановленный процесс, даже если сам SIGCONT блокируется
+            // или игнорируется.
+            (*process).signals.pending &= !stop_signal_bits();
+            let was_stopped = (*process).state == process::State::Stopped;
+            let parent = (*process).parent;
+
+            if was_stopped {
+                (*process).state = process::State::Ready;
+                (*process).stop_signal = 0;
+                (*process).stop_event = false;
+                (*process).continue_event = true;
+            } else if (*process).state == process::State::Blocked {
+                (*process).state = process::State::Ready;
+            }
+
+            (was_stopped, parent)
+        };
+
+        if was_stopped {
+            process::wake_pid(parent);
+            notify_child_stop(parent);
+        }
+
+        if action_is_ignored(process, SIGCONT) {
+            return false;
+        }
+
+        unsafe {
+            (*process).signals.pending |= bit;
+        }
+
+        return true;
+    }
+
     if signal != SIGKILL && action_is_ignored(process, signal) {
         return false;
     }
 
     unsafe {
+        if signal == SIGKILL {
+            // Остановленный процесс не вернётся в user mode сам: будим
+            // его, чтобы он доставил SIGKILL и завершился.
+            if (*process).state == process::State::Stopped {
+                (*process).state = process::State::Ready;
+                (*process).stop_signal = 0;
+                (*process).stop_event = false;
+            } else if (*process).state == process::State::Blocked {
+                (*process).state = process::State::Ready;
+            }
+        } else if (*process).state == process::State::Blocked {
+            // Сигнал прерывает блокирующий wait4.
+            (*process).state = process::State::Ready;
+        }
+
         (*process).signals.pending |= bit;
     }
 
@@ -183,6 +249,27 @@ pub fn notify_child_exit(parent: u32) {
     }
 
     let _ = queue_signal_pid(parent, SIGCHLD);
+}
+
+/// Уведомляет родителя об остановке/продолжении ребёнка. При
+/// `SA_NOCLDSTOP` на `SIGCHLD` уведомление не отправляется.
+pub fn notify_child_stop(parent: u32) {
+    if parent == 0 || parent == process::KERNEL_PID {
+        return;
+    }
+
+    let Some(index) = process::index_of(parent) else {
+        return;
+    };
+    let Some(entry) = process::process_at(index) else {
+        return;
+    };
+
+    if action_for(entry, SIGCHLD).flags & SA_NOCLDSTOP != 0 {
+        return;
+    }
+
+    let _ = queue_signal(entry, SIGCHLD);
 }
 
 /// Сбрасывает обработчики, перехваченные процессом, при успешном `execve`.
@@ -812,6 +899,11 @@ fn deliver_pending(frame: *mut u32, process: *mut process::Process) {
         if action.handler == SIG_IGN
             || (action.handler == SIG_DFL && default_ignores(signal))
         {
+            continue;
+        }
+
+        if action.handler == SIG_DFL && default_is_stop(signal) {
+            process::stop_current(signal);
             continue;
         }
 
