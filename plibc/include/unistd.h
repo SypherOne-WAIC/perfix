@@ -62,6 +62,8 @@ ssize_t readlinkat(int dirfd, const char *path, char *buffer, size_t size);
 int faccessat(int dirfd, const char *path, int mode, int flags);
 int access(const char *path, int mode);
 int isatty(int fd);
+char *ttyname(int fd);
+int ttyname_r(int fd, char *buffer, size_t length);
 int getpid(void);
 pid_t getppid(void);
 pid_t getpgrp(void);
