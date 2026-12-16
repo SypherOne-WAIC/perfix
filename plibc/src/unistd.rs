@@ -71,6 +71,47 @@ pub unsafe extern "C" fn pipe(fds: *mut c_int) -> c_int {
     }
 }
 
+/// Сбрасывает данные и метаданные открытого файла на диск.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fsync(fd: c_int) -> c_int {
+    #[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+    {
+        let result = unsafe { syscall3(118, fd as usize, 0, 0) };
+        from_syscall(result) as c_int
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        let _ = fd;
+        fail(ENOSYS)
+    }
+}
+
+/// Сбрасывает данные открытого файла на диск.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fdatasync(fd: c_int) -> c_int {
+    #[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+    {
+        let result = unsafe { syscall3(148, fd as usize, 0, 0) };
+        from_syscall(result) as c_int
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        let _ = fd;
+        fail(ENOSYS)
+    }
+}
+
+/// Сбрасывает все изменённые файлы на диск.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sync() {
+    #[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+    {
+        let _ = unsafe { syscall3(36, 0, 0, 0) };
+    }
+}
+
 /// Дублирует дескриптор в минимальный свободный номер.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dup(fd: c_int) -> c_int {

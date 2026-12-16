@@ -690,7 +690,7 @@ pub fn close_on_exec(pid: u32) {
 pub fn close_on_exec(_pid: u32) {}
 
 /// Сбрасывает изменённый файл на диск.
-fn flush_file(file: &File) -> i32 {
+fn flush_file(file: &mut File) -> i32 {
     if !file.writable || !file.dirty {
         return 0;
     }
@@ -705,14 +705,79 @@ fn flush_file(file: &File) -> i32 {
         return -errno::EFBIG;
     }
 
+    let buffer = file.buffer;
+
+    if buffer.is_null() {
+        return -errno::EIO;
+    }
+
     let data = unsafe {
-        core::slice::from_raw_parts(file.buffer, length)
+        core::slice::from_raw_parts(buffer, length)
     };
 
     match fs::write_file(&location, data) {
-        Ok(()) => 0,
+        Ok(()) => {
+            file.dirty = false;
+            0
+        }
         Err(error) => transfer_errno(error),
     }
+}
+
+/// Общий путь `fsync`/`fdatasync`: сбрасывает буфер регулярного файла.
+fn sync_file(fd: u32) -> i32 {
+    let Some(description) = fd_description(fd) else {
+        return -errno::EBADF;
+    };
+
+    if description < 0 {
+        return -errno::EINVAL;
+    }
+
+    let file = slot(description as usize);
+
+    if !file.used {
+        return -errno::EBADF;
+    }
+
+    if file.pipe >= 0 || file.console || file.directory {
+        return -errno::EINVAL;
+    }
+
+    if !file.writable {
+        return -errno::EBADF;
+    }
+
+    flush_file(file)
+}
+
+/// `fsync(fd)` (номер Linux i386 118).
+pub fn fsync(fd: u32) -> i32 {
+    sync_file(fd)
+}
+
+/// `fdatasync(fd)` (номер Linux i386 148).
+///
+/// Модель файла хранит данные и метаданные в одном буфере, поэтому
+/// вызов совпадает с `fsync`.
+pub fn fdatasync(fd: u32) -> i32 {
+    sync_file(fd)
+}
+
+/// `sync()` (номер Linux i386 36).
+///
+/// Сбрасывает все изменённые открытые файлы; ошибки отдельных описаний
+/// не прерывают проход, как и в POSIX `sync`.
+pub fn sync() -> i32 {
+    for index in 0..MAX_OPEN_FILES {
+        let file = slot(index);
+
+        if file.used && file.writable && file.dirty {
+            let _ = flush_file(file);
+        }
+    }
+
+    0
 }
 
 /// Убирает одну ссылку на описание; последняя ссылка сбрасывает файл.
