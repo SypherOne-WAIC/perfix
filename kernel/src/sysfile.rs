@@ -1500,11 +1500,11 @@ fn stat64_buffer(meta: &fs::Metadata) -> [u8; STAT64_SIZE] {
     put_u32(&mut output, 52, 4096);
     put_u64(&mut output, 56, meta.blocks);
     put_u32(&mut output, 64, meta.atime);
-    put_u32(&mut output, 68, 0);
+    put_u32(&mut output, 68, meta.atime_nsec);
     put_u32(&mut output, 72, meta.mtime);
-    put_u32(&mut output, 76, 0);
+    put_u32(&mut output, 76, meta.mtime_nsec);
     put_u32(&mut output, 80, meta.ctime);
-    put_u32(&mut output, 84, 0);
+    put_u32(&mut output, 84, meta.ctime_nsec);
     put_u64(&mut output, 88, meta.ino);
     output
 }
@@ -1528,11 +1528,11 @@ fn stat32_buffer(meta: &fs::Metadata) -> [u8; STAT32_SIZE] {
     put_u32(&mut output, 24, 4096);
     put_u32(&mut output, 28, meta.blocks as u32);
     put_u32(&mut output, 32, meta.atime);
-    put_u32(&mut output, 36, 0);
+    put_u32(&mut output, 36, meta.atime_nsec);
     put_u32(&mut output, 40, meta.mtime);
-    put_u32(&mut output, 44, 0);
+    put_u32(&mut output, 44, meta.mtime_nsec);
     put_u32(&mut output, 48, meta.ctime);
-    put_u32(&mut output, 52, 0);
+    put_u32(&mut output, 52, meta.ctime_nsec);
     output
 }
 
@@ -1794,10 +1794,12 @@ fn statx_buffer(meta: &fs::Metadata) -> [u8; STATX_SIZE] {
     put_u64(&mut output, 0x28, meta.size);
     put_u64(&mut output, 0x30, meta.blocks);
 
-    // Времена в ext4 пока хранятся с точностью до секунды.
     put_u64(&mut output, 0x40, meta.atime as u64);
+    put_u32(&mut output, 0x48, meta.atime_nsec);
     put_u64(&mut output, 0x60, meta.ctime as u64);
+    put_u32(&mut output, 0x68, meta.ctime_nsec);
     put_u64(&mut output, 0x70, meta.mtime as u64);
+    put_u32(&mut output, 0x78, meta.mtime_nsec);
 
     let (dev_major, dev_minor) = linux_dev_decode(meta.dev);
     put_u32(&mut output, 0x88, dev_major);
@@ -1933,8 +1935,11 @@ fn fd_metadata(fd: u32) -> Result<fs::Metadata, i32> {
             size: 0,
             blocks: 0,
             atime: 0,
+            atime_nsec: 0,
             mtime: 0,
+            mtime_nsec: 0,
             ctime: 0,
+            ctime_nsec: 0,
         });
     }
 
@@ -1955,8 +1960,11 @@ fn fd_metadata(fd: u32) -> Result<fs::Metadata, i32> {
             size: unsafe { PIPE_LEN[file.pipe as usize] as u64 },
             blocks: 0,
             atime: 0,
+            atime_nsec: 0,
             mtime: 0,
+            mtime_nsec: 0,
             ctime: 0,
+            ctime_nsec: 0,
         });
     }
 
@@ -2581,7 +2589,7 @@ const UTIME_OMIT: u32 = 1_073_741_822;
 enum TimeValue {
     Omit,
     Now,
-    Set(u32),
+    Set(fs::FileTime),
 }
 
 fn read_u32_le(buffer: &[u8], offset: usize) -> u32 {
@@ -2607,7 +2615,10 @@ fn parse_one_timespec(raw: &[u8]) -> Result<TimeValue, i32> {
         return Err(errno::EINVAL);
     }
 
-    Ok(TimeValue::Set(seconds as u32))
+    Ok(TimeValue::Set(fs::FileTime::new(
+        seconds as u32,
+        nanoseconds,
+    )))
 }
 
 fn parse_timespec_pair(pointer: u32) -> Result<(TimeValue, TimeValue), i32> {
@@ -2639,7 +2650,10 @@ fn parse_timeval_pair(pointer: u32) -> Result<(TimeValue, TimeValue), i32> {
         if seconds < 0 || microseconds >= 1_000_000 {
             return Err(errno::EINVAL);
         }
-        Ok(TimeValue::Set(seconds as u32))
+        Ok(TimeValue::Set(fs::FileTime::new(
+            seconds as u32,
+            microseconds * 1000,
+        )))
     };
 
     Ok((parse(0)?, parse(8)?))
@@ -2660,7 +2674,7 @@ fn parse_utimbuf(pointer: u32) -> Result<(TimeValue, TimeValue), i32> {
         if seconds < 0 {
             return Err(errno::EINVAL);
         }
-        Ok(TimeValue::Set(seconds as u32))
+        Ok(TimeValue::Set(fs::FileTime::new(seconds as u32, 0)))
     };
 
     Ok((parse(0)?, parse(4)?))
@@ -2714,7 +2728,7 @@ fn apply_times(
         return -errno::EPERM;
     }
 
-    let now = crate::rtc::unix_now();
+    let now = fs::FileTime::new(crate::rtc::unix_now(), 0);
     let resolved_atime = match atime {
         TimeValue::Omit => None,
         TimeValue::Now => Some(now),

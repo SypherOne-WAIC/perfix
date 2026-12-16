@@ -20,6 +20,8 @@
 //!
 use core::convert::TryInto;
 
+use crate::fs::FileTime;
+
 pub const SECTOR_SIZE: usize = 512;
 pub const SUPERBLOCK_OFFSET: u64 = 1024;
 pub const EXT4_MAGIC: u16 = 0xEF53;
@@ -114,6 +116,9 @@ const INODE_BLOCKS_HIGH: usize = 0x74;
 const INODE_CHECKSUM_LO: usize = 0x7C;
 const INODE_EXTRA_ISIZE: usize = 0x80;
 const INODE_CHECKSUM_HI: usize = 0x82;
+const INODE_CTIME_EXTRA: usize = 0x84;
+const INODE_MTIME_EXTRA: usize = 0x88;
+const INODE_ATIME_EXTRA: usize = 0x8C;
 
 // Смещения полей group descriptor.
 const GD_BLOCK_BITMAP: usize = 0x00;
@@ -222,8 +227,11 @@ pub struct InodeInfo {
     pub flags: u32,
     pub is_directory: bool,
     pub atime: u32,
+    pub atime_nsec: u32,
     pub mtime: u32,
+    pub mtime_nsec: u32,
     pub ctime: u32,
+    pub ctime_nsec: u32,
     pub first_extent_block: u64,
     pub first_extent_logical: u32,
     pub first_extent_length: u32,
@@ -845,6 +853,41 @@ if end_offset > partition_bytes {
 
     fn write_u32(data: &mut [u8], offset: usize, value: u32) {
         data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn inode_has_extra_field(inode: &[u8], offset: usize, size: usize) -> bool {
+        if inode.len() <= INODE_EXTRA_ISIZE + 1 {
+            return false;
+        }
+        let Ok(extra_isize) = Self::read_u16(inode, INODE_EXTRA_ISIZE) else {
+            return false;
+        };
+        let Some(field_end) = offset.checked_add(size) else {
+            return false;
+        };
+        offset >= 128
+            && field_end <= 128usize.saturating_add(extra_isize as usize)
+            && field_end <= inode.len()
+    }
+
+    /// Записывает секунды времени inode и, если inode поддерживает
+    /// расширенные поля, наносекунды в формате ext4 (`nsec << 2 | epoch`).
+    fn write_inode_time(
+        inode: &mut [u8],
+        time_offset: usize,
+        extra_offset: usize,
+        seconds: u32,
+        nanoseconds: u32,
+    ) {
+        Self::write_u32(inode, time_offset, seconds);
+        if Self::inode_has_extra_field(inode, extra_offset, 4) {
+            let nsec = if nanoseconds < 1_000_000_000 {
+                nanoseconds
+            } else {
+                0
+            };
+            Self::write_u32(inode, extra_offset, nsec << 2);
+        }
     }
 
     fn descriptor_table_block(&self) -> u64 {
@@ -1763,6 +1806,16 @@ pub fn read_inode(&self, inode_number: u32) -> Result<InodeInfo, Ext4Error> {
     let atime = Self::read_u32(inode, INODE_ATIME)?;
     let mtime = Self::read_u32(inode, INODE_MTIME)?;
     let ctime = Self::read_u32(inode, INODE_CTIME)?;
+    let read_nsec = |offset: usize| -> Result<u32, Ext4Error> {
+        if !Self::inode_has_extra_field(inode, offset, 4) {
+            return Ok(0);
+        }
+        let nsec = Self::read_u32(inode, offset)? >> 2;
+        Ok(if nsec < 1_000_000_000 { nsec } else { 0 })
+    };
+    let atime_nsec = read_nsec(INODE_ATIME_EXTRA)?;
+    let mtime_nsec = read_nsec(INODE_MTIME_EXTRA)?;
+    let ctime_nsec = read_nsec(INODE_CTIME_EXTRA)?;
     let size_lo = Self::read_u32(inode, INODE_SIZE_LO)? as u64;
     let flags = Self::read_u32(inode, INODE_FLAGS)?;
 
@@ -1813,8 +1866,11 @@ pub fn read_inode(&self, inode_number: u32) -> Result<InodeInfo, Ext4Error> {
         flags,
         is_directory: mode & 0xF000 == 0x4000,
         atime,
+        atime_nsec,
         mtime,
+        mtime_nsec,
         ctime,
+        ctime_nsec,
         first_extent_block,
         first_extent_logical,
         first_extent_length,
@@ -2760,9 +2816,27 @@ fn set_inode_blocks(
 }
 
 fn touch_inode_times(&self, inode: &mut [u8]) {
-    Self::write_u32(inode, INODE_ATIME, DEFAULT_EXT4_TIME);
-    Self::write_u32(inode, INODE_CTIME, DEFAULT_EXT4_TIME);
-    Self::write_u32(inode, INODE_MTIME, DEFAULT_EXT4_TIME);
+    Self::write_inode_time(
+        inode,
+        INODE_ATIME,
+        INODE_ATIME_EXTRA,
+        DEFAULT_EXT4_TIME,
+        0,
+    );
+    Self::write_inode_time(
+        inode,
+        INODE_CTIME,
+        INODE_CTIME_EXTRA,
+        DEFAULT_EXT4_TIME,
+        0,
+    );
+    Self::write_inode_time(
+        inode,
+        INODE_MTIME,
+        INODE_MTIME_EXTRA,
+        DEFAULT_EXT4_TIME,
+        0,
+    );
 }
 
 pub fn read_file(
@@ -4198,8 +4272,20 @@ pub fn truncate_file_path(
 
     if old_size == size {
         let mut inode = old_inode;
-        Self::write_u32(&mut inode, INODE_CTIME, DEFAULT_EXT4_TIME);
-        Self::write_u32(&mut inode, INODE_MTIME, DEFAULT_EXT4_TIME);
+        Self::write_inode_time(
+            &mut inode,
+            INODE_CTIME,
+            INODE_CTIME_EXTRA,
+            DEFAULT_EXT4_TIME,
+            0,
+        );
+        Self::write_inode_time(
+            &mut inode,
+            INODE_MTIME,
+            INODE_MTIME_EXTRA,
+            DEFAULT_EXT4_TIME,
+            0,
+        );
         self.write_inode_raw(inode_number, &mut inode)?;
         return Ok(());
     }
@@ -4270,8 +4356,20 @@ pub fn truncate_file_path(
             &mut new_inode,
             (kept_data + metadata) * self.inode_blocks_sectors(),
         )?;
-        Self::write_u32(&mut new_inode, INODE_CTIME, DEFAULT_EXT4_TIME);
-        Self::write_u32(&mut new_inode, INODE_MTIME, DEFAULT_EXT4_TIME);
+        Self::write_inode_time(
+            &mut new_inode,
+            INODE_CTIME,
+            INODE_CTIME_EXTRA,
+            DEFAULT_EXT4_TIME,
+            0,
+        );
+        Self::write_inode_time(
+            &mut new_inode,
+            INODE_MTIME,
+            INODE_MTIME_EXTRA,
+            DEFAULT_EXT4_TIME,
+            0,
+        );
         self.write_inode_raw(inode_number, &mut new_inode)?;
 
         for (slot, level) in [(12usize, 1usize), (13, 2), (14, 3)] {
@@ -4383,8 +4481,20 @@ pub fn truncate_file_path(
         &mut inode,
         (data_blocks + tree_blocks as u64) * self.inode_blocks_sectors(),
     )?;
-    Self::write_u32(&mut inode, INODE_CTIME, DEFAULT_EXT4_TIME);
-    Self::write_u32(&mut inode, INODE_MTIME, DEFAULT_EXT4_TIME);
+    Self::write_inode_time(
+        &mut inode,
+        INODE_CTIME,
+        INODE_CTIME_EXTRA,
+        DEFAULT_EXT4_TIME,
+        0,
+    );
+    Self::write_inode_time(
+        &mut inode,
+        INODE_MTIME,
+        INODE_MTIME_EXTRA,
+        DEFAULT_EXT4_TIME,
+        0,
+    );
 
     let mut new_indexes = [0u64; MAX_INDEX_NODES];
     let mut new_index_count = 0usize;
@@ -4495,7 +4605,13 @@ fn change_inode_links(
     };
 
     Self::write_u16(&mut inode, INODE_LINKS, updated);
-    Self::write_u32(&mut inode, INODE_CTIME, DEFAULT_EXT4_TIME);
+    Self::write_inode_time(
+        &mut inode,
+        INODE_CTIME,
+        INODE_CTIME_EXTRA,
+        DEFAULT_EXT4_TIME,
+        0,
+    );
     self.write_inode_raw(inode_number, &mut inode)
 }
 
@@ -4723,7 +4839,13 @@ pub fn link_path(
     }
 
     Self::write_u16(&mut raw, INODE_LINKS, links + 1);
-    Self::write_u32(&mut raw, INODE_CTIME, DEFAULT_EXT4_TIME);
+    Self::write_inode_time(
+        &mut raw,
+        INODE_CTIME,
+        INODE_CTIME_EXTRA,
+        DEFAULT_EXT4_TIME,
+        0,
+    );
     self.write_inode_raw(existing, &mut raw)?;
 
     if let Err(error) =
@@ -4982,7 +5104,13 @@ pub fn remove_file_path(&self, path: &[u8]) -> Result<(), Ext4Error> {
     let links = Self::read_u16(&raw, INODE_LINKS)?;
     if links > 1 {
         Self::write_u16(&mut raw, INODE_LINKS, links - 1);
-        Self::write_u32(&mut raw, INODE_CTIME, DEFAULT_EXT4_TIME);
+        Self::write_inode_time(
+            &mut raw,
+            INODE_CTIME,
+            INODE_CTIME_EXTRA,
+            DEFAULT_EXT4_TIME,
+            0,
+        );
         self.write_inode_raw(inode_number, &mut raw)?;
         return Ok(());
     }
@@ -5156,7 +5284,13 @@ pub fn set_mode_path(&self, path: &[u8], mode: u16) -> Result<(), Ext4Error> {
         INODE_MODE,
         (old & 0xF000) | (mode & 0x0FFF),
     );
-    Self::write_u32(&mut inode, INODE_CTIME, DEFAULT_EXT4_TIME);
+    Self::write_inode_time(
+        &mut inode,
+        INODE_CTIME,
+        INODE_CTIME_EXTRA,
+        DEFAULT_EXT4_TIME,
+        0,
+    );
 
     self.write_inode_raw(inode_number, &mut inode)
 }
@@ -5189,7 +5323,13 @@ pub fn set_owner_path(
         INODE_MODE,
         (old & 0xF000) | (old & 0x0FFF & !0o6000),
     );
-    Self::write_u32(&mut inode, INODE_CTIME, DEFAULT_EXT4_TIME);
+    Self::write_inode_time(
+        &mut inode,
+        INODE_CTIME,
+        INODE_CTIME_EXTRA,
+        DEFAULT_EXT4_TIME,
+        0,
+    );
 
     self.write_inode_raw(inode_number, &mut inode)
 }
@@ -5202,9 +5342,9 @@ pub fn set_owner_path(
 pub fn set_times_path(
     &self,
     path: &[u8],
-    atime: Option<u32>,
-    mtime: Option<u32>,
-    ctime: u32,
+    atime: Option<FileTime>,
+    mtime: Option<FileTime>,
+    ctime: FileTime,
 ) -> Result<(), Ext4Error> {
     self.ensure_writable()?;
 
@@ -5216,12 +5356,30 @@ pub fn set_times_path(
     self.read_inode_raw(inode_number, &mut inode)?;
 
     if let Some(value) = atime {
-        Self::write_u32(&mut inode, INODE_ATIME, value);
+        Self::write_inode_time(
+            &mut inode,
+            INODE_ATIME,
+            INODE_ATIME_EXTRA,
+            value.seconds,
+            value.nanoseconds,
+        );
     }
     if let Some(value) = mtime {
-        Self::write_u32(&mut inode, INODE_MTIME, value);
+        Self::write_inode_time(
+            &mut inode,
+            INODE_MTIME,
+            INODE_MTIME_EXTRA,
+            value.seconds,
+            value.nanoseconds,
+        );
     }
-    Self::write_u32(&mut inode, INODE_CTIME, ctime);
+    Self::write_inode_time(
+        &mut inode,
+        INODE_CTIME,
+        INODE_CTIME_EXTRA,
+        ctime.seconds,
+        ctime.nanoseconds,
+    );
 
     self.write_inode_raw(inode_number, &mut inode)
 }
