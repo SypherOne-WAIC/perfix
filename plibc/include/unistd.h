@@ -78,8 +78,11 @@ pid_t getpgid(pid_t pid);
 pid_t setsid(void);
 pid_t getsid(pid_t pid);
 int setpgrp(void);
+#ifndef PLIBC_UID_T_DEFINED
+#define PLIBC_UID_T_DEFINED
 typedef unsigned int uid_t;
 typedef unsigned int gid_t;
+#endif
 uid_t getuid(void);
 uid_t geteuid(void);
 gid_t getgid(void);
@@ -99,6 +102,7 @@ int setgroups(size_t size, const gid_t *list);
 int fchownat(int dirfd, const char *path, uid_t owner, gid_t group, int flags);
 int lchown(const char *path, uid_t owner, gid_t group);
 char *ctermid(char *buffer);
+char *getlogin(void);
 
 /* Имена для sysconf(). Номера совпадают с Linux/glibc. */
 #define _SC_ARG_MAX 0

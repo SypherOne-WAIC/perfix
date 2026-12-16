@@ -12,8 +12,11 @@ extern "C" {
 #endif
 
 typedef unsigned int mode_t;
+#ifndef PLIBC_UID_T_DEFINED
+#define PLIBC_UID_T_DEFINED
 typedef unsigned int uid_t;
 typedef unsigned int gid_t;
+#endif
 typedef long off_t;
 
 struct stat {

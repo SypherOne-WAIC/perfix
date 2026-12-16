@@ -806,6 +806,20 @@ pub fn install_with_format(
         .write_file_path(b"/etc/users", &accounts[..accounts_len])
         .map_err(|_| InstallError::AccountsWriteFailed)?;
 
+    let mut passwd = [0u8; 256];
+    let passwd_len = crate::auth::build_passwd(username, &mut passwd)
+        .ok_or(InstallError::InvalidCredentials)?;
+    filesystem
+        .write_file_path(b"/etc/passwd", &passwd[..passwd_len])
+        .map_err(|_| InstallError::AccountsWriteFailed)?;
+
+    let mut group = [0u8; 128];
+    let group_len = crate::auth::build_group(username, &mut group)
+        .ok_or(InstallError::InvalidCredentials)?;
+    filesystem
+        .write_file_path(b"/etc/group", &group[..group_len])
+        .map_err(|_| InstallError::AccountsWriteFailed)?;
+
     // Часовой пояс, выбранный при установке. Ядро читает его при
     // следующей загрузке, поэтому часы сразу показывают местное время.
     let mut timezone = [0u8; 16];
