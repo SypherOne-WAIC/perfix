@@ -67,13 +67,18 @@ bash tools/build-plibc-csrc.sh
   `atoi`, `atol`, `strtol`, `strtoul`, `strtoll`, `strtoull`, `strtod`,
   `getenv`, `qsort`, `bsearch`.
 - `unistd.h`: `read`, `write`, `close`, `lseek`, `getcwd`, `unlink`,
-  `isatty`, `usleep`, `getpid`, `getppid`, `getpgrp`, `setpgid`,
-  `getpgid`, `setsid`, `getsid`, `setpgrp`.
+  `isatty`, `sleep`, `usleep`, `alarm`, `pause`, `getpid`, `getppid`,
+  `getpgrp`, `setpgid`, `getpgid`, `setsid`, `getsid`, `setpgrp`.
+- `signal.h`: сигналы `SIG*`, `SA_*`, `struct sigaction`, `sigset_t`,
+  `signal`, `raise`, `kill`, `sigaction`, `sigprocmask`, `sigpending`,
+  `sigemptyset`, `sigfillset`, `sigaddset`, `sigdelset`, `sigismember`,
+  `sigsuspend`.
+- `time.h`: `time`, `clock`, `nanosleep`, `localtime`/`gmtime`/`mktime`
+  и `strftime`.
 - `fcntl.h`: `open` и флаги `O_*`.
 - `errno.h`: глобальная переменная `errno` и базовые коды ошибок.
-- `ctype.h`, `time.h`, `signal.h`, `setjmp.h`, `sys/stat.h`,
-  `sys/mman.h`, `sys/time.h`: минимальные реализации (часть заглушек,
-  достаточных для TCC и типовых программ).
+- `ctype.h`, `setjmp.h`, `sys/stat.h`, `sys/mman.h`, `sys/time.h`:
+  минимальные реализации, достаточные для TCC и типовых программ.
 - `math.h`: `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `exp`,
   `exp2`, `expm1`, `log`, `log2`, `log10`, `log1p`, `pow`, `sqrt`, `fabs`,
   `floor`, `ceil`, `trunc`, `round`, `rint`, `fmod`, `frexp`, `ldexp`,

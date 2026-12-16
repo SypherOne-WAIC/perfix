@@ -157,6 +157,19 @@ pub fn exit_program(code: u32) -> ! {
     unsafe { elf_restore_kernel() }
 }
 
+/// Завершает программу по сигналу с действием по умолчанию.
+pub fn terminate_program(signal: i32) -> ! {
+    crate::drivers::audio::stream_stop();
+    crate::process::exit_current_signal(signal);
+
+    if crate::process::current_style() == crate::process::Style::Scheduled {
+        release_scheduled_space();
+        crate::process::finish_current();
+    }
+
+    unsafe { elf_restore_kernel() }
+}
+
 /// Выводит буфер программы в консоль (в pterm — в виртуальный экран).
 pub fn write_output(pointer: u32, length: u32) -> i32 {
     if pointer == 0 || length == 0 {
@@ -654,8 +667,10 @@ fn load_program(
     crate::process::set_entry(pid, image.entry, image.user_stack);
     crate::process::set_heap_state(pid, HEAP_VADDR, HEAP_VADDR + PAGE_SIZE);
     // Загрузка нового образа эквивалентна успешному execve: родитель
-    // больше не может менять группу процессов этого ребёнка.
+    // больше не может менять группу процессов этого ребёнка, а
+    // перехваченные сигналы сбрасываются в обработку по умолчанию.
     crate::process::mark_executed(pid);
+    crate::signals::reset_on_exec(pid);
 
     // Верхнеуровневый запуск из оболочки начинает с чистой таблицей
     // дескрипторов; `spawn` из программы наследует файлы родителя.
@@ -1066,6 +1081,7 @@ pub fn execve_user(path: &[u8], argv_pointer: u32, envp_pointer: u32) -> i32 {
         metadata.gid,
     );
     crate::process::mark_current_executed();
+    crate::signals::reset_current_on_exec();
 
     // Успешный execve закрывает дескрипторы, помеченные FD_CLOEXEC.
     crate::sysfile::close_on_exec(pid);

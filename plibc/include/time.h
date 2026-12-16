@@ -34,6 +34,7 @@ struct timespec {
 
 time_t time(time_t *result);
 clock_t clock(void);
+int nanosleep(const struct timespec *request, struct timespec *remaining);
 double difftime(time_t later, time_t earlier);
 struct tm *localtime(const time_t *value);
 struct tm *gmtime(const time_t *value);

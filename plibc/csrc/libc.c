@@ -2427,6 +2427,40 @@ int execvp(const char *path, char *const argv[])
     return -1;
 }
 
+#ifdef __i386__
+unsigned int sleep(unsigned int seconds)
+{
+    struct timespec request;
+    struct timespec remaining;
+
+    request.tv_sec = (time_t)seconds;
+    request.tv_nsec = 0;
+
+    if (nanosleep(&request, &remaining) == 0) {
+        return 0;
+    }
+
+    if (errno == EINTR) {
+        return (unsigned int)remaining.tv_sec + (remaining.tv_nsec > 0);
+    }
+
+    return seconds;
+}
+
+int usleep(unsigned int microseconds)
+{
+    struct timespec request;
+
+    request.tv_sec = (time_t)(microseconds / 1000000U);
+    request.tv_nsec = (long)(microseconds % 1000000U) * 1000L;
+
+    if (nanosleep(&request, NULL) == 0) {
+        return 0;
+    }
+
+    return -1;
+}
+#else
 unsigned int sleep(unsigned int seconds)
 {
     (void)seconds;
@@ -2438,6 +2472,7 @@ int usleep(unsigned int microseconds)
     (void)microseconds;
     return 0;
 }
+#endif
 
 #ifndef __i386__
 int stat(const char *path, struct stat *buffer)
@@ -2656,6 +2691,7 @@ int mprotect(void *address, size_t length, int protection)
 #endif
 }
 
+#ifndef __i386__
 sighandler_t signal(int number, sighandler_t handler)
 {
     (void)number;
@@ -2667,6 +2703,117 @@ int raise(int number)
     (void)number;
     return 0;
 }
+
+int kill(pid_t pid, int signal)
+{
+    (void)pid;
+    (void)signal;
+    errno = ENOSYS;
+    return -1;
+}
+
+int sigaction(int number, const struct sigaction *action,
+              struct sigaction *old_action)
+{
+    (void)number;
+    (void)action;
+    (void)old_action;
+    errno = ENOSYS;
+    return -1;
+}
+
+int sigprocmask(int how, const sigset_t *set, sigset_t *old_set)
+{
+    (void)how;
+    (void)set;
+    (void)old_set;
+    errno = ENOSYS;
+    return -1;
+}
+
+int sigpending(sigset_t *set)
+{
+    (void)set;
+    errno = ENOSYS;
+    return -1;
+}
+
+int sigemptyset(sigset_t *set)
+{
+    if (set == NULL) {
+        errno = EINVAL;
+        return -1;
+    }
+    *set = 0;
+    return 0;
+}
+
+int sigfillset(sigset_t *set)
+{
+    if (set == NULL) {
+        errno = EINVAL;
+        return -1;
+    }
+    *set = ~(sigset_t)0;
+    return 0;
+}
+
+int sigaddset(sigset_t *set, int signal)
+{
+    if (set == NULL || signal < 1 || signal > 31) {
+        errno = EINVAL;
+        return -1;
+    }
+    *set |= (sigset_t)1UL << (unsigned int)(signal - 1);
+    return 0;
+}
+
+int sigdelset(sigset_t *set, int signal)
+{
+    if (set == NULL || signal < 1 || signal > 31) {
+        errno = EINVAL;
+        return -1;
+    }
+    *set &= ~((sigset_t)1UL << (unsigned int)(signal - 1));
+    return 0;
+}
+
+int sigismember(const sigset_t *set, int signal)
+{
+    if (set == NULL || signal < 1 || signal > 31) {
+        errno = EINVAL;
+        return -1;
+    }
+    return (*set & ((sigset_t)1UL << (unsigned int)(signal - 1))) != 0;
+}
+
+int sigsuspend(const sigset_t *set)
+{
+    (void)set;
+    errno = ENOSYS;
+    return -1;
+}
+
+unsigned int alarm(unsigned int seconds)
+{
+    (void)seconds;
+    return 0;
+}
+
+int pause(void)
+{
+    errno = ENOSYS;
+    return -1;
+}
+
+int nanosleep(const struct timespec *request, struct timespec *remaining)
+{
+    (void)request;
+    (void)remaining;
+    errno = ENOSYS;
+    return -1;
+}
+#endif
 
 void *dlopen(const char *filename, int flags)
 {
