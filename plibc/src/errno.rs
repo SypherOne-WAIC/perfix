@@ -5,9 +5,12 @@
 
 use core::ffi::c_int;
 
+pub const EPERM: c_int = 1;
 pub const ENOENT: c_int = 2;
+pub const ESRCH: c_int = 3;
 pub const EIO: c_int = 5;
 pub const EBADF: c_int = 9;
+pub const ECHILD: c_int = 10;
 pub const ENOMEM: c_int = 12;
 pub const EACCES: c_int = 13;
 pub const ENOTDIR: c_int = 20;

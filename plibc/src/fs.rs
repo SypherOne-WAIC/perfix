@@ -22,6 +22,20 @@ const SYS_MKDIR: u32 = 39;
 #[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
 const SYS_RMDIR: u32 = 40;
 #[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+const SYS_GETPID: u32 = 20;
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+const SYS_GETPPID: u32 = 64;
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+const SYS_GETPGRP: u32 = 65;
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+const SYS_SETSID: u32 = 66;
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+const SYS_SETPGID: u32 = 57;
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+const SYS_GETPGID: u32 = 132;
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+const SYS_GETSID: u32 = 147;
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
 const SYS_GETCWD: u32 = 183;
 #[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
 const SYS_STAT64: u32 = 195;
@@ -387,6 +401,75 @@ unsafe fn owner_call(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn umask(mask: u32) -> u32 {
     unsafe { syscall1(SYS_UMASK, mask as usize) as u32 }
+}
+
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn getpid() -> c_int {
+    unsafe { syscall1(SYS_GETPID, 0) as c_int }
+}
+
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn getppid() -> c_int {
+    unsafe { syscall1(SYS_GETPPID, 0) as c_int }
+}
+
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn getpgrp() -> c_int {
+    unsafe { syscall1(SYS_GETPGRP, 0) as c_int }
+}
+
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn getpgid(pid: c_int) -> c_int {
+    let result = unsafe { syscall1(SYS_GETPGID, pid as usize) };
+
+    if result < 0 {
+        return from_syscall(result) as c_int;
+    }
+
+    result as c_int
+}
+
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn getsid(pid: c_int) -> c_int {
+    let result = unsafe { syscall1(SYS_GETSID, pid as usize) };
+
+    if result < 0 {
+        return from_syscall(result) as c_int;
+    }
+
+    result as c_int
+}
+
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn setpgid(pid: c_int, pgid: c_int) -> c_int {
+    let result = unsafe {
+        syscall3(SYS_SETPGID, pid as usize, pgid as usize, 0)
+    };
+    unsafe { at_result_int(result) }
+}
+
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn setsid() -> c_int {
+    let result = unsafe { syscall1(SYS_SETSID, 0) };
+
+    if result < 0 {
+        return from_syscall(result) as c_int;
+    }
+
+    result as c_int
+}
+
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn setpgrp() -> c_int {
+    unsafe { setpgid(0, 0) }
 }
 
 #[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
