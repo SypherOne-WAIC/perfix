@@ -1263,6 +1263,80 @@ pub fn write_file(
     }
 }
 
+/// Меняет размер файла до `size` байт.
+///
+/// Для ext4 размер меняется непосредственно в inode без чтения файла в
+/// память; для exFAT файл перезаписывается (в пределах ограничения
+/// временного буфера).
+pub fn truncate_file(
+    location: &FileLocation,
+    size: u64,
+) -> Result<(), TransferError> {
+    match location.kind {
+        FsKind::Ext4 => {
+            let device = crate::fs::ext4::AtaDevice::new(location.device);
+            let filesystem = ext4_mount_write(&device, location)?;
+
+            match filesystem.truncate_file_path(location.path(), size) {
+                Ok(()) => Ok(()),
+                Err(crate::fs::ext4::Ext4Error::InvalidGeometry) => {
+                    Err(TransferError::IsDirectory)
+                }
+                Err(error) => Err(map_ext4_error(error)),
+            }
+        }
+        FsKind::Exfat => {
+            const EXFAT_TRUNCATE_LIMIT: u64 = 512 * 1024;
+            if size > EXFAT_TRUNCATE_LIMIT {
+                return Err(TransferError::TooLarge);
+            }
+
+            let old_size = file_size(location)?;
+            let mark = crate::arena::mark();
+            let result = (|| {
+                let size_usize = size as usize;
+                let buffer: &mut [u8] = if size_usize == 0 {
+                    &mut []
+                } else {
+                    match crate::arena::allocate(size_usize, 16) {
+                        Some(buffer) => buffer,
+                        None => return Err(TransferError::TooLarge),
+                    }
+                };
+
+                if size_usize > 0 {
+                    let read_len = core::cmp::min(old_size, size) as usize;
+                    if read_len > 0 {
+                        let got = read_file_at(
+                            location,
+                            0,
+                            &mut buffer[..read_len],
+                        )?;
+                        if got != read_len {
+                            return Err(TransferError::ReadFailed);
+                        }
+                    }
+                    buffer[read_len..].fill(0);
+                }
+
+                let device = exfat::AtaDevice::new(location.device);
+                let volume = exfat_mount(location)?;
+                exfat::fs::write_file(
+                    &device,
+                    &volume,
+                    location.path(),
+                    buffer,
+                    crate::rtc::timestamp(),
+                )
+                .map_err(map_exfat_error)
+            })();
+            crate::arena::release(mark);
+            result
+        }
+        FsKind::Other => Err(TransferError::Unsupported),
+    }
+}
+
 /// Удаляет файл (используется командой `mv`).
 pub fn remove_file(location: &FileLocation) -> Result<(), TransferError> {
     match location.kind {

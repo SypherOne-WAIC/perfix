@@ -2200,6 +2200,168 @@ pub fn fchown(fd: u32, owner: u32, group: u32) -> i32 {
     owner_change(&location, owner, group)
 }
 
+fn truncate_length_32(raw: u32) -> Result<u64, i32> {
+    let signed = raw as i32;
+    if signed < 0 {
+        return Err(errno::EINVAL);
+    }
+    let length = signed as u64;
+    if length > FILE_BUFFER_SIZE as u64 {
+        return Err(errno::EFBIG);
+    }
+    Ok(length)
+}
+
+fn truncate_length_64(low: u32, high: u32) -> Result<u64, i32> {
+    let length = ((high as u64) << 32) | low as u64;
+    if (length as i64) < 0 {
+        return Err(errno::EINVAL);
+    }
+    if length > FILE_BUFFER_SIZE as u64 {
+        return Err(errno::EFBIG);
+    }
+    Ok(length)
+}
+
+fn truncate_path_common(path_pointer: u32, length: u64) -> i32 {
+    let location = match resolve_user_path(path_pointer) {
+        Ok(location) => location,
+        Err(error) => return -error,
+    };
+
+    let credentials = current_credentials();
+    let location = match resolve_location(
+        location,
+        true,
+        credentials.euid,
+        credentials.egid,
+    ) {
+        Ok(location) => location,
+        Err(error) => return error,
+    };
+
+    if let Err(error) =
+        fs::check_traverse(&location, credentials.euid, credentials.egid)
+    {
+        return transfer_errno(error);
+    }
+
+    let metadata = match fs::metadata(&location) {
+        Ok(metadata) => metadata,
+        Err(error) => return transfer_errno(error),
+    };
+
+    if metadata.is_directory() {
+        return -errno::EISDIR;
+    }
+
+    if metadata.mode & 0o170000 != 0o100000 {
+        return -errno::EINVAL;
+    }
+
+    if !fs::mode_allows(
+        &metadata,
+        credentials.euid,
+        credentials.egid,
+        fs::MAY_WRITE,
+    ) {
+        return -errno::EACCES;
+    }
+
+    match fs::truncate_file(&location, length) {
+        Ok(()) => 0,
+        Err(error) => transfer_errno(error),
+    }
+}
+
+fn ftruncate_common(fd: u32, length: u64) -> i32 {
+    let Some(description) = fd_description(fd) else {
+        return -errno::EBADF;
+    };
+
+    if description < 0 {
+        return -errno::EINVAL;
+    }
+
+    let file = slot(description as usize);
+
+    if !file.used {
+        return -errno::EBADF;
+    }
+
+    if file.directory || file.pipe >= 0 {
+        return -errno::EINVAL;
+    }
+
+    if !file.writable {
+        return -errno::EBADF;
+    }
+
+    if file.buffer.is_null() {
+        return -errno::EINVAL;
+    }
+
+    let length = length as usize;
+
+    if length > file.capacity {
+        return -errno::EFBIG;
+    }
+
+    if length as u64 != file.length {
+        if length as u64 > file.length {
+            let start = file.length as usize;
+            unsafe {
+                core::ptr::write_bytes(
+                    file.buffer.add(start),
+                    0,
+                    length - start,
+                );
+            }
+        }
+
+        file.length = length as u64;
+        file.dirty = true;
+    }
+
+    0
+}
+
+/// `truncate(path, length)` (номер Linux i386 92).
+pub fn truncate(path_pointer: u32, length: u32) -> i32 {
+    let length = match truncate_length_32(length) {
+        Ok(length) => length,
+        Err(error) => return -error,
+    };
+    truncate_path_common(path_pointer, length)
+}
+
+/// `truncate64(path, length_low, length_high)` (номер Linux i386 193).
+pub fn truncate64(path_pointer: u32, low: u32, high: u32) -> i32 {
+    let length = match truncate_length_64(low, high) {
+        Ok(length) => length,
+        Err(error) => return -error,
+    };
+    truncate_path_common(path_pointer, length)
+}
+
+/// `ftruncate(fd, length)` (номер Linux i386 93).
+pub fn ftruncate(fd: u32, length: u32) -> i32 {
+    let length = match truncate_length_32(length) {
+        Ok(length) => length,
+        Err(error) => return -error,
+    };
+    ftruncate_common(fd, length)
+}
+
+/// `ftruncate64(fd, length_low, length_high)` (номер Linux i386 194).
+pub fn ftruncate64(fd: u32, low: u32, high: u32) -> i32 {
+    let length = match truncate_length_64(low, high) {
+        Ok(length) => length,
+        Err(error) => return -error,
+    };
+    ftruncate_common(fd, length)
+}
+
 /// `access(path, mode)` (номер Linux i386 33).
 pub fn access(path_pointer: u32, mode: u32) -> i32 {
     if mode & !7 != 0 {

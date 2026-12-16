@@ -2081,6 +2081,22 @@ int rename(const char *old_path, const char *new_path)
     return -1;
 }
 
+int truncate(const char *path, off_t length)
+{
+    (void)path;
+    (void)length;
+    errno = ENOSYS;
+    return -1;
+}
+
+int ftruncate(int fd, off_t length)
+{
+    (void)fd;
+    (void)length;
+    errno = ENOSYS;
+    return -1;
+}
+
 int renameat(int old_dirfd, const char *old_path, int new_dirfd,
              const char *new_path)
 {

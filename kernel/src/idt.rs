@@ -171,6 +171,32 @@ pub extern "C" fn syscall_handler(frame: *mut u32) {
                 registers[5],
             ) as u32;
         }
+        // truncate(path, length)
+        92 => {
+            registers[7] =
+                crate::sysfile::truncate(registers[4], registers[6]) as u32;
+        }
+        // ftruncate(fd, length)
+        93 => {
+            registers[7] =
+                crate::sysfile::ftruncate(registers[4], registers[6]) as u32;
+        }
+        // truncate64(path, length_low, length_high)
+        193 => {
+            registers[7] = crate::sysfile::truncate64(
+                registers[4],
+                registers[6],
+                registers[5],
+            ) as u32;
+        }
+        // ftruncate64(fd, length_low, length_high)
+        194 => {
+            registers[7] = crate::sysfile::ftruncate64(
+                registers[4],
+                registers[6],
+                registers[5],
+            ) as u32;
+        }
         // access(path, mode)
         33 => {
             registers[7] = crate::sysfile::access(registers[4], registers[6]) as u32;

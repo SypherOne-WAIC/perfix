@@ -42,6 +42,8 @@ ssize_t read(int fd, void *buffer, size_t count);
 ssize_t write(int fd, const void *buffer, size_t count);
 int close(int fd);
 off_t lseek(int fd, off_t offset, int whence);
+int truncate(const char *path, off_t length);
+int ftruncate(int fd, off_t length);
 void *sbrk(long increment);
 
 char *getcwd(char *buffer, size_t size);
@@ -52,6 +54,8 @@ int link(const char *old_path, const char *new_path);
 int linkat(int old_dirfd, const char *old_path, int new_dirfd,
            const char *new_path, int flags);
 int unlinkat(int dirfd, const char *path, int flags);
+int symlink(const char *target, const char *link_path);
+ssize_t readlink(const char *path, char *buffer, size_t size);
 int symlinkat(const char *target, int new_dirfd, const char *link_path);
 ssize_t readlinkat(int dirfd, const char *path, char *buffer, size_t size);
 int faccessat(int dirfd, const char *path, int mode);
