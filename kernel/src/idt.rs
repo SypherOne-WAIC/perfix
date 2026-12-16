@@ -620,6 +620,30 @@ pub extern "C" fn syscall_handler(frame: *mut u32) {
                 registers[5] as *mut u32,
             ) as u32;
         }
+        // getgroups / getgroups32
+        80 | 205 => {
+            registers[7] = crate::process::getgroups(
+                registers[4],
+                registers[6],
+            ) as u32;
+        }
+        // setgroups / setgroups32
+        81 | 206 => {
+            registers[7] = crate::process::setgroups(
+                registers[4],
+                registers[6],
+            ) as u32;
+        }
+        // setfsuid / setfsuid32: возвращает предыдущий fsuid.
+        138 | 215 => {
+            registers[7] =
+                crate::process::set_current_fsuid(registers[4]);
+        }
+        // setfsgid / setfsgid32: возвращает предыдущий fsgid.
+        139 | 216 => {
+            registers[7] =
+                crate::process::set_current_fsgid(registers[4]);
+        }
         // umask(mask)
         60 => {
             registers[7] = crate::process::set_current_umask(registers[4]);

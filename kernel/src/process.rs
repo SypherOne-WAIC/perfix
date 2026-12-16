@@ -29,6 +29,9 @@ pub const ANY_PID: i32 = -1;
 /// Максимальная длина текущего каталога процесса (с завершающим NUL).
 pub const CWD_MAX: usize = 512;
 
+/// Максимальное число дополнительных групп процесса.
+pub const MAX_GROUPS: usize = 32;
+
 #[derive(Clone, Copy, PartialEq)]
 pub enum State {
     Free,
@@ -75,6 +78,12 @@ pub struct Process {
     pub gid: u32,
     pub egid: u32,
     pub sgid: u32,
+    /// Идентификаторы, используемые при проверке прав на файлы.
+    pub fsuid: u32,
+    pub fsgid: u32,
+    /// Дополнительные группы процесса (без effective gid).
+    pub groups: [u32; MAX_GROUPS],
+    pub group_count: usize,
     /// Маска прав, снимаемых при создании файлов и каталогов.
     pub umask: u32,
 }
@@ -100,6 +109,10 @@ const EMPTY: Process = Process {
     gid: 0,
     egid: 0,
     sgid: 0,
+    fsuid: 0,
+    fsgid: 0,
+    groups: [0; MAX_GROUPS],
+    group_count: 0,
     umask: 0,
 };
 
@@ -163,6 +176,10 @@ pub fn init() {
             gid: 0,
             egid: 0,
             sgid: 0,
+            fsuid: 0,
+            fsgid: 0,
+            groups: [0; MAX_GROUPS],
+            group_count: 0,
             umask: 0,
         };
 
@@ -246,6 +263,17 @@ pub struct Credentials {
     pub gid: u32,
     pub egid: u32,
     pub sgid: u32,
+    pub fsuid: u32,
+    pub fsgid: u32,
+    pub groups: [u32; MAX_GROUPS],
+    pub group_count: usize,
+}
+
+impl Credentials {
+    /// Список дополнительных групп без хвостовых нулей.
+    pub fn group_list(&self) -> &[u32] {
+        &self.groups[..self.group_count]
+    }
 }
 
 /// Значение `-1` для аргументов `setreuid`/`setresuid` и их групп-аналогов:
@@ -262,6 +290,10 @@ fn credentials_of_index(index: usize) -> Credentials {
             gid: (*process).gid,
             egid: (*process).egid,
             sgid: (*process).sgid,
+            fsuid: (*process).fsuid,
+            fsgid: (*process).fsgid,
+            groups: (*process).groups,
+            group_count: (*process).group_count,
         }
     }
 }
@@ -277,6 +309,10 @@ pub fn current_credentials() -> Credentials {
                 gid: 0,
                 egid: 0,
                 sgid: 0,
+                fsuid: 0,
+                fsgid: 0,
+                groups: [0; MAX_GROUPS],
+                group_count: 0,
             },
         }
     }
@@ -319,9 +355,11 @@ pub fn set_current_uid(uid: u32) -> Result<(), i32> {
             (*process).uid = uid;
             (*process).euid = uid;
             (*process).suid = uid;
+            (*process).fsuid = uid;
             Ok(())
         } else if uid == (*process).uid || uid == (*process).suid {
             (*process).euid = uid;
+            (*process).fsuid = uid;
             Ok(())
         } else {
             Err(errno::EPERM)
@@ -341,9 +379,11 @@ pub fn set_current_gid(gid: u32) -> Result<(), i32> {
             (*process).gid = gid;
             (*process).egid = gid;
             (*process).sgid = gid;
+            (*process).fsgid = gid;
             Ok(())
         } else if gid == (*process).gid || gid == (*process).sgid {
             (*process).egid = gid;
+            (*process).fsgid = gid;
             Ok(())
         } else {
             Err(errno::EPERM)
@@ -391,6 +431,7 @@ pub fn set_current_reuid(ruid: u32, euid: u32) -> Result<(), i32> {
         (*process).uid = new_uid;
         (*process).euid = new_euid;
         (*process).suid = new_suid;
+        (*process).fsuid = new_euid;
         Ok(())
     }
 }
@@ -432,6 +473,7 @@ pub fn set_current_regid(rgid: u32, egid: u32) -> Result<(), i32> {
         (*process).gid = new_gid;
         (*process).egid = new_egid;
         (*process).sgid = new_sgid;
+        (*process).fsgid = new_egid;
         Ok(())
     }
 }
@@ -470,6 +512,7 @@ pub fn set_current_resuid(ruid: u32, euid: u32, suid: u32) -> Result<(), i32> {
         if suid != UID_UNCHANGED {
             (*process).suid = suid;
         }
+        (*process).fsuid = (*process).euid;
         Ok(())
     }
 }
@@ -506,6 +549,7 @@ pub fn set_current_resgid(rgid: u32, egid: u32, sgid: u32) -> Result<(), i32> {
         if sgid != UID_UNCHANGED {
             (*process).sgid = sgid;
         }
+        (*process).fsgid = (*process).egid;
         Ok(())
     }
 }
@@ -532,7 +576,134 @@ pub fn apply_exec_credentials(mode: u32, file_uid: u32, file_gid: u32) {
 
         (*process).suid = (*process).euid;
         (*process).sgid = (*process).egid;
+        (*process).fsuid = (*process).euid;
+        (*process).fsgid = (*process).egid;
     }
+}
+
+/// `setfsuid(uid)`: Linux-специфичный идентификатор для проверки прав
+/// на файлы. Возвращает предыдущее значение даже при отказе.
+pub fn set_current_fsuid(fsuid: u32) -> u32 {
+    unsafe {
+        let Some(index) = find(CURRENT) else {
+            return 0;
+        };
+        let process = slot(index);
+        let old = (*process).fsuid;
+
+        if (*process).euid == 0
+            || fsuid == (*process).uid
+            || fsuid == (*process).euid
+            || fsuid == (*process).suid
+            || fsuid == old
+        {
+            (*process).fsuid = fsuid;
+        }
+
+        old
+    }
+}
+
+/// `setfsgid(gid)`: аналог `setfsuid` для группы файлов.
+pub fn set_current_fsgid(fsgid: u32) -> u32 {
+    unsafe {
+        let Some(index) = find(CURRENT) else {
+            return 0;
+        };
+        let process = slot(index);
+        let old = (*process).fsgid;
+
+        if (*process).euid == 0
+            || fsgid == (*process).gid
+            || fsgid == (*process).egid
+            || fsgid == (*process).sgid
+            || fsgid == old
+        {
+            (*process).fsgid = fsgid;
+        }
+
+        old
+    }
+}
+
+/// `getgroups(size, list)` (номера Linux i386 80/205).
+pub fn getgroups(size: u32, list_pointer: u32) -> i32 {
+    let credentials = current_credentials();
+    let count = credentials.group_count;
+
+    if size == 0 {
+        return count as i32;
+    }
+
+    if (size as usize) < count {
+        return -errno::EINVAL;
+    }
+
+    if count > 0
+        && !crate::usercopy::access(list_pointer, count * 4, true)
+    {
+        return -errno::EFAULT;
+    }
+
+    for (index, group) in credentials.groups[..count].iter().enumerate() {
+        let Some(address) =
+            list_pointer.checked_add((index * 4) as u32)
+        else {
+            return -errno::EFAULT;
+        };
+
+        if !crate::usercopy::write_u32(address, *group) {
+            return -errno::EFAULT;
+        }
+    }
+
+    count as i32
+}
+
+/// `setgroups(size, list)` (номера Linux i386 81/206).
+pub fn setgroups(size: u32, list_pointer: u32) -> i32 {
+    let credentials = current_credentials();
+
+    if credentials.euid != 0 {
+        return -errno::EPERM;
+    }
+
+    if size as usize > MAX_GROUPS {
+        return -errno::EINVAL;
+    }
+
+    let count = size as usize;
+
+    if count > 0
+        && !crate::usercopy::access(list_pointer, count * 4, false)
+    {
+        return -errno::EFAULT;
+    }
+
+    let mut groups = [0u32; MAX_GROUPS];
+
+    for index in 0..count {
+        let Some(address) =
+            list_pointer.checked_add((index * 4) as u32)
+        else {
+            return -errno::EFAULT;
+        };
+        let Some(group) = crate::usercopy::read_u32(address) else {
+            return -errno::EFAULT;
+        };
+        groups[index] = group;
+    }
+
+    unsafe {
+        let Some(index) = find(CURRENT) else {
+            return -errno::EPERM;
+        };
+        let process = slot(index);
+        (*process).groups = groups;
+        (*process).group_count = count;
+    }
+
+    0
 }
 
 /// `seteuid(euid)` — это `setreuid(-1, euid)`.
@@ -647,6 +818,10 @@ pub fn create(parent: u32, style: Style) -> Option<u32> {
             let mut cwd = root_cwd();
             let mut cwd_len = 1;
             let mut credentials = (0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32);
+            let mut fsuid = 0u32;
+            let mut fsgid = 0u32;
+            let mut groups = [0u32; MAX_GROUPS];
+            let mut group_count = 0usize;
 
             if let Some(parent_index) = find(parent) {
                 let parent_process = slot(parent_index);
@@ -661,6 +836,10 @@ pub fn create(parent: u32, style: Style) -> Option<u32> {
                     (*parent_process).sgid,
                     (*parent_process).umask,
                 );
+                fsuid = (*parent_process).fsuid;
+                fsgid = (*parent_process).fsgid;
+                groups = (*parent_process).groups;
+                group_count = (*parent_process).group_count;
             }
 
             *entry = Process {
@@ -688,6 +867,10 @@ pub fn create(parent: u32, style: Style) -> Option<u32> {
                 gid: credentials.3,
                 egid: credentials.4,
                 sgid: credentials.5,
+                fsuid,
+                fsgid,
+                groups,
+                group_count,
                 umask: credentials.6,
             };
 

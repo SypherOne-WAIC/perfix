@@ -931,8 +931,9 @@ pub fn execve_user(path: &[u8], argv_pointer: u32, envp_pointer: u32) -> i32 {
     let location = match fs::resolve_path(
         &location,
         true,
-        credentials.euid,
-        credentials.egid,
+        credentials.fsuid,
+        credentials.fsgid,
+        credentials.group_list(),
     ) {
         Ok(location) => location,
         Err(fs::TransferError::PermissionDenied) => {
@@ -951,9 +952,12 @@ pub fn execve_user(path: &[u8], argv_pointer: u32, envp_pointer: u32) -> i32 {
         return -crate::errno::ENOENT;
     }
 
-    if let Err(error) =
-        fs::check_traverse(&location, credentials.euid, credentials.egid)
-    {
+    if let Err(error) = fs::check_traverse(
+        &location,
+        credentials.fsuid,
+        credentials.fsgid,
+        credentials.group_list(),
+    ) {
         return match error {
             fs::TransferError::PermissionDenied => -crate::errno::EACCES,
             fs::TransferError::NotFound => -crate::errno::ENOENT,
@@ -969,8 +973,9 @@ pub fn execve_user(path: &[u8], argv_pointer: u32, envp_pointer: u32) -> i32 {
 
     if !fs::mode_allows(
         &metadata,
-        credentials.euid,
-        credentials.egid,
+        credentials.fsuid,
+        credentials.fsgid,
+        credentials.group_list(),
         fs::MAY_EXEC,
     ) {
         return -crate::errno::EACCES;
@@ -1108,8 +1113,9 @@ pub fn chdir_user(path: &[u8]) -> i32 {
     let location = match fs::resolve_path(
         &location,
         true,
-        credentials.euid,
-        credentials.egid,
+        credentials.fsuid,
+        credentials.fsgid,
+        credentials.group_list(),
     ) {
         Ok(location) => location,
         Err(fs::TransferError::PermissionDenied) => {
@@ -1126,8 +1132,9 @@ pub fn chdir_user(path: &[u8]) -> i32 {
 
     match fs::check_directory_access(
         &location,
-        credentials.euid,
-        credentials.egid,
+        credentials.fsuid,
+        credentials.fsgid,
+        credentials.group_list(),
         fs::MAY_EXEC,
     ) {
         Ok(()) => {

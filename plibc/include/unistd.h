@@ -79,6 +79,8 @@ int setresuid(uid_t ruid, uid_t euid, uid_t suid);
 int getresuid(uid_t *ruid, uid_t *euid, uid_t *suid);
 int setresgid(gid_t rgid, gid_t egid, gid_t sgid);
 int getresgid(gid_t *rgid, gid_t *egid, gid_t *sgid);
+int getgroups(int size, gid_t list[]);
+int setgroups(size_t size, const gid_t *list);
 int fchownat(int dirfd, const char *path, uid_t owner, gid_t group, int flags);
 int lchown(const char *path, uid_t owner, gid_t group);
 unsigned int sleep(unsigned int seconds);

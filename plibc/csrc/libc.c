@@ -2525,6 +2525,34 @@ int getresgid(gid_t *rgid, gid_t *egid, gid_t *sgid)
     return -1;
 }
 
+int getgroups(int size, gid_t list[])
+{
+    (void)size;
+    (void)list;
+    errno = ENOSYS;
+    return -1;
+}
+
+int setgroups(size_t size, const gid_t *list)
+{
+    (void)size;
+    (void)list;
+    errno = ENOSYS;
+    return -1;
+}
+
+int setfsuid(uid_t fsuid)
+{
+    (void)fsuid;
+    return 0;
+}
+
+int setfsgid(gid_t fsgid)
+{
+    (void)fsgid;
+    return 0;
+}
+
 #endif
 
 #ifndef __i386__

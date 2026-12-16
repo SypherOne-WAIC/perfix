@@ -224,12 +224,27 @@ pub fn reset() {
 }
 
 /// Идентификаторы текущего процесса для проверки прав.
+#[cfg(target_arch = "x86")]
+const CALLER_MAX_GROUPS: usize = crate::process::MAX_GROUPS;
+#[cfg(not(target_arch = "x86"))]
+const CALLER_MAX_GROUPS: usize = 32;
+
 #[derive(Clone, Copy)]
 struct Caller {
     uid: u32,
     euid: u32,
     gid: u32,
     egid: u32,
+    fsuid: u32,
+    fsgid: u32,
+    groups: [u32; CALLER_MAX_GROUPS],
+    group_count: usize,
+}
+
+impl Caller {
+    fn group_list(&self) -> &[u32] {
+        &self.groups[..self.group_count]
+    }
 }
 
 #[cfg(target_arch = "x86")]
@@ -240,6 +255,10 @@ fn current_credentials() -> Caller {
         euid: credentials.euid,
         gid: credentials.gid,
         egid: credentials.egid,
+        fsuid: credentials.fsuid,
+        fsgid: credentials.fsgid,
+        groups: credentials.groups,
+        group_count: credentials.group_count,
     }
 }
 
@@ -250,6 +269,10 @@ fn current_credentials() -> Caller {
         euid: 0,
         gid: 0,
         egid: 0,
+        fsuid: 0,
+        fsgid: 0,
+        groups: [0; CALLER_MAX_GROUPS],
+        group_count: 0,
     }
 }
 
@@ -603,11 +626,12 @@ pub fn openat(dirfd: u32, path_pointer: u32, flags: u32, mode: u32) -> i32 {
 fn open_from_location(location: FileLocation, flags: u32, mode: u32) -> i32 {
     let credentials = current_credentials();
     let location = match resolve_location(
-        location,
-        true,
-        credentials.euid,
-        credentials.egid,
-    ) {
+            location,
+            true,
+            credentials.fsuid,
+            credentials.fsgid,
+            credentials.group_list(),
+        ) {
         Ok(location) => location,
         Err(error) => return error,
     };
@@ -637,10 +661,11 @@ fn open_from_location(location: FileLocation, flags: u32, mode: u32) -> i32 {
             }
 
             if let Err(error) = fs::check_traverse(
-                &location,
-                credentials.euid,
-                credentials.egid,
-            ) {
+                    &location,
+                    credentials.fsuid,
+                    credentials.fsgid,
+                    credentials.group_list(),
+                ) {
                 return transfer_errno(error);
             }
 
@@ -654,11 +679,12 @@ fn open_from_location(location: FileLocation, flags: u32, mode: u32) -> i32 {
             }
 
             if !fs::mode_allows(
-                &metadata,
-                credentials.euid,
-                credentials.egid,
-                mask,
-            ) {
+                 &metadata,
+                 credentials.fsuid,
+                 credentials.fsgid,
+                 credentials.group_list(),
+                 mask,
+             ) {
                 return -errno::EACCES;
             }
 
@@ -666,11 +692,12 @@ fn open_from_location(location: FileLocation, flags: u32, mode: u32) -> i32 {
         }
         Err(fs::TransferError::NotFound) if create => {
             if let Err(error) = fs::check_parent(
-                &location,
-                credentials.euid,
-                credentials.egid,
-                true,
-            ) {
+                    &location,
+                    credentials.fsuid,
+                    credentials.fsgid,
+                    credentials.group_list(),
+                    true,
+                ) {
                 return transfer_errno(error);
             }
 
@@ -686,7 +713,7 @@ fn open_from_location(location: FileLocation, flags: u32, mode: u32) -> i32 {
                     return transfer_errno(error);
                 }
                 if let Err(error) =
-                    fs::set_owner(&location, credentials.euid, credentials.egid)
+                    fs::set_owner(&location, credentials.fsuid, credentials.fsgid)
                 {
                     return transfer_errno(error);
                 }
@@ -1563,8 +1590,9 @@ fn resolve_location(
     follow_final: bool,
     uid: u32,
     gid: u32,
+    groups: &[u32],
 ) -> Result<FileLocation, i32> {
-    fs::resolve_path(&location, follow_final, uid, gid)
+    fs::resolve_path(&location, follow_final, uid, gid, groups)
         .map_err(transfer_errno)
 }
 
@@ -1682,17 +1710,23 @@ fn stat_from_location(
 ) -> i32 {
     let credentials = current_credentials();
     let location = match resolve_location(
-        location,
-        follow_final,
-        credentials.euid,
-        credentials.egid,
-    ) {
+            location,
+            follow_final,
+            credentials.fsuid,
+            credentials.fsgid,
+            credentials.group_list(),
+        ) {
         Ok(location) => location,
         Err(error) => return error,
     };
 
     if let Err(error) =
-        fs::check_traverse(&location, credentials.euid, credentials.egid)
+        fs::check_traverse(
+            &location,
+            credentials.fsuid,
+            credentials.fsgid,
+            credentials.group_list(),
+        )
     {
         return transfer_errno(error);
     }
@@ -1814,14 +1848,20 @@ fn resolved_metadata(
 ) -> Result<fs::Metadata, i32> {
     let credentials = current_credentials();
     let location = resolve_location(
-        location,
-        follow_final,
-        credentials.euid,
-        credentials.egid,
-    )?;
+           location,
+           follow_final,
+           credentials.fsuid,
+           credentials.fsgid,
+           credentials.group_list(),
+       )?;
 
     if let Err(error) =
-        fs::check_traverse(&location, credentials.euid, credentials.egid)
+        fs::check_traverse(
+            &location,
+            credentials.fsuid,
+            credentials.fsgid,
+            credentials.group_list(),
+        )
     {
         return Err(transfer_errno(error));
     }
@@ -2126,17 +2166,24 @@ pub fn mkdirat(dirfd: u32, path_pointer: u32, mode: u32) -> i32 {
 fn mkdir_from_location(location: FileLocation, mode: u32) -> i32 {
     let credentials = current_credentials();
     let location = match resolve_location(
-        location,
-        false,
-        credentials.euid,
-        credentials.egid,
-    ) {
+            location,
+            false,
+            credentials.fsuid,
+            credentials.fsgid,
+            credentials.group_list(),
+        ) {
         Ok(location) => location,
         Err(error) => return error,
     };
 
     if let Err(error) =
-        fs::check_parent(&location, credentials.euid, credentials.egid, true)
+        fs::check_parent(
+            &location,
+            credentials.fsuid,
+            credentials.fsgid,
+            credentials.group_list(),
+            true,
+        )
     {
         return transfer_errno(error);
     }
@@ -2149,7 +2196,7 @@ fn mkdir_from_location(location: FileLocation, mode: u32) -> i32 {
 
     if location.kind == FsKind::Ext4 {
         if let Err(error) =
-            fs::set_owner(&location, credentials.euid, credentials.egid)
+            fs::set_owner(&location, credentials.fsuid, credentials.fsgid)
         {
             return transfer_errno(error);
         }
@@ -2170,17 +2217,24 @@ pub fn rmdir(path_pointer: u32) -> i32 {
 fn remove_directory_from_location(location: FileLocation) -> i32 {
     let credentials = current_credentials();
     let location = match resolve_location(
-        location,
-        false,
-        credentials.euid,
-        credentials.egid,
-    ) {
+            location,
+            false,
+            credentials.fsuid,
+            credentials.fsgid,
+            credentials.group_list(),
+        ) {
         Ok(location) => location,
         Err(error) => return error,
     };
 
     if let Err(error) =
-        fs::check_parent(&location, credentials.euid, credentials.egid, true)
+        fs::check_parent(
+            &location,
+            credentials.fsuid,
+            credentials.fsgid,
+            credentials.group_list(),
+            true,
+        )
     {
         return transfer_errno(error);
     }
@@ -2221,17 +2275,24 @@ pub fn unlinkat(dirfd: u32, path_pointer: u32, flags: u32) -> i32 {
 fn unlink_from_location(location: FileLocation) -> i32 {
     let credentials = current_credentials();
     let location = match resolve_location(
-        location,
-        false,
-        credentials.euid,
-        credentials.egid,
-    ) {
+            location,
+            false,
+            credentials.fsuid,
+            credentials.fsgid,
+            credentials.group_list(),
+        ) {
         Ok(location) => location,
         Err(error) => return error,
     };
 
     if let Err(error) =
-        fs::check_parent(&location, credentials.euid, credentials.egid, true)
+        fs::check_parent(
+            &location,
+            credentials.fsuid,
+            credentials.fsgid,
+            credentials.group_list(),
+            true,
+        )
     {
         return transfer_errno(error);
     }
@@ -2320,17 +2381,23 @@ fn chmod_from_location(
 ) -> i32 {
     let credentials = current_credentials();
     let location = match resolve_location(
-        location,
-        follow_final,
-        credentials.euid,
-        credentials.egid,
-    ) {
+            location,
+            follow_final,
+            credentials.fsuid,
+            credentials.fsgid,
+            credentials.group_list(),
+        ) {
         Ok(location) => location,
         Err(error) => return error,
     };
 
     if let Err(error) =
-        fs::check_traverse(&location, credentials.euid, credentials.egid)
+        fs::check_traverse(
+            &location,
+            credentials.fsuid,
+            credentials.fsgid,
+            credentials.group_list(),
+        )
     {
         return transfer_errno(error);
     }
@@ -2344,7 +2411,7 @@ fn chmod_from_location(
         return -errno::EOPNOTSUPP;
     }
 
-    if credentials.euid != 0 && credentials.euid != metadata.uid {
+    if credentials.euid != 0 && credentials.fsuid != metadata.uid {
         return -errno::EPERM;
     }
 
@@ -2387,7 +2454,12 @@ pub fn fchmod(fd: u32, mode: u32) -> i32 {
     let credentials = current_credentials();
 
     if let Err(error) =
-        fs::check_traverse(&location, credentials.euid, credentials.egid)
+        fs::check_traverse(
+            &location,
+            credentials.fsuid,
+            credentials.fsgid,
+            credentials.group_list(),
+        )
     {
         return transfer_errno(error);
     }
@@ -2397,7 +2469,7 @@ pub fn fchmod(fd: u32, mode: u32) -> i32 {
         Err(error) => return transfer_errno(error),
     };
 
-    if credentials.euid != 0 && credentials.euid != metadata.uid {
+    if credentials.euid != 0 && credentials.fsuid != metadata.uid {
         return -errno::EPERM;
     }
 
@@ -2415,7 +2487,12 @@ fn owner_change(
     let credentials = current_credentials();
 
     if let Err(error) =
-        fs::check_traverse(location, credentials.euid, credentials.egid)
+        fs::check_traverse(
+            location,
+            credentials.fsuid,
+            credentials.fsgid,
+            credentials.group_list(),
+        )
     {
         return transfer_errno(error);
     }
@@ -2429,7 +2506,7 @@ fn owner_change(
     let new_gid = if group == u32::MAX { metadata.gid } else { group };
 
     if credentials.euid != 0 {
-        if credentials.euid != metadata.uid {
+        if credentials.fsuid != metadata.uid {
             return -errno::EPERM;
         }
 
@@ -2439,7 +2516,8 @@ fn owner_change(
 
         if group != u32::MAX
             && new_gid != credentials.gid
-            && new_gid != credentials.egid
+            && new_gid != credentials.fsgid
+            && !credentials.group_list().contains(&new_gid)
         {
             return -errno::EPERM;
         }
@@ -2522,11 +2600,12 @@ fn chown_from_location(
 ) -> i32 {
     let credentials = current_credentials();
     let location = match resolve_location(
-        location,
-        follow_final,
-        credentials.euid,
-        credentials.egid,
-    ) {
+            location,
+            follow_final,
+            credentials.fsuid,
+            credentials.fsgid,
+            credentials.group_list(),
+        ) {
         Ok(location) => location,
         Err(error) => return error,
     };
@@ -2557,11 +2636,12 @@ pub fn fchdir(fd: u32) -> i32 {
     let credentials = current_credentials();
 
     match fs::check_directory_access(
-        &location,
-        credentials.euid,
-        credentials.egid,
-        fs::MAY_EXEC,
-    ) {
+         &location,
+         credentials.fsuid,
+         credentials.fsgid,
+         credentials.group_list(),
+         fs::MAY_EXEC,
+     ) {
         Ok(()) => {
             #[cfg(target_arch = "x86")]
             {
@@ -2688,17 +2768,23 @@ fn apply_times(
 ) -> i32 {
     let credentials = current_credentials();
     let location = match resolve_location(
-        location,
-        follow_final,
-        credentials.euid,
-        credentials.egid,
-    ) {
+            location,
+            follow_final,
+            credentials.fsuid,
+            credentials.fsgid,
+            credentials.group_list(),
+        ) {
         Ok(location) => location,
         Err(error) => return error,
     };
 
     if let Err(error) =
-        fs::check_traverse(&location, credentials.euid, credentials.egid)
+        fs::check_traverse(
+            &location,
+            credentials.fsuid,
+            credentials.fsgid,
+            credentials.group_list(),
+        )
     {
         return transfer_errno(error);
     }
@@ -2714,17 +2800,18 @@ fn apply_times(
 
     if atime == TimeValue::Now && mtime == TimeValue::Now {
         if credentials.euid != 0
-            && credentials.euid != metadata.uid
+            && credentials.fsuid != metadata.uid
             && !fs::mode_allows(
                 &metadata,
-                credentials.euid,
-                credentials.egid,
+                credentials.fsuid,
+                credentials.fsgid,
+                credentials.group_list(),
                 fs::MAY_WRITE,
             )
         {
             return -errno::EACCES;
         }
-    } else if credentials.euid != 0 && credentials.euid != metadata.uid {
+    } else if credentials.euid != 0 && credentials.fsuid != metadata.uid {
         return -errno::EPERM;
     }
 
@@ -2890,17 +2977,23 @@ fn truncate_path_common(path_pointer: u32, length: u64) -> i32 {
 
     let credentials = current_credentials();
     let location = match resolve_location(
-        location,
-        true,
-        credentials.euid,
-        credentials.egid,
-    ) {
+            location,
+            true,
+            credentials.fsuid,
+            credentials.fsgid,
+            credentials.group_list(),
+        ) {
         Ok(location) => location,
         Err(error) => return error,
     };
 
     if let Err(error) =
-        fs::check_traverse(&location, credentials.euid, credentials.egid)
+        fs::check_traverse(
+            &location,
+            credentials.fsuid,
+            credentials.fsgid,
+            credentials.group_list(),
+        )
     {
         return transfer_errno(error);
     }
@@ -2919,11 +3012,12 @@ fn truncate_path_common(path_pointer: u32, length: u64) -> i32 {
     }
 
     if !fs::mode_allows(
-        &metadata,
-        credentials.euid,
-        credentials.egid,
-        fs::MAY_WRITE,
-    ) {
+         &metadata,
+         credentials.fsuid,
+         credentials.fsgid,
+         credentials.group_list(),
+         fs::MAY_WRITE,
+     ) {
         return -errno::EACCES;
     }
 
@@ -3051,11 +3145,12 @@ fn access_from_metadata(
     metadata: &fs::Metadata,
     uid: u32,
     gid: u32,
+    groups: &[u32],
     mode: u32,
 ) -> i32 {
     if mode == 0 {
         0
-    } else if fs::mode_allows(metadata, uid, gid, mode) {
+    } else if fs::mode_allows(metadata, uid, gid, groups, mode) {
         0
     } else {
         -errno::EACCES
@@ -3114,7 +3209,13 @@ pub fn faccessat2(
             Ok(metadata) => metadata,
             Err(error) => return error,
         };
-        return access_from_metadata(&metadata, uid, gid, mode);
+        return access_from_metadata(
+            &metadata,
+            uid,
+            gid,
+            credentials.group_list(),
+            mode,
+        );
     }
 
     let location = match resolve_at_path(dirfd as i32, &path[..length]) {
@@ -3145,16 +3246,22 @@ fn access_from_location(
         (credentials.uid, credentials.gid)
     };
     let location = match resolve_location(
-        location,
-        follow_final,
-        uid,
-        gid,
-    ) {
+            location,
+            follow_final,
+            uid,
+            gid,
+            credentials.group_list(),
+        ) {
         Ok(location) => location,
         Err(error) => return error,
     };
 
-    if let Err(error) = fs::check_traverse(&location, uid, gid) {
+    if let Err(error) = fs::check_traverse(
+            &location,
+            uid,
+            gid,
+            credentials.group_list(),
+        ) {
         return transfer_errno(error);
     }
 
@@ -3163,7 +3270,7 @@ fn access_from_location(
         Err(error) => return transfer_errno(error),
     };
 
-    access_from_metadata(&metadata, uid, gid, mode)
+    access_from_metadata(&metadata, uid, gid, credentials.group_list(), mode)
 }
 
 
@@ -3216,20 +3323,22 @@ fn link_from_locations(
 ) -> i32 {
     let credentials = current_credentials();
     let old = match resolve_location(
-        old_location,
-        follow_old,
-        credentials.euid,
-        credentials.egid,
-    ) {
+            old_location,
+            follow_old,
+            credentials.fsuid,
+            credentials.fsgid,
+            credentials.group_list(),
+        ) {
         Ok(location) => location,
         Err(error) => return error,
     };
     let new = match resolve_location(
-        new_location,
-        false,
-        credentials.euid,
-        credentials.egid,
-    ) {
+            new_location,
+            false,
+            credentials.fsuid,
+            credentials.fsgid,
+            credentials.group_list(),
+        ) {
         Ok(location) => location,
         Err(error) => return error,
     };
@@ -3243,7 +3352,13 @@ fn link_from_locations(
     }
 
     if let Err(error) =
-        fs::check_parent(&new, credentials.euid, credentials.egid, true)
+        fs::check_parent(
+            &new,
+            credentials.fsuid,
+            credentials.fsgid,
+            credentials.group_list(),
+            true,
+        )
     {
         return transfer_errno(error);
     }
@@ -3297,20 +3412,22 @@ fn rename_from_locations(
 ) -> i32 {
     let credentials = current_credentials();
     let old = match resolve_location(
-        old_location,
-        false,
-        credentials.euid,
-        credentials.egid,
-    ) {
+            old_location,
+            false,
+            credentials.fsuid,
+            credentials.fsgid,
+            credentials.group_list(),
+        ) {
         Ok(location) => location,
         Err(error) => return error,
     };
     let new = match resolve_location(
-        new_location,
-        false,
-        credentials.euid,
-        credentials.egid,
-    ) {
+            new_location,
+            false,
+            credentials.fsuid,
+            credentials.fsgid,
+            credentials.group_list(),
+        ) {
         Ok(location) => location,
         Err(error) => return error,
     };
@@ -3345,12 +3462,24 @@ fn rename_from_locations(
     }
 
     if let Err(error) =
-        fs::check_parent(&old, credentials.euid, credentials.egid, true)
+        fs::check_parent(
+            &old,
+            credentials.fsuid,
+            credentials.fsgid,
+            credentials.group_list(),
+            true,
+        )
     {
         return transfer_errno(error);
     }
     if let Err(error) =
-        fs::check_parent(&new, credentials.euid, credentials.egid, true)
+        fs::check_parent(
+            &new,
+            credentials.fsuid,
+            credentials.fsgid,
+            credentials.group_list(),
+            true,
+        )
     {
         return transfer_errno(error);
     }
@@ -3400,21 +3529,23 @@ pub fn symlinkat(target_pointer: u32, dirfd: u32, path_pointer: u32) -> i32 {
 fn symlink_from_location(target: &[u8], location: FileLocation) -> i32 {
     let credentials = current_credentials();
     let location = match resolve_location(
-        location,
-        false,
-        credentials.euid,
-        credentials.egid,
-    ) {
+            location,
+            false,
+            credentials.fsuid,
+            credentials.fsgid,
+            credentials.group_list(),
+        ) {
         Ok(location) => location,
         Err(error) => return error,
     };
 
     if let Err(error) = fs::check_parent(
-        &location,
-        credentials.euid,
-        credentials.egid,
-        true,
-    ) {
+            &location,
+            credentials.fsuid,
+            credentials.fsgid,
+            credentials.group_list(),
+            true,
+        ) {
         return transfer_errno(error);
     }
 
@@ -3431,8 +3562,8 @@ fn symlink_from_location(target: &[u8], location: FileLocation) -> i32 {
     if location.kind == FsKind::Ext4 {
         if let Err(error) = fs::set_owner(
             &location,
-            credentials.euid,
-            credentials.egid,
+            credentials.fsuid,
+            credentials.fsgid,
         ) {
             return transfer_errno(error);
         }
@@ -3485,11 +3616,12 @@ fn readlink_from_location(
 ) -> i32 {
     let credentials = current_credentials();
     let location = match resolve_location(
-        location,
-        false,
-        credentials.euid,
-        credentials.egid,
-    ) {
+            location,
+            false,
+            credentials.fsuid,
+            credentials.fsgid,
+            credentials.group_list(),
+        ) {
         Ok(location) => location,
         Err(error) => return error,
     };
