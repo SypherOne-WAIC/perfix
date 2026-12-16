@@ -75,6 +75,8 @@ int rename(const char *old_path, const char *new_path);
 int renameat(int old_dirfd, const char *old_path, int new_dirfd,
              const char *new_path);
 void perror(const char *prefix);
+FILE *popen(const char *command, const char *mode);
+int pclose(FILE *stream);
 
 #ifdef __cplusplus
 }

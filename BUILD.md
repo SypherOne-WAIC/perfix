@@ -459,6 +459,17 @@ ld -m elf_i386 -static -e _start build/plibc_test.o \
     plibc/target/i686-perfix/release/libplibc.a -o build/plibc_test.elf
 ```
 
+Пользовательская оболочка `/bin/sh` собирается поверх `plibc`:
+
+```bash
+bash tools/build-sh.sh
+```
+
+Скрипт создаёт `build/bin/sh.elf`; `tools/build-iso.sh` автоматически
+включает его в i386-ISO как Multiboot-модуль, и установщик записывает
+его в `/bin/sh` устанавливаемой системы. Встроенная оболочка ядра при
+этом остаётся основной интерактивной оболочкой.
+
 Заголовочные файлы (`stdio.h`, `stdlib.h`, `string.h`, `unistd.h`, `fcntl.h`, `errno.h`, `math.h`) лежат в `plibc/include`. ABI и список системных вызовов описаны в `plibc/README.md`.
 
 PDesk SDK: пиксельные буферы и TinyGL

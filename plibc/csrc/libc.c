@@ -1284,11 +1284,174 @@ double atof(const char *string)
     return strtod(string, NULL);
 }
 
+#define MAX_POPEN_STREAMS 16
+
+static struct {
+    FILE *file;
+    pid_t pid;
+} popen_streams[MAX_POPEN_STREAMS];
+
+FILE *popen(const char *command, const char *mode)
+{
+    int reading;
+    int fds[2];
+    pid_t pid;
+    FILE *file;
+    int slot = -1;
+
+    if (command == NULL || mode == NULL ||
+        (strcmp(mode, "r") != 0 && strcmp(mode, "w") != 0)) {
+        errno = EINVAL;
+        return NULL;
+    }
+
+    reading = mode[0] == 'r';
+
+    for (int i = 0; i < MAX_POPEN_STREAMS; i++) {
+        if (popen_streams[i].file == NULL) {
+            slot = i;
+            break;
+        }
+    }
+
+    if (slot < 0) {
+        errno = EMFILE;
+        return NULL;
+    }
+
+    if (pipe(fds) != 0) {
+        return NULL;
+    }
+
+    pid = fork();
+
+    if (pid < 0) {
+        int saved = errno;
+        close(fds[0]);
+        close(fds[1]);
+        errno = saved;
+        return NULL;
+    }
+
+    if (pid == 0) {
+        if (reading) {
+            close(fds[0]);
+            if (dup2(fds[1], STDOUT_FILENO) < 0) {
+                _exit(127);
+            }
+        } else {
+            close(fds[1]);
+            if (dup2(fds[0], STDIN_FILENO) < 0) {
+                _exit(127);
+            }
+        }
+        if (fds[0] > STDERR_FILENO) {
+            close(fds[0]);
+        }
+        if (fds[1] > STDERR_FILENO) {
+            close(fds[1]);
+        }
+        execl("/bin/sh", "sh", "-c", command, (char *)NULL);
+        _exit(127);
+    }
+
+    int parent_fd;
+    if (reading) {
+        close(fds[1]);
+        parent_fd = fds[0];
+    } else {
+        close(fds[0]);
+        parent_fd = fds[1];
+    }
+
+    file = fdopen(parent_fd, mode);
+
+    if (file == NULL) {
+        int saved = errno;
+        close(parent_fd);
+        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {
+        }
+        errno = saved;
+        return NULL;
+    }
+
+    popen_streams[slot].file = file;
+    popen_streams[slot].pid = pid;
+    return file;
+}
+
+int pclose(FILE *file)
+{
+    int slot = -1;
+
+    if (file == NULL) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    for (int i = 0; i < MAX_POPEN_STREAMS; i++) {
+        if (popen_streams[i].file == file) {
+            slot = i;
+            break;
+        }
+    }
+
+    if (slot < 0) {
+        errno = ECHILD;
+        return -1;
+    }
+
+    pid_t pid = popen_streams[slot].pid;
+    popen_streams[slot].file = NULL;
+    popen_streams[slot].pid = 0;
+
+    fclose(file);
+
+    int status = 0;
+    pid_t waited;
+
+    do {
+        waited = waitpid(pid, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+
+    if (waited < 0) {
+        return -1;
+    }
+
+    return status;
+}
+
 int system(const char *command)
 {
-    (void)command;
-    errno = ENOSYS;
-    return -1;
+    const char *shell = "/bin/sh";
+
+    if (command == NULL) {
+        return access(shell, X_OK) == 0 ? 1 : 0;
+    }
+
+    pid_t pid = fork();
+
+    if (pid < 0) {
+        return -1;
+    }
+
+    if (pid == 0) {
+        execl(shell, "sh", "-c", command, (char *)NULL);
+        _exit(127);
+    }
+
+    int status = 0;
+    pid_t waited;
+
+    do {
+        waited = waitpid(pid, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+
+    if (waited < 0) {
+        return -1;
+    }
+
+    return status;
 }
 
 int sscanf(const char *input, const char *format, ...)
