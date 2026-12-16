@@ -30,6 +30,7 @@
 
 #define PATH_MAX 4096
 #define NAME_MAX 255
+#define PIPE_BUF 1024
 #define MB_LEN_MAX 4
 
 #endif
