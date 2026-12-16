@@ -106,6 +106,9 @@ pub extern "C" fn syscall_handler(frame: *mut u32) {
     let registers = unsafe { &mut *(frame as *mut [u32; 8]) };
     let number = registers[7];
 
+    // Истёкший alarm становится ожидающим SIGALRM до выполнения вызова.
+    crate::signals::check_alarm();
+
     // Номера вызовов совпадают с Linux i386: так сторонние статические
     // программы, собранные под Linux, работают без пересборки.
     match number {
@@ -545,6 +548,77 @@ pub extern "C" fn syscall_handler(frame: *mut u32) {
             registers[7] =
                 crate::process::getsid(registers[4] as i32) as u32;
         }
+        // kill(pid, sig)
+        37 => {
+            registers[7] = crate::signals::kill(
+                registers[4] as i32,
+                registers[6] as i32,
+            ) as u32;
+        }
+        // signal(sig, handler) — старый Linux-вызов.
+        48 => {
+            registers[7] = crate::signals::signal_syscall(
+                registers[4] as i32,
+                registers[6],
+            ) as u32;
+        }
+        // sigaction(sig, act, oldact) — старый Linux-вызов.
+        67 => {
+            registers[7] = crate::signals::sigaction(
+                registers[4] as i32,
+                registers[6],
+                registers[5],
+            ) as u32;
+        }
+        // sgetmask / ssetmask
+        68 => {
+            registers[7] = crate::signals::sigmask_get() as u32;
+        }
+        69 => {
+            registers[7] = crate::signals::sigmask_set(registers[4]) as u32;
+        }
+        // pause()
+        29 => {
+            registers[7] = crate::signals::pause_syscall() as u32;
+        }
+        // sigsuspend(history0, history1, mask) — старый Linux-вызов.
+        72 => {
+            registers[7] = crate::signals::sigsuspend_syscall(
+                registers[4],
+                registers[6],
+                registers[5],
+            ) as u32;
+        }
+        // alarm(seconds)
+        27 => {
+            registers[7] = crate::signals::alarm(registers[4]) as u32;
+        }
+        // sigpending(set)
+        73 => {
+            registers[7] = crate::signals::sigpending(registers[4]) as u32;
+        }
+        // sigreturn(): восстанавливает кадр, изменяя его напрямую.
+        119 => {
+            let result = crate::signals::sigreturn(frame);
+            if result < 0 {
+                registers[7] = result as u32;
+            }
+        }
+        // sigprocmask(how, set, oldset) — старый Linux-вызов.
+        126 => {
+            registers[7] = crate::signals::sigprocmask(
+                registers[4] as i32,
+                registers[6],
+                registers[5],
+            ) as u32;
+        }
+        // nanosleep(req, rem)
+        162 => {
+            registers[7] = crate::signals::nanosleep(
+                registers[4],
+                registers[6],
+            ) as u32;
+        }
         // wait4(pid, status, options, rusage) / waitpid
         7 | 114 => {
             registers[7] = crate::process::wait_child(
@@ -743,6 +817,10 @@ pub extern "C" fn syscall_handler(frame: *mut u32) {
             registers[7] = u32::MAX;
         }
     }
+
+    // Доставка ожидающего сигнала на возврате в user mode. Для PID 1 и
+    // legacy-режима функция ничего не делает.
+    crate::signals::on_syscall_return(frame);
 }
 
 fn exception_name(vector: u32) -> &'static [u8] {

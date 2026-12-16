@@ -92,6 +92,8 @@ int fchownat(int dirfd, const char *path, uid_t owner, gid_t group, int flags);
 int lchown(const char *path, uid_t owner, gid_t group);
 unsigned int sleep(unsigned int seconds);
 int usleep(unsigned int microseconds);
+unsigned int alarm(unsigned int seconds);
+int pause(void);
 
 extern char **environ;
 

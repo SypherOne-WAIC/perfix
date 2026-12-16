@@ -189,6 +189,35 @@ pub fn deadline_millis(millis: u32) -> u64 {
     )
 }
 
+/// Абсолютный срок через `seconds` и `nanoseconds` (монотонный TSC).
+pub fn deadline_nanos(seconds: u64, nanoseconds: u32) -> u64 {
+    ensure_calibrated();
+
+    let frequency = unsafe { TICKS_PER_SECOND }.max(1);
+    let ticks = frequency
+        .saturating_mul(seconds)
+        .saturating_add(
+            frequency.saturating_mul(nanoseconds as u64) / 1_000_000_000,
+        );
+
+    rdtsc().wrapping_add(ticks)
+}
+
+/// Сколько десятых долей миллисекунды осталось до срока.
+pub fn remaining_tenth_millis(deadline: u64) -> u64 {
+    ensure_calibrated();
+
+    let frequency = unsafe { TICKS_PER_SECOND }.max(1);
+    let now = rdtsc();
+    let delta = deadline.wrapping_sub(now);
+
+    if (delta as i64) <= 0 {
+        return 0;
+    }
+
+    delta.saturating_mul(10_000) / frequency
+}
+
 /// Наступил ли срок, полученный из [`deadline`].
 pub fn expired(deadline: u64) -> bool {
     // TSC монотонно растёт; разница меньше 2^63 тактов, поэтому знак

@@ -42,6 +42,7 @@ mod auth;
 mod arena;
 mod errno;
 mod process;
+mod signals;
 mod exec;
 mod sysfile;
 mod usercopy;

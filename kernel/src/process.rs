@@ -91,6 +91,16 @@ pub struct Process {
     pub session: u32,
     /// Был ли успешный `execve` после `fork` (для `setpgid`).
     pub did_exec: bool,
+    /// Состояние сигналов процесса.
+    pub signals: crate::signals::SignalState,
+    /// Абсолютный срок `alarm` в тактах TSC; 0 — таймер не запущен.
+    pub alarm_deadline: u64,
+    /// Сигнал, которым процесс был завершён (0 — обычный exit).
+    pub term_signal: u32,
+    /// Маска, которую нужно восстановить после обработчика `sigsuspend`.
+    pub signal_restore_mask: u32,
+    /// Активна ли отложенная маска `sigsuspend`.
+    pub signal_restore_active: bool,
 }
 
 const EMPTY: Process = Process {
@@ -122,6 +132,11 @@ const EMPTY: Process = Process {
     pgrp: 0,
     session: 0,
     did_exec: false,
+    signals: crate::signals::SignalState::new(),
+    alarm_deadline: 0,
+    term_signal: 0,
+    signal_restore_mask: 0,
+    signal_restore_active: false,
 };
 
 static mut TABLE: [Process; MAX_PROCESSES] = [EMPTY; MAX_PROCESSES];
@@ -151,6 +166,31 @@ fn find(pid: u32) -> Option<usize> {
         }
 
         None
+    }
+}
+
+/// Указатель на живую запись по индексу таблицы (для модуля сигналов).
+pub(crate) fn process_at(index: usize) -> Option<*mut Process> {
+    if index >= MAX_PROCESSES {
+        return None;
+    }
+
+    unsafe {
+        let entry = slot(index);
+
+        if (*entry).state == State::Free {
+            None
+        } else {
+            Some(entry)
+        }
+    }
+}
+
+/// Указатель на запись текущего процесса.
+pub(crate) fn current_process_mut() -> Option<*mut Process> {
+    unsafe {
+        let index = find(CURRENT)?;
+        Some(slot(index))
     }
 }
 
@@ -192,6 +232,11 @@ pub fn init() {
             pgrp: KERNEL_PID,
             session: KERNEL_PID,
             did_exec: false,
+            signals: crate::signals::SignalState::new(),
+            alarm_deadline: 0,
+            term_signal: 0,
+            signal_restore_mask: 0,
+            signal_restore_active: false,
         };
 
         NEXT_PID = KERNEL_PID + 1;
@@ -998,6 +1043,7 @@ pub fn create(parent: u32, style: Style) -> Option<u32> {
             let mut group_count = 0usize;
             let mut pgrp = pid;
             let mut session = pid;
+            let mut signals = crate::signals::SignalState::new();
 
             if let Some(parent_index) = find(parent) {
                 let parent_process = slot(parent_index);
@@ -1018,6 +1064,10 @@ pub fn create(parent: u32, style: Style) -> Option<u32> {
                 group_count = (*parent_process).group_count;
                 pgrp = (*parent_process).pgrp;
                 session = (*parent_process).session;
+                // Обработчики и маска наследуются при fork; ожидающие
+                // сигналы и alarm ребёнку не передаются.
+                signals = (*parent_process).signals;
+                signals.pending = 0;
             }
 
             *entry = Process {
@@ -1053,6 +1103,11 @@ pub fn create(parent: u32, style: Style) -> Option<u32> {
                 pgrp,
                 session,
                 did_exec: false,
+                signals,
+                alarm_deadline: 0,
+                term_signal: 0,
+                signal_restore_mask: 0,
+                signal_restore_active: false,
             };
 
             return Some(pid);
@@ -1274,8 +1329,7 @@ pub fn set_state(pid: u32, state: State) {
     }
 }
 
-/// Завершает текущий процесс, оставляя его зомби до `wait`.
-pub fn exit_current(code: i32) {
+fn finish_process(code: i32, term_signal: u32) {
     let pid = current_pid();
     crate::sysfile::close_process(pid);
 
@@ -1284,6 +1338,8 @@ pub fn exit_current(code: i32) {
             let entry = slot(index);
             (*entry).state = State::Zombie;
             (*entry).exit_code = code;
+            (*entry).term_signal = term_signal;
+            (*entry).alarm_deadline = 0;
 
             let parent = (*entry).parent;
 
@@ -1294,8 +1350,21 @@ pub fn exit_current(code: i32) {
                     (*parent_entry).state = State::Ready;
                 }
             }
+
+            crate::signals::notify_child_exit(parent);
         }
     }
+}
+
+/// Завершает текущий процесс, оставляя его зомби до `wait`.
+pub fn exit_current(code: i32) {
+    finish_process(code, 0);
+}
+
+/// Завершает текущий процесс по сигналу (для `wait` статус будет
+/// содержать номер сигнала в младших семи битах).
+pub fn exit_current_signal(signal: i32) {
+    finish_process(0, signal.max(1) as u32);
 }
 
 /// Есть ли у процесса хотя бы один живой или зомби-ребёнок.
@@ -1318,7 +1387,7 @@ fn has_children(parent: u32, target: i32) -> bool {
 }
 
 /// Забирает зомби-ребёнка и возвращает его PID и код возврата.
-pub fn reap_child(parent: u32, target: i32) -> Option<(u32, i32)> {
+pub fn reap_child(parent: u32, target: i32) -> Option<(u32, i32, u32)> {
     unsafe {
         for index in 0..MAX_PROCESSES {
             let entry = slot(index);
@@ -1333,6 +1402,7 @@ pub fn reap_child(parent: u32, target: i32) -> Option<(u32, i32)> {
 
             let pid = (*entry).pid;
             let code = (*entry).exit_code;
+            let term_signal = (*entry).term_signal;
             let style = (*entry).style;
             let stack_top = (*entry).stack_top;
 
@@ -1343,7 +1413,7 @@ pub fn reap_child(parent: u32, target: i32) -> Option<(u32, i32)> {
             }
 
             *entry = EMPTY;
-            return Some((pid, code));
+            return Some((pid, code, term_signal));
         }
 
         None
@@ -1493,8 +1563,14 @@ pub fn wait_child(target: i32, status: u32) -> i32 {
     let parent = current_pid();
 
     loop {
-        if let Some((pid, code)) = reap_child(parent, target) {
-            if status != 0 && !crate::usercopy::write_u32(status, (code as u32) << 8) {
+        if let Some((pid, code, term_signal)) = reap_child(parent, target) {
+            let wait_status = if term_signal != 0 {
+                term_signal
+            } else {
+                (code as u32) << 8
+            };
+
+            if status != 0 && !crate::usercopy::write_u32(status, wait_status) {
                 return -errno::EFAULT;
             }
 
@@ -1503,6 +1579,10 @@ pub fn wait_child(target: i32, status: u32) -> i32 {
 
         if !has_children(parent, target) {
             return -errno::ECHILD;
+        }
+
+        if crate::signals::interrupted() {
+            return -errno::EINTR;
         }
 
         block_current();
