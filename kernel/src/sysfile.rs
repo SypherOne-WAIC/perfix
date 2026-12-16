@@ -706,14 +706,18 @@ fn open_from_location(location: FileLocation, flags: u32, mode: u32) -> i32 {
             }
 
             if location.kind == FsKind::Ext4 {
-                let permissions =
-                    (mode & 0o7777) & !current_umask();
+                let (owner, group, permissions) = creation_context(
+                    &location,
+                    &credentials,
+                    (mode & 0o7777) & !current_umask(),
+                    false,
+                );
 
                 if let Err(error) = fs::set_mode(&location, permissions) {
                     return transfer_errno(error);
                 }
                 if let Err(error) =
-                    fs::set_owner(&location, credentials.fsuid, credentials.fsgid)
+                    fs::set_owner(&location, owner, group)
                 {
                     return transfer_errno(error);
                 }
@@ -1596,6 +1600,78 @@ fn resolve_location(
         .map_err(transfer_errno)
 }
 
+const MODE_STICKY: u32 = 0o1000;
+const MODE_SETGID: u32 = 0o2000;
+
+/// Вычисляет владельца, группу и режим нового объекта с учётом
+/// наследования set-group-ID от родительского каталога.
+fn creation_context(
+    location: &FileLocation,
+    credentials: &Caller,
+    requested_mode: u32,
+    directory: bool,
+) -> (u32, u32, u32) {
+    let mut gid = credentials.fsgid;
+    let mut mode = requested_mode;
+
+    if location.kind == FsKind::Ext4 {
+        if let Some(parent) = location.parent() {
+            if let Ok(parent_metadata) = fs::metadata(&parent) {
+                if parent_metadata.mode & MODE_SETGID != 0 {
+                    gid = parent_metadata.gid;
+                    if directory {
+                        mode |= MODE_SETGID;
+                    }
+                }
+            }
+        }
+    }
+
+    (credentials.fsuid, gid, mode)
+}
+
+/// Проверка sticky bit родительского каталога при удалении/замене имени.
+fn sticky_denies_delete(
+    location: &FileLocation,
+    victim: &fs::Metadata,
+    credentials: &Caller,
+) -> bool {
+    if credentials.euid == 0 {
+        return false;
+    }
+
+    let Some(parent) = location.parent() else {
+        return false;
+    };
+    let Ok(parent_metadata) = fs::metadata(&parent) else {
+        return false;
+    };
+
+    if parent_metadata.mode & MODE_STICKY == 0 {
+        return false;
+    }
+
+    credentials.fsuid != victim.uid && credentials.fsuid != parent_metadata.uid
+}
+
+/// Снимает S_ISGID при `chmod` непривилегированного процесса, если
+/// процесс не входит в группу файла.
+fn sanitize_chmod_mode(
+    credentials: &Caller,
+    metadata: &fs::Metadata,
+    mode: u32,
+) -> u32 {
+    if credentials.euid != 0
+        && mode & MODE_SETGID != 0
+        && credentials.fsgid != metadata.gid
+        && !credentials.group_list().contains(&metadata.gid)
+    {
+        mode & !MODE_SETGID
+    } else {
+        mode
+    }
+}
+
 fn read_path_string(path_pointer: u32) -> Result<([u8; PATH_MAX], usize), i32> {
     let mut path = [0u8; PATH_MAX];
     let length = match usercopy::copy_c_string(&mut path, path_pointer) {
@@ -2188,16 +2264,24 @@ fn mkdir_from_location(location: FileLocation, mode: u32) -> i32 {
         return transfer_errno(error);
     }
 
-    let permissions = (mode & 0o7777) & !current_umask();
+    let (owner, group, permissions) = creation_context(
+        &location,
+        &credentials,
+        (mode & 0o7777) & !current_umask(),
+        true,
+    );
 
     if let Err(error) = fs::make_directory(&location, permissions) {
         return transfer_errno(error);
     }
 
     if location.kind == FsKind::Ext4 {
-        if let Err(error) =
-            fs::set_owner(&location, credentials.fsuid, credentials.fsgid)
-        {
+        if let Err(error) = fs::set_owner(&location, owner, group) {
+            return transfer_errno(error);
+        }
+        // set_owner сбрасывает set-ID биты, поэтому итоговый режим с
+        // унаследованным S_ISGID применяется после смены владельца.
+        if let Err(error) = fs::set_mode(&location, permissions) {
             return transfer_errno(error);
         }
     }
@@ -2237,6 +2321,14 @@ fn remove_directory_from_location(location: FileLocation) -> i32 {
         )
     {
         return transfer_errno(error);
+    }
+
+    let metadata = match fs::metadata(&location) {
+        Ok(metadata) => metadata,
+        Err(error) => return transfer_errno(error),
+    };
+    if sticky_denies_delete(&location, &metadata, &credentials) {
+        return -errno::EPERM;
     }
 
     match fs::remove_directory(&location) {
@@ -2295,6 +2387,14 @@ fn unlink_from_location(location: FileLocation) -> i32 {
         )
     {
         return transfer_errno(error);
+    }
+
+    let metadata = match fs::metadata(&location) {
+        Ok(metadata) => metadata,
+        Err(error) => return transfer_errno(error),
+    };
+    if sticky_denies_delete(&location, &metadata, &credentials) {
+        return -errno::EPERM;
     }
 
     match fs::unlink(&location) {
@@ -2415,6 +2515,8 @@ fn chmod_from_location(
         return -errno::EPERM;
     }
 
+    let mode = sanitize_chmod_mode(&credentials, &metadata, mode);
+
     match fs::set_mode(&location, mode) {
         Ok(()) => 0,
         Err(error) => transfer_errno(error),
@@ -2472,6 +2574,8 @@ pub fn fchmod(fd: u32, mode: u32) -> i32 {
     if credentials.euid != 0 && credentials.fsuid != metadata.uid {
         return -errno::EPERM;
     }
+
+    let mode = sanitize_chmod_mode(&credentials, &metadata, mode);
 
     match fs::set_mode(&location, mode) {
         Ok(()) => 0,
@@ -3484,6 +3588,15 @@ fn rename_from_locations(
         return transfer_errno(error);
     }
 
+    if sticky_denies_delete(&old, &old_metadata, &credentials) {
+        return -errno::EPERM;
+    }
+    if let Some(destination) = new_metadata {
+        if sticky_denies_delete(&new, &destination, &credentials) {
+            return -errno::EPERM;
+        }
+    }
+
     match fs::rename(&old, &new) {
         Ok(()) => 0,
         Err(error) => transfer_errno(error),
@@ -3560,11 +3673,9 @@ fn symlink_from_location(target: &[u8], location: FileLocation) -> i32 {
     }
 
     if location.kind == FsKind::Ext4 {
-        if let Err(error) = fs::set_owner(
-            &location,
-            credentials.fsuid,
-            credentials.fsgid,
-        ) {
+        let (owner, group, _) =
+            creation_context(&location, &credentials, 0, false);
+        if let Err(error) = fs::set_owner(&location, owner, group) {
             return transfer_errno(error);
         }
     }
