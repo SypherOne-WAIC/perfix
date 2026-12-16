@@ -141,6 +141,10 @@ fi
 # cargo пересоздаёт staticlib, поэтому C-часть добавляем после сборки.
 bash "$ROOT/tools/build-plibc-csrc.sh"
 
+# Пользовательская оболочка /bin/sh: установщик получит её отдельным
+# Multiboot-модулем и положит в /bin/sh устанавливаемой системы.
+SKIP_PLIBC=1 bash "$ROOT/tools/build-sh.sh"
+
 echo "[4/6] Подготовка каталога ISO и установщика"
 cp "$ELF" "$BUILD_DIR/iso/boot/perfix.elf"
 
@@ -150,6 +154,7 @@ cp "$ELF" "$BUILD_DIR/iso/boot/perfix.elf"
 strip "$BUILD_DIR/iso/boot/perfix.elf"
 
 cp "$BOOT_IMG" "$BUILD_DIR/iso/boot/boot.img"
+cp "$BUILD_DIR/bin/sh.elf" "$BUILD_DIR/iso/boot/sh.elf"
 
 # core.img ищет установленное ядро на любом разделе по файлу /perfix.elf,
 # поэтому номер раздела не зашивается в загрузчик.
@@ -185,6 +190,7 @@ menuentry "Perfix" {
     module /boot/perfix.elf
     module /boot/boot.img
     module /boot/core.img
+    module /boot/sh.elf
     boot
 }
 
@@ -195,6 +201,7 @@ menuentry "Perfix (1920x1080)" {
     module /boot/perfix.elf
     module /boot/boot.img
     module /boot/core.img
+    module /boot/sh.elf
     boot
 }
 
@@ -205,6 +212,7 @@ menuentry "Perfix (800x600)" {
     module /boot/perfix.elf
     module /boot/boot.img
     module /boot/core.img
+    module /boot/sh.elf
     boot
 }
 
@@ -215,6 +223,7 @@ menuentry "Perfix (1024x768, 16-bit)" {
     module /boot/perfix.elf
     module /boot/boot.img
     module /boot/core.img
+    module /boot/sh.elf
     boot
 }
 
@@ -225,6 +234,7 @@ menuentry "Perfix (1024x768, 24-bit)" {
     module /boot/perfix.elf
     module /boot/boot.img
     module /boot/core.img
+    module /boot/sh.elf
     boot
 }
 
@@ -235,6 +245,7 @@ menuentry "Perfix (800x600, 16-bit)" {
     module /boot/perfix.elf
     module /boot/boot.img
     module /boot/core.img
+    module /boot/sh.elf
     boot
 }
 
@@ -245,6 +256,7 @@ menuentry "Perfix (VGA text mode)" {
     module /boot/perfix.elf
     module /boot/boot.img
     module /boot/core.img
+    module /boot/sh.elf
     boot
 }
 EOF

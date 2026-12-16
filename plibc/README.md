@@ -62,10 +62,10 @@ bash tools/build-plibc-csrc.sh
   `vfprintf`, `vsprintf`, `vsnprintf`, `puts`, `putchar` и потоки
   `FILE`: `fopen`, `fdopen`, `freopen`, `fclose`, `fread`, `fwrite`,
   `fgetc`, `fgets`, `fputc`, `fputs`, `fflush`, `fseek`, `ftell`, `feof`,
-  `ferror`, `fileno`, `ungetc`.
+  `ferror`, `fileno`, `ungetc`, `popen`, `pclose`.
 - `stdlib.h`: `malloc`, `calloc`, `realloc`, `free`, `exit`, `abort`,
   `atoi`, `atol`, `strtol`, `strtoul`, `strtoll`, `strtoull`, `strtod`,
-  `getenv`, `setenv`, `unsetenv`, `putenv`, `qsort`, `bsearch`.
+  `getenv`, `setenv`, `unsetenv`, `putenv`, `qsort`, `bsearch`, `system`.
 - `unistd.h`: `read`, `write`, `close`, `pipe`, `fsync`, `fdatasync`,
   `sync`, `dup`, `dup2`, `lseek`, `getcwd`, `unlink`,
   `isatty`, `ttyname`, `ttyname_r`, `sleep`, `usleep`, `alarm`, `pause`,
@@ -119,6 +119,21 @@ bash tools/build-plibc-csrc.sh
 - `audio.h`: неблокирующий вывод PCM через AC'97 —
   `perfix_audio_write()` и `perfix_audio_stop()`. Формат: 48 кГц,
   16 бит со знаком, стерео (чередующиеся L, R).
+
+## Пользовательская оболочка `/bin/sh`
+
+В `userspace/sh/sh.c` находится минимальная пользовательская оболочка,
+собираемая с `plibc` командой `bash tools/build-sh.sh` в
+`build/bin/sh.elf`. Она поддерживает `-c`, сценарии, интерактивный ввод,
+`;`/`&&`/`||`, конвейеры `|`, перенаправления `<`/`>`/`>>`, кавычки,
+`$VAR`/`$?`/`$$` и встроенные `cd`, `pwd`, `echo`, `export`, `unset`,
+`exit`, `exec`, `:`, `true`, `false`. Управляющих конструкций
+(`if`/`for`/`while`/функций), glob и фоновых заданий пока нет.
+
+`system(command)` и `popen(command, mode)` в `plibc` запускают
+`/bin/sh -c command`; при сборке установочного ISO i386 установщик
+записывает эту оболочку в `/bin/sh` устанавливаемой системы. На
+тестовых образах без установки `/bin/sh` нужно положить вручную.
 
 ## Системные вызовы
 

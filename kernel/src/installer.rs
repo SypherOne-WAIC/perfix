@@ -347,8 +347,24 @@ fn is_elf(bytes: &[u8]) -> bool {
     bytes.len() >= 4 && &bytes[..4] == b"\x7fELF"
 }
 
+/// Есть ли в начале ELF заголовок Multiboot 1 или Multiboot 2.
+///
+/// По нему ядро отличается от пользовательских ELF-модулей установщика
+/// (например, `/bin/sh`), которые тоже начинаются с `\x7fELF`.
+fn has_multiboot_header(bytes: &[u8]) -> bool {
+    let prefix = &bytes[..bytes.len().min(8192)];
+
+    prefix
+        .windows(4)
+        .any(|window| window == b"\x02\xb0\xad\x1b" || window == b"\xd6\x50\x52\xe8")
+}
+
 fn kernel_payload() -> Option<&'static [u8]> {
-    find_module(is_elf)
+    find_module(|bytes| is_elf(bytes) && has_multiboot_header(bytes))
+}
+
+fn shell_payload() -> Option<&'static [u8]> {
+    find_module(|bytes| is_elf(bytes) && !has_multiboot_header(bytes))
 }
 
 fn boot_image_payload() -> Option<&'static [u8]> {
@@ -702,6 +718,7 @@ pub fn install_with_format(
     let kernel = kernel_payload().ok_or(InstallError::NoPayload)?;
     let boot_image = boot_image_payload().ok_or(InstallError::NoPayload)?;
     let core_image = core_image_payload().ok_or(InstallError::NoPayload)?;
+    let shell = shell_payload();
 
     if boot_image.len() < 512 {
         return Err(InstallError::NoPayload);
@@ -819,6 +836,20 @@ pub fn install_with_format(
     filesystem
         .write_file_path(b"/etc/group", &group[..group_len])
         .map_err(|_| InstallError::AccountsWriteFailed)?;
+
+    // Пользовательская POSIX-оболочка /bin/sh, если она передана
+    // установочным носителем отдельным Multiboot-модулем.
+    if let Some(shell) = shell {
+        filesystem
+            .ensure_directory_path(b"/bin")
+            .map_err(|_| InstallError::SystemFilesWriteFailed)?;
+        filesystem
+            .write_file_path(b"/bin/sh", shell)
+            .map_err(|_| InstallError::SystemFilesWriteFailed)?;
+        filesystem
+            .set_mode_path(b"/bin/sh", 0o755)
+            .map_err(|_| InstallError::SystemFilesWriteFailed)?;
+    }
 
     // Часовой пояс, выбранный при установке. Ядро читает его при
     // следующей загрузке, поэтому часы сразу показывают местное время.

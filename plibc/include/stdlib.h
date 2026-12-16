@@ -38,7 +38,7 @@ long double strtold(const char *string, char **end);
 int abs(int value);
 long labs(long value);
 
-/* Внешние команды в Perfix не поддерживаются: system() всегда -1. */
+/* Запуск команды через /bin/sh -c; NULL проверяет наличие оболочки. */
 int system(const char *command);
 
 char *getenv(const char *name);
