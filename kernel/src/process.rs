@@ -510,6 +510,31 @@ pub fn set_current_resgid(rgid: u32, egid: u32, sgid: u32) -> Result<(), i32> {
     }
 }
 
+/// Применяет действие set-user-ID/set-group-ID битов при успешном
+/// `execve`: setuid меняет effective uid на владельца файла; setgid
+/// меняет effective gid, если вместе с ним выставлен бит группового
+/// исполнения (как в Linux). После этого effective-идентификаторы
+/// копируются в saved set-user-ID/set-group-ID, а real-идентификаторы
+/// остаются прежними.
+pub fn apply_exec_credentials(mode: u32, file_uid: u32, file_gid: u32) {
+    unsafe {
+        let Some(index) = find(CURRENT) else {
+            return;
+        };
+        let process = slot(index);
+
+        if mode & 0o4000 != 0 {
+            (*process).euid = file_uid;
+        }
+        if mode & 0o2000 != 0 && mode & 0o0010 != 0 {
+            (*process).egid = file_gid;
+        }
+
+        (*process).suid = (*process).euid;
+        (*process).sgid = (*process).egid;
+    }
+}
+
 /// `seteuid(euid)` — это `setreuid(-1, euid)`.
 pub fn set_current_euid(euid: u32) -> Result<(), i32> {
     set_current_reuid(UID_UNCHANGED, euid)

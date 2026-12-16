@@ -835,8 +835,18 @@ fn join_path(parts: &[&[u8]], out: &mut [u8; PATH_MAX]) -> Option<usize> {
 fn executable_exists(path: &[u8]) -> bool {
     let mut resolved = [0u8; PATH_MAX];
 
-    match parse_file_location(path, &mut resolved) {
-        Ok(location) => matches!(fs::file_size(&location), Ok(size) if size > 0),
+    let Ok(location) = parse_file_location(path, &mut resolved) else {
+        return false;
+    };
+
+    match fs::metadata(&location) {
+        // Символическую ссылку разыменует уже execve: здесь важно не
+        // отбросить её как «не обычный файл». Небольшая проверка через
+        // metadata не раздувает стек вызова execve.
+        Ok(metadata) if metadata.is_symlink() => true,
+        Ok(metadata) => {
+            metadata.mode & 0o170000 == 0o100000 && metadata.size > 0
+        }
         Err(_) => false,
     }
 }
