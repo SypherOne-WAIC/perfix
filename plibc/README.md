@@ -71,11 +71,16 @@ bash tools/build-plibc-csrc.sh
   `isatty`, `ttyname`, `ttyname_r`, `sleep`, `usleep`, `alarm`, `pause`,
   `getpid`, `getppid`, `getpgrp`, `setpgid`, `getpgid`, `setsid`,
   `getsid`, `setpgrp`, `sysconf`, `pathconf`, `fpathconf`, `confstr`,
-  `ctermid`, `fork`, `execve`, `execv`, `execvp`, `execl`, `execlp`,
-  `execle`, `environ` и константы `_SC_*`/`_PC_*`/`_CS_PATH`.
+  `ctermid`, `getlogin`, `fork`, `execve`, `execv`, `execvp`, `execl`,
+  `execlp`, `execle`, `environ` и константы `_SC_*`/`_PC_*`/`_CS_PATH`.
   `execvp` ищет файл по `PATH` (по умолчанию `/bin:/usr/bin`), а
   `setenv`/`unsetenv`/`putenv` изменяют окружение, передаваемое
   `execv`/`execvp` дочерним программам.
+- `pwd.h`, `grp.h`: `struct passwd`/`struct group`, `getpwnam`,
+  `getpwuid`, `getpwent`, `setpwent`, `endpwent`, `getgrnam`, `getgrgid`,
+  `getgrent`, `setgrent`, `endgrent` — чтение `/etc/passwd` и
+  `/etc/group` через VFS; `getlogin` возвращает имя по текущему UID
+  (для root без `/etc/passwd` — `root`).
 - `limits.h`: фактические пределы i386-профиля (`PATH_MAX = 512`,
   `NAME_MAX = 255`, `PIPE_BUF = 1024`) и минимальные гарантии
   `_POSIX_*`.

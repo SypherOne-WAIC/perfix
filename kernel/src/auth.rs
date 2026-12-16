@@ -429,6 +429,44 @@ pub fn build_accounts(
     Some(length)
 }
 
+/// Собирает `/etc/passwd` для установленной системы: `root` и
+/// выбранный при установке пользователь с UID/GID 1000.
+pub fn build_passwd(username: &[u8], out: &mut [u8]) -> Option<usize> {
+    if !valid_username(username) {
+        return None;
+    }
+
+    let mut length = 0usize;
+    push_bytes(out, &mut length, b"root:x:0:0:root:/root:/bin/sh\n")?;
+    push_bytes(out, &mut length, username)?;
+    push_bytes(out, &mut length, b":x:1000:1000:")?;
+    push_bytes(out, &mut length, username)?;
+    push_bytes(out, &mut length, b":/home/")?;
+    push_bytes(out, &mut length, username)?;
+    push_bytes(out, &mut length, b":/bin/sh\n")?;
+    Some(length)
+}
+
+/// Собирает `/etc/group` для установленной системы.
+pub fn build_group(username: &[u8], out: &mut [u8]) -> Option<usize> {
+    if !valid_username(username) {
+        return None;
+    }
+
+    let mut length = 0usize;
+    push_bytes(out, &mut length, b"root:x:0:root\nusers:x:1000:")?;
+    push_bytes(out, &mut length, username)?;
+    push_bytes(out, &mut length, b"\n")?;
+    Some(length)
+}
+
+fn push_bytes(out: &mut [u8], length: &mut usize, bytes: &[u8]) -> Option<()> {
+    for &byte in bytes {
+        push_byte(out, length, byte)?;
+    }
+    Some(())
+}
+
 /// Строка `/etc/users` в виде обычной соли и хеша.
 fn push_account(
     out: &mut [u8],

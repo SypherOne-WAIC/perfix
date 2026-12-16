@@ -13,6 +13,7 @@
 
 use core::ffi::{c_char, c_int};
 
+pub mod accounts;
 pub mod alloc;
 pub mod audio;
 pub mod dirent;
