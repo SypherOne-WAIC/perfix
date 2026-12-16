@@ -181,6 +181,13 @@ pub extern "C" fn syscall_handler(frame: *mut u32) {
                 registers[5],
             ) as u32;
         }
+        // creat(path, mode)
+        8 => {
+            registers[7] = crate::sysfile::creat(
+                registers[4],
+                registers[6],
+            ) as u32;
+        }
         // truncate(path, length)
         92 => {
             registers[7] =

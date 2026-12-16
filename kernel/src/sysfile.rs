@@ -64,9 +64,14 @@ const O_RDONLY: u32 = 0;
 const O_WRONLY: u32 = 0o1;
 const O_RDWR: u32 = 0o2;
 const O_CREAT: u32 = 0o100;
+const O_EXCL: u32 = 0o200;
+const O_NOCTTY: u32 = 0o400;
 const O_TRUNC: u32 = 0o1000;
 const O_APPEND: u32 = 0o2000;
 const O_NONBLOCK: u32 = 0o4000;
+const O_DSYNC: u32 = 0o10000;
+const O_SYNC: u32 = 0o4010000;
+const O_CLOEXEC: u32 = 0o2000000;
 
 const AT_FDCWD: i32 = -100;
 const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
@@ -122,6 +127,8 @@ struct File {
     writable: bool,
     append: bool,
     nonblock: bool,
+    /// Биты `O_SYNC`/`O_DSYNC`: сбрасывать файл после каждой записи.
+    sync: u32,
     console: bool,
     dirty: bool,
     /// Открыт ли каталог (тогда `read` не используется, работает `getdents64`).
@@ -147,6 +154,7 @@ const EMPTY_FILE: File = File {
     writable: false,
     append: false,
     nonblock: false,
+    sync: 0,
     console: false,
     dirty: false,
     directory: false,
@@ -808,10 +816,23 @@ fn release_description(index: usize) -> i32 {
 
 /// `open(path, flags, mode)`.
 pub fn open(path_pointer: u32, flags: u32, mode: u32) -> i32 {
+    if flags & 0o3 == 0o3 {
+        return -errno::EINVAL;
+    }
+
     let (path, length) = match read_path_string(path_pointer) {
         Ok(path) => path,
         Err(error) => return -error,
     };
+
+    let is_console = matches!(&path[..length], b"/dev/tty" | b"/dev/console");
+
+    if is_console
+        && flags & O_CREAT != 0
+        && flags & O_EXCL != 0
+    {
+        return -errno::EEXIST;
+    }
 
     if let Some(result) = console_open_path(&path[..length], flags) {
         if result < 0 {
@@ -842,18 +863,39 @@ fn open_tty_fd(flags: u32) -> i32 {
     };
 
     set_fd(fd, description);
-    set_fd_flags(fd, 0);
+    set_fd_flags(
+        fd,
+        if flags & O_CLOEXEC != 0 { FD_CLOEXEC } else { 0 },
+    );
     fd as i32
+}
+
+/// `creat(path, mode)` (номер Linux i386 8).
+pub fn creat(path_pointer: u32, mode: u32) -> i32 {
+    open(path_pointer, O_CREAT | O_WRONLY | O_TRUNC, mode)
 }
 
 /// `openat(dirfd, path, flags, mode)` (номер Linux i386 295).
 pub fn openat(dirfd: u32, path_pointer: u32, flags: u32, mode: u32) -> i32 {
+    if flags & 0o3 == 0o3 {
+        return -errno::EINVAL;
+    }
+
     let (path, length) = match read_path_string(path_pointer) {
         Ok(path) => path,
         Err(error) => return -error,
     };
 
     if path[..length].first() == Some(&b'/') {
+        let is_console = matches!(&path[..length], b"/dev/tty" | b"/dev/console");
+
+        if is_console
+            && flags & O_CREAT != 0
+            && flags & O_EXCL != 0
+        {
+            return -errno::EEXIST;
+        }
+
         if let Some(result) = console_open_path(&path[..length], flags) {
             if result < 0 {
                 return result;
@@ -869,8 +911,33 @@ pub fn openat(dirfd: u32, path_pointer: u32, flags: u32, mode: u32) -> i32 {
     open_from_location(location, flags, mode)
 }
 
-fn open_from_location(location: FileLocation, flags: u32, mode: u32) -> i32 {
+fn open_from_location(mut location: FileLocation, flags: u32, mode: u32) -> i32 {
     let credentials = current_credentials();
+    let create = flags & O_CREAT != 0;
+    let exclusive = flags & O_EXCL != 0;
+
+    // O_CREAT|O_EXCL не должен следовать по последней символической
+    // ссылке: любая существующая запись, включая висячую ссылку, даёт
+    // EEXIST, а целевой файл ссылки не создаётся.
+    if create && exclusive {
+        let candidate = match resolve_location(
+                location,
+                false,
+                credentials.fsuid,
+                credentials.fsgid,
+                credentials.group_list(),
+            ) {
+            Ok(candidate) => candidate,
+            Err(error) => return error,
+        };
+
+        match fs::metadata(&candidate) {
+            Ok(_) => return -errno::EEXIST,
+            Err(fs::TransferError::NotFound) => location = candidate,
+            Err(error) => return transfer_errno(error),
+        }
+    }
+
     let location = match resolve_location(
             location,
             true,
@@ -892,7 +959,6 @@ fn open_from_location(location: FileLocation, flags: u32, mode: u32) -> i32 {
     let access = flags & 0o3;
     let readable = access != O_WRONLY;
     let writable = access == O_WRONLY || access == O_RDWR;
-    let create = flags & O_CREAT != 0;
     let truncate = flags & O_TRUNC != 0;
 
     let mut directory = false;
@@ -997,6 +1063,7 @@ fn open_from_location(location: FileLocation, flags: u32, mode: u32) -> i32 {
     file.writable = writable;
     file.append = !directory && flags & O_APPEND != 0;
     file.nonblock = flags & O_NONBLOCK != 0;
+    file.sync = if directory { 0 } else { flags & (O_SYNC | O_DSYNC) };
     file.console = false;
     file.dirty = false;
     file.directory = directory;
@@ -1039,6 +1106,10 @@ fn open_from_location(location: FileLocation, flags: u32, mode: u32) -> i32 {
     }
 
     set_fd(fd, index as i16);
+    set_fd_flags(
+        fd,
+        if flags & O_CLOEXEC != 0 { FD_CLOEXEC } else { 0 },
+    );
     fd as i32
 }
 
@@ -1172,6 +1243,9 @@ pub fn fcntl(fd: u32, command: u32, argument: u32) -> i32 {
                 }
                 if file.nonblock {
                     status |= O_NONBLOCK;
+                }
+                if file.sync != 0 {
+                    status |= file.sync;
                 }
 
                 return (access | status) as i32;
@@ -1769,6 +1843,15 @@ pub fn write(fd: u32, pointer: u32, count: u32) -> i32 {
 
     file.offset = end as u64;
     file.dirty = true;
+
+    if file.sync != 0 {
+        let result = flush_file(file);
+
+        if result != 0 {
+            return result;
+        }
+    }
+
     count as i32
 }
 
