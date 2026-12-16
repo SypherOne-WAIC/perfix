@@ -562,6 +562,64 @@ pub extern "C" fn syscall_handler(frame: *mut u32) {
                 Err(error) => (-error) as u32,
             };
         }
+        // setreuid / setreuid32
+        70 | 203 => {
+            registers[7] = match crate::process::set_current_reuid(
+                registers[4],
+                registers[6],
+            ) {
+                Ok(()) => 0,
+                Err(error) => (-error) as u32,
+            };
+        }
+        // setregid / setregid32
+        71 | 204 => {
+            registers[7] = match crate::process::set_current_regid(
+                registers[4],
+                registers[6],
+            ) {
+                Ok(()) => 0,
+                Err(error) => (-error) as u32,
+            };
+        }
+        // setresuid / setresuid32
+        164 | 208 => {
+            registers[7] = match crate::process::set_current_resuid(
+                registers[4],
+                registers[6],
+                registers[5],
+            ) {
+                Ok(()) => 0,
+                Err(error) => (-error) as u32,
+            };
+        }
+        // getresuid / getresuid32
+        165 | 209 => {
+            registers[7] = crate::process::getresuid(
+                registers[4] as *mut u32,
+                registers[6] as *mut u32,
+                registers[5] as *mut u32,
+            ) as u32;
+        }
+        // setresgid / setresgid32
+        170 | 210 => {
+            registers[7] = match crate::process::set_current_resgid(
+                registers[4],
+                registers[6],
+                registers[5],
+            ) {
+                Ok(()) => 0,
+                Err(error) => (-error) as u32,
+            };
+        }
+        // getresgid / getresgid32
+        171 | 211 => {
+            registers[7] = crate::process::getresgid(
+                registers[4] as *mut u32,
+                registers[6] as *mut u32,
+                registers[5] as *mut u32,
+            ) as u32;
+        }
         // umask(mask)
         60 => {
             registers[7] = crate::process::set_current_umask(registers[4]);

@@ -242,9 +242,15 @@ pub fn current_parent() -> u32 {
 pub struct Credentials {
     pub uid: u32,
     pub euid: u32,
+    pub suid: u32,
     pub gid: u32,
     pub egid: u32,
+    pub sgid: u32,
 }
+
+/// Значение `-1` для аргументов `setreuid`/`setresuid` и их групп-аналогов:
+/// соответствующий идентификатор не меняется.
+pub const UID_UNCHANGED: u32 = u32::MAX;
 
 fn credentials_of_index(index: usize) -> Credentials {
     unsafe {
@@ -252,8 +258,10 @@ fn credentials_of_index(index: usize) -> Credentials {
         Credentials {
             uid: (*process).uid,
             euid: (*process).euid,
+            suid: (*process).suid,
             gid: (*process).gid,
             egid: (*process).egid,
+            sgid: (*process).sgid,
         }
     }
 }
@@ -265,8 +273,10 @@ pub fn current_credentials() -> Credentials {
             None => Credentials {
                 uid: 0,
                 euid: 0,
+                suid: 0,
                 gid: 0,
                 egid: 0,
+                sgid: 0,
             },
         }
     }
@@ -339,6 +349,236 @@ pub fn set_current_gid(gid: u32) -> Result<(), i32> {
             Err(errno::EPERM)
         }
     }
+}
+
+/// `setreuid(ruid, euid)`: привилегированный процесс меняет real/effective
+/// свободно, остальные — в пределах real/effective/saved. Если меняется
+/// real или effective (не на прежний real), saved становится новым
+/// effective. `UID_UNCHANGED` оставляет аргумент без изменений.
+pub fn set_current_reuid(ruid: u32, euid: u32) -> Result<(), i32> {
+    unsafe {
+        let Some(index) = find(CURRENT) else {
+            return Err(errno::EPERM);
+        };
+        let process = slot(index);
+        let old_uid = (*process).uid;
+        let old_euid = (*process).euid;
+        let old_suid = (*process).suid;
+
+        if old_euid != 0 {
+            if ruid != UID_UNCHANGED && ruid != old_uid && ruid != old_euid {
+                return Err(errno::EPERM);
+            }
+            if euid != UID_UNCHANGED
+                && euid != old_uid
+                && euid != old_euid
+                && euid != old_suid
+            {
+                return Err(errno::EPERM);
+            }
+        }
+
+        let new_uid = if ruid == UID_UNCHANGED { old_uid } else { ruid };
+        let new_euid = if euid == UID_UNCHANGED { old_euid } else { euid };
+        let new_suid = if ruid != UID_UNCHANGED
+            || (euid != UID_UNCHANGED && euid != old_uid)
+        {
+            new_euid
+        } else {
+            old_suid
+        };
+
+        (*process).uid = new_uid;
+        (*process).euid = new_euid;
+        (*process).suid = new_suid;
+        Ok(())
+    }
+}
+
+/// `setregid(rgid, egid)` — аналог `setreuid` для группы.
+pub fn set_current_regid(rgid: u32, egid: u32) -> Result<(), i32> {
+    unsafe {
+        let Some(index) = find(CURRENT) else {
+            return Err(errno::EPERM);
+        };
+        let process = slot(index);
+        let old_gid = (*process).gid;
+        let old_egid = (*process).egid;
+        let old_sgid = (*process).sgid;
+
+        if (*process).euid != 0 {
+            if rgid != UID_UNCHANGED && rgid != old_gid && rgid != old_egid {
+                return Err(errno::EPERM);
+            }
+            if egid != UID_UNCHANGED
+                && egid != old_gid
+                && egid != old_egid
+                && egid != old_sgid
+            {
+                return Err(errno::EPERM);
+            }
+        }
+
+        let new_gid = if rgid == UID_UNCHANGED { old_gid } else { rgid };
+        let new_egid = if egid == UID_UNCHANGED { old_egid } else { egid };
+        let new_sgid = if rgid != UID_UNCHANGED
+            || (egid != UID_UNCHANGED && egid != old_gid)
+        {
+            new_egid
+        } else {
+            old_sgid
+        };
+
+        (*process).gid = new_gid;
+        (*process).egid = new_egid;
+        (*process).sgid = new_sgid;
+        Ok(())
+    }
+}
+
+/// `setresuid(ruid, euid, suid)`: привилегированный процесс задаёт любые
+/// значения, остальные — только из текущих real/effective/saved. `-1`
+/// оставляет соответствующее поле без изменений.
+pub fn set_current_resuid(ruid: u32, euid: u32, suid: u32) -> Result<(), i32> {
+    unsafe {
+        let Some(index) = find(CURRENT) else {
+            return Err(errno::EPERM);
+        };
+        let process = slot(index);
+        let old_uid = (*process).uid;
+        let old_euid = (*process).euid;
+        let old_suid = (*process).suid;
+
+        if old_euid != 0 {
+            let allowed = |value: u32| {
+                value == UID_UNCHANGED
+                    || value == old_uid
+                    || value == old_euid
+                    || value == old_suid
+            };
+            if !allowed(ruid) || !allowed(euid) || !allowed(suid) {
+                return Err(errno::EPERM);
+            }
+        }
+
+        if ruid != UID_UNCHANGED {
+            (*process).uid = ruid;
+        }
+        if euid != UID_UNCHANGED {
+            (*process).euid = euid;
+        }
+        if suid != UID_UNCHANGED {
+            (*process).suid = suid;
+        }
+        Ok(())
+    }
+}
+
+/// `setresgid(rgid, egid, sgid)` — аналог `setresuid` для группы.
+pub fn set_current_resgid(rgid: u32, egid: u32, sgid: u32) -> Result<(), i32> {
+    unsafe {
+        let Some(index) = find(CURRENT) else {
+            return Err(errno::EPERM);
+        };
+        let process = slot(index);
+        let old_gid = (*process).gid;
+        let old_egid = (*process).egid;
+        let old_sgid = (*process).sgid;
+
+        if (*process).euid != 0 {
+            let allowed = |value: u32| {
+                value == UID_UNCHANGED
+                    || value == old_gid
+                    || value == old_egid
+                    || value == old_sgid
+            };
+            if !allowed(rgid) || !allowed(egid) || !allowed(sgid) {
+                return Err(errno::EPERM);
+            }
+        }
+
+        if rgid != UID_UNCHANGED {
+            (*process).gid = rgid;
+        }
+        if egid != UID_UNCHANGED {
+            (*process).egid = egid;
+        }
+        if sgid != UID_UNCHANGED {
+            (*process).sgid = sgid;
+        }
+        Ok(())
+    }
+}
+
+/// `seteuid(euid)` — это `setreuid(-1, euid)`.
+pub fn set_current_euid(euid: u32) -> Result<(), i32> {
+    set_current_reuid(UID_UNCHANGED, euid)
+}
+
+/// `setegid(egid)` — это `setregid(-1, egid)`.
+pub fn set_current_egid(egid: u32) -> Result<(), i32> {
+    set_current_regid(UID_UNCHANGED, egid)
+}
+
+/// Значения `getresuid`: `(ruid, euid, suid)`.
+pub fn current_resuid() -> (u32, u32, u32) {
+    let credentials = current_credentials();
+    (credentials.uid, credentials.euid, credentials.suid)
+}
+
+/// Значения `getresgid`: `(rgid, egid, sgid)`.
+pub fn current_resgid() -> (u32, u32, u32) {
+    let credentials = current_credentials();
+    (credentials.gid, credentials.egid, credentials.sgid)
+}
+
+fn write_ids_to_user(
+    first: *mut u32,
+    second: *mut u32,
+    third: *mut u32,
+    values: (u32, u32, u32),
+) -> i32 {
+    let first_pointer = first as u32;
+    let second_pointer = second as u32;
+    let third_pointer = third as u32;
+
+    if !crate::usercopy::access(first_pointer, 4, true)
+        || !crate::usercopy::access(second_pointer, 4, true)
+        || !crate::usercopy::access(third_pointer, 4, true)
+    {
+        return -errno::EFAULT;
+    }
+
+    let first_bytes = values.0.to_le_bytes();
+    let second_bytes = values.1.to_le_bytes();
+    let third_bytes = values.2.to_le_bytes();
+
+    if crate::usercopy::copy_to_user(first_pointer, &first_bytes)
+        && crate::usercopy::copy_to_user(second_pointer, &second_bytes)
+        && crate::usercopy::copy_to_user(third_pointer, &third_bytes)
+    {
+        0
+    } else {
+        -errno::EFAULT
+    }
+}
+
+/// `getresuid(ruid *, euid *, suid *)` (номера 165/209).
+pub fn getresuid(
+    ruid: *mut u32,
+    euid: *mut u32,
+    suid: *mut u32,
+) -> i32 {
+    write_ids_to_user(ruid, euid, suid, current_resuid())
+}
+
+/// `getresgid(rgid *, egid *, sgid *)` (номера 171/211).
+pub fn getresgid(
+    rgid: *mut u32,
+    egid: *mut u32,
+    sgid: *mut u32,
+) -> i32 {
+    write_ids_to_user(rgid, egid, sgid, current_resgid())
 }
 
 /// Стиль текущего процесса.

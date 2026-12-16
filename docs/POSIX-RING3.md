@@ -301,6 +301,18 @@ ring 0, отдельные адресные пространства, табли
   (60) работают с идентификаторами процесса; root меняет все три
   идентификатора, остальные — только эффективный в пределах
   real/saved;
+- добавлены `setreuid`/`setregid` (70/71 и 203/204),
+  `setresuid`/`setresgid` (164/170 и 208/210) и
+  `getresuid`/`getresgid` (165/171 и 209/211): привилегированный
+  процесс (effective uid 0) задаёт идентификаторы свободно, остальные
+  могут менять real только на текущие real/effective, effective — на
+  real/effective/saved; `setreuid`/`setregid` при смене real или
+  effective (не на прежний real) обновляют saved до нового effective,
+  `setresuid`/`setresgid` меняют переданные поля и оставляют `-1` без
+  изменений; `getresuid`/`getresgid` пишут три значения в память
+  программы и возвращают `-EFAULT` при недоступном указателе;
+- `seteuid`/`setegid` реализованы в `plibc` через
+  `setreuid(-1, euid)`/`setregid(-1, egid)`;
 - `open` при создании, `mkdir` применяют `mode & ~umask`; новые inode
   ext4 получают владельца и группу создающего процесса;
 - при поиске по пути проверяется право `x` на каждом каталоге-префиксе,
@@ -314,7 +326,8 @@ ring 0, отдельные адресные пространства, табли
   бит `x`;
 - `plibc` предоставляет обёртки `access`, `umask`, `chmod`/`fchmod`,
   `chown`/`fchown`, `getuid`/`geteuid`/`getgid`/`getegid`,
-  `setuid`/`setgid`.
+  `setuid`/`setgid`/`seteuid`/`setegid`, `setreuid`/`setregid`,
+  `setresuid`/`setresgid` и `getresuid`/`getresgid`.
 
 ### Системные вызовы
 
@@ -351,8 +364,10 @@ ring 0, отдельные адресные пространства, табли
   `readlinkat` (305), `fchmodat` (306), `faccessat` (307),
   `statx` (383), `faccessat2` (439) и `fchmodat2` (452) реализуют
   базовые операции VFS над ext4/exFAT;
-- `setuid`/`setgid`, `getuid`/`geteuid`/`getgid`/`getegid`, `umask`,
-  `access`, `chown`/`fchown` проверяют права по uid/gid процесса;
+- `setuid`/`setgid`, `setreuid`/`setregid`, `setresuid`/`setresgid`,
+  `getuid`/`geteuid`/`getgid`/`getegid`, `getresuid`/`getresgid`,
+  `umask`, `access`, `chown`/`fchown` проверяют права по uid/gid
+  процесса;
 - `0x503` (`spawn_async`) загружает ELF в отдельное адресное
   пространство и сразу возвращает PID ребёнка, не дожидаясь его
   завершения;
@@ -485,6 +500,15 @@ ring 0, отдельные адресные пространства, табли
   `AT_EMPTY_PATH`), зарезервированной маской и ошибками; а также
   четырёхаргументные `plibc` `fchmodat`/`faccessat` и `statx` —
   успешно; `e2fsck -fn` после прогона не находит ошибок;
+- `cred.elf`: `getresuid`/`getresgid` (включая `-EFAULT` для `NULL` и
+  недоступного указателя), `setreuid`/`setregid`, `setresuid`/
+  `setresgid`, `seteuid`/`setegid`, `setuid`/`setgid`, переходы
+  real/effective/saved для root и непривилегированного процесса,
+  запрет `-EPERM` на чужие идентификаторы, обновление saved при
+  `setreuid`, проверка `access` по real uid против `faccessat` с
+  `AT_EACCESS` по effective uid, наследование идентификаторов и
+  окончательный сброс root через `setuid(1000)` — успешно;
+  `e2fsck -fn` после прогона не находит ошибок;
 - `plibc_test.elf` — стартует и проходит memory/strings/alloc/files;
   остаётся отдельное расхождение в `snprintf("%-5s")` (строка 97),
   не связанное с ring 3.
@@ -513,9 +537,10 @@ ring 0, отдельные адресные пространства, табли
   старые `stat`/`getdents` обрезают 64-битные поля до 32/16 бит и не
   содержат `d_type`; `plibc` `opendir` кэширует содержимое каталога в
   памяти; `statx` отдаёт только `STATX_BASIC_STATS` с посекундными
-  временами (`tv_nsec = 0`) и без `btime`/атрибутов; `AT_EACCESS` и
-  `faccessat2` проверяют effective uid/gid, но отдельных вызовов
-  `seteuid`/`setreuid` для их разведения с real пока нет;
+  временами (`tv_nsec = 0`) и без `btime`/атрибутов; модель привилегий
+  по-прежнему упрощённая: root определяется как effective uid 0 (без
+  capabilities), `execve` не обрабатывает set-user-ID/set-group-ID биты
+  файлов, а `setfsuid`/`setfsgid` и дополнительные группы отсутствуют;
 - открытый файл помнит путь, а не inode: `fstat64` после `unlink`
   переразрешает путь и может вернуть `-ENOENT`; размер каталога в
   `stat64` отдаётся как 0;
@@ -535,6 +560,6 @@ ring 0, отдельные адресные пространства, табли
    `execve`, `pipe`, `dup2` и новые операции над каталогами.
 2. Добавить вытеснение по таймеру, настоящие состояния сна и сигналы.
 3. Дополнить VFS: наносекундные времена в ext4 (и в `statx`), снятие
-   ограничения 512 КиБ для `truncate`/записываемых файлов, а также
-   `seteuid`/`setreuid`/`setresuid` и `setegid`/`setregid`/`setresgid`
-   для полноценной проверки real/effective идентификаторов.
+   ограничения 512 КиБ для `truncate`/записываемых файлов, обработку
+   set-user-ID/set-group-ID битов в `execve` и дополнительные группы
+   процесса.
