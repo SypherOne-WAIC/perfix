@@ -92,6 +92,8 @@ pub struct Process {
     pub session: u32,
     /// Был ли успешный `execve` после `fork` (для `setpgid`).
     pub did_exec: bool,
+    /// Была ли группа процессов осиротевшей при последней проверке.
+    pub group_orphaned: bool,
     /// Состояние сигналов процесса.
     pub signals: crate::signals::SignalState,
     /// Абсолютный срок `alarm` в тактах TSC; 0 — таймер не запущен.
@@ -139,6 +141,7 @@ const EMPTY: Process = Process {
     pgrp: 0,
     session: 0,
     did_exec: false,
+    group_orphaned: false,
     signals: crate::signals::SignalState::new(),
     alarm_deadline: 0,
     term_signal: 0,
@@ -242,6 +245,7 @@ pub fn init() {
             pgrp: KERNEL_PID,
             session: KERNEL_PID,
             did_exec: false,
+            group_orphaned: false,
             signals: crate::signals::SignalState::new(),
             alarm_deadline: 0,
             term_signal: 0,
@@ -386,8 +390,12 @@ pub fn setsid() -> i32 {
 
         (*process).session = CURRENT;
         (*process).pgrp = CURRENT;
-        CURRENT as i32
+        (*process).group_orphaned = false;
     }
+
+    refresh_orphaned_groups();
+
+    unsafe { CURRENT as i32 }
 }
 
 /// `setpgid(pid, pgid)` (номер Linux i386 57).
@@ -463,8 +471,109 @@ pub fn setpgid(pid: i32, pgid: i32) -> i32 {
             }
         }
 
-        (*target).pgrp = new_pgid;
-        0
+        if (*target).pgrp != new_pgid {
+            (*target).pgrp = new_pgid;
+            (*target).group_orphaned = false;
+        }
+    }
+
+    refresh_orphaned_groups();
+    0
+}
+
+/// Возвращает группу и сессию живого родителя (зомби считается
+/// завершившимся).
+fn live_parent_group(parent_pid: u32) -> Option<(u32, u32)> {
+    unsafe {
+        let index = find(parent_pid)?;
+        let parent = slot(index);
+
+        if matches!((*parent).state, State::Free | State::Zombie) {
+            return None;
+        }
+
+        Some(((*parent).pgrp, (*parent).session))
+    }
+}
+
+/// Пересчитывает осиротевшие группы процессов.
+///
+/// Группа осиротела, если у каждого её члена либо нет живого родителя,
+/// либо родитель находится в той же группе, либо родитель принадлежит
+/// другой сессии. Если группа только что стала осиротевшей и в ней есть
+/// остановленные процессы, им посылаются `SIGHUP`, затем `SIGCONT`.
+fn refresh_orphaned_groups() {
+    unsafe {
+        let mut visited = [false; MAX_PROCESSES];
+
+        for index in 0..MAX_PROCESSES {
+            if visited[index] {
+                continue;
+            }
+
+            let entry = slot(index);
+
+            if matches!((*entry).state, State::Free | State::Zombie) {
+                visited[index] = true;
+                continue;
+            }
+
+            let pgrp = (*entry).pgrp;
+            let session = (*entry).session;
+            let mut members = [false; MAX_PROCESSES];
+            let mut was_orphaned = false;
+            let mut is_orphaned = true;
+            let mut has_stopped = false;
+
+            for other in 0..MAX_PROCESSES {
+                if visited[other] {
+                    continue;
+                }
+
+                let candidate = slot(other);
+
+                if matches!((*candidate).state, State::Free | State::Zombie)
+                    || (*candidate).pgrp != pgrp
+                    || (*candidate).session != session
+                {
+                    continue;
+                }
+
+                members[other] = true;
+                was_orphaned |= (*candidate).group_orphaned;
+
+                if (*candidate).state == State::Stopped {
+                    has_stopped = true;
+                }
+
+                if let Some((parent_pgrp, parent_session)) =
+                    live_parent_group((*candidate).parent)
+                {
+                    if parent_session == session && parent_pgrp != pgrp {
+                        is_orphaned = false;
+                    }
+                }
+            }
+
+            for other in 0..MAX_PROCESSES {
+                if members[other] {
+                    visited[other] = true;
+                    (*slot(other)).group_orphaned = is_orphaned;
+                }
+            }
+
+            if !was_orphaned && is_orphaned && has_stopped {
+                crate::signals::send_group_signal(pgrp, crate::signals::SIGHUP);
+                crate::signals::send_group_signal(pgrp, crate::signals::SIGCONT);
+            }
+        }
+    }
+}
+
+/// Уведомляет терминал о завершении лидера сессии.
+fn release_controlling_terminal(pid: u32, session: u32) {
+    if pid == session {
+        crate::tty::on_session_leader_exit(session);
     }
 }
 
@@ -1056,6 +1165,7 @@ pub fn create(parent: u32, style: Style) -> Option<u32> {
             let mut group_count = 0usize;
             let mut pgrp = pid;
             let mut session = pid;
+            let mut group_orphaned = false;
             let mut signals = crate::signals::SignalState::new();
 
             if let Some(parent_index) = find(parent) {
@@ -1077,6 +1187,7 @@ pub fn create(parent: u32, style: Style) -> Option<u32> {
                 group_count = (*parent_process).group_count;
                 pgrp = (*parent_process).pgrp;
                 session = (*parent_process).session;
+                group_orphaned = (*parent_process).group_orphaned;
                 // Обработчики и маска наследуются при fork; ожидающие
                 // сигналы и alarm ребёнку не передаются.
                 signals = (*parent_process).signals;
@@ -1116,6 +1227,7 @@ pub fn create(parent: u32, style: Style) -> Option<u32> {
                 pgrp,
                 session,
                 did_exec: false,
+                group_orphaned,
                 signals,
                 alarm_deadline: 0,
                 term_signal: 0,
@@ -1387,6 +1499,12 @@ pub fn stop_current(signal: u32) {
 
 fn finish_process(code: i32, term_signal: u32) {
     let pid = current_pid();
+    let session = unsafe {
+        match find(pid) {
+            Some(index) => (*slot(index)).session,
+            None => 0,
+        }
+    };
     crate::sysfile::close_process(pid);
 
     unsafe {
@@ -1413,6 +1531,9 @@ fn finish_process(code: i32, term_signal: u32) {
             crate::signals::notify_child_exit(parent);
         }
     }
+
+    release_controlling_terminal(pid, session);
+    refresh_orphaned_groups();
 }
 
 /// Завершает текущий процесс, оставляя его зомби до `wait`.
