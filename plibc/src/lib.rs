@@ -26,6 +26,7 @@ pub mod stdlib;
 pub mod string;
 pub mod syscall;
 pub mod termios;
+pub mod times;
 pub mod unistd;
 pub mod wait;
 

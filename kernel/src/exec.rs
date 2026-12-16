@@ -502,6 +502,7 @@ fn run_loaded(
     let parent_pid = crate::process::current_pid();
     let previous_esp0 = crate::gdt::set_kernel_stack(loaded.kernel_stack);
     crate::process::set_current(loaded.pid);
+    crate::process::begin_user_execution();
 
     unsafe {
         RUNNING = true;

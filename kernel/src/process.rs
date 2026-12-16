@@ -110,6 +110,16 @@ pub struct Process {
     pub signal_restore_mask: u32,
     /// Активна ли отложенная маска `sigsuspend`.
     pub signal_restore_active: bool,
+    /// Время в user mode и в ядре, накопленное процессом (в тактах TSC).
+    pub utime_tsc: u64,
+    pub stime_tsc: u64,
+    /// Время, накопленное дождавшимися дочерними процессами.
+    pub cutime_tsc: u64,
+    pub cstime_tsc: u64,
+    /// Начало текущего интервала учёта; 0 — процесс не выполняется.
+    pub last_tsc: u64,
+    /// Выполняется ли сейчас системный вызов процесса.
+    pub in_syscall: bool,
 }
 
 const EMPTY: Process = Process {
@@ -150,6 +160,12 @@ const EMPTY: Process = Process {
     continue_event: false,
     signal_restore_mask: 0,
     signal_restore_active: false,
+    utime_tsc: 0,
+    stime_tsc: 0,
+    cutime_tsc: 0,
+    cstime_tsc: 0,
+    last_tsc: 0,
+    in_syscall: false,
 };
 
 static mut TABLE: [Process; MAX_PROCESSES] = [EMPTY; MAX_PROCESSES];
@@ -254,6 +270,12 @@ pub fn init() {
             continue_event: false,
             signal_restore_mask: 0,
             signal_restore_active: false,
+            utime_tsc: 0,
+            stime_tsc: 0,
+            cutime_tsc: 0,
+            cstime_tsc: 0,
+            last_tsc: 0,
+            in_syscall: false,
         };
 
         NEXT_PID = KERNEL_PID + 1;
@@ -1135,7 +1157,187 @@ pub fn set_current(pid: u32) {
     }
 }
 
-/// Выделяет процесс с указанным родителем.
+/// Частота `times(2)` в POSIX/Linux i386.
+pub const CLK_TCK: u64 = 100;
+
+/// Переводит такты TSC в единицы `CLK_TCK` без переполнения.
+fn tsc_to_clock(ticks: u64) -> u32 {
+    let frequency = crate::timer::frequency();
+    let whole = ticks / frequency;
+    let remainder = ticks % frequency;
+    let value = whole
+        .saturating_mul(CLK_TCK)
+        .saturating_add(remainder.saturating_mul(CLK_TCK) / frequency);
+
+    value.min(u32::MAX as u64) as u32
+}
+
+/// Переводит такты TSC в секунды и микросекунды для `getrusage`.
+fn tsc_to_timeval(ticks: u64) -> (u32, u32) {
+    let frequency = crate::timer::frequency();
+    let seconds = (ticks / frequency).min(u32::MAX as u64) as u32;
+    let remainder = ticks % frequency;
+    let micros = remainder.saturating_mul(1_000_000) / frequency;
+
+    (seconds, micros as u32)
+}
+
+/// Добавляет текущему интервалу процесса время до момента `now`.
+fn account_process_time(index: usize, now: u64) {
+    unsafe {
+        let entry = slot(index);
+
+        if (*entry).last_tsc == 0 {
+            (*entry).last_tsc = now;
+            return;
+        }
+
+        let delta = now.wrapping_sub((*entry).last_tsc);
+
+        if (*entry).in_syscall {
+            (*entry).stime_tsc = (*entry).stime_tsc.saturating_add(delta);
+        } else {
+            (*entry).utime_tsc = (*entry).utime_tsc.saturating_add(delta);
+        }
+
+        (*entry).last_tsc = now;
+    }
+}
+
+/// Отмечает вход процесса в системный вызов.
+pub fn account_syscall_enter() {
+    let now = crate::timer::rdtsc();
+
+    unsafe {
+        if let Some(index) = find(CURRENT) {
+            account_process_time(index, now);
+            let entry = slot(index);
+            (*entry).in_syscall = true;
+            (*entry).last_tsc = now;
+        }
+    }
+}
+
+/// Отмечает возврат из системного вызова в user mode.
+pub fn account_syscall_leave() {
+    let now = crate::timer::rdtsc();
+
+    unsafe {
+        if let Some(index) = find(CURRENT) {
+            account_process_time(index, now);
+            let entry = slot(index);
+            (*entry).in_syscall = false;
+            (*entry).last_tsc = now;
+        }
+    }
+}
+
+/// Начинает учёт времени синхронного процесса перед входом в ring 3.
+pub fn begin_user_execution() {
+    unsafe {
+        if let Some(index) = find(CURRENT) {
+            let entry = slot(index);
+            (*entry).in_syscall = false;
+            (*entry).last_tsc = crate::timer::rdtsc();
+        }
+    }
+}
+
+/// Переносит время завершившегося ребёнка в счётчики родителя.
+fn accumulate_child_times(parent: u32, child: *const Process) {
+    unsafe {
+        let Some(parent_index) = find(parent) else {
+            return;
+        };
+
+        let parent_entry = slot(parent_index);
+        (*parent_entry).cutime_tsc = (*parent_entry)
+            .cutime_tsc
+            .saturating_add((*child).utime_tsc)
+            .saturating_add((*child).cutime_tsc);
+        (*parent_entry).cstime_tsc = (*parent_entry)
+            .cstime_tsc
+            .saturating_add((*child).stime_tsc)
+            .saturating_add((*child).cstime_tsc);
+    }
+}
+
+/// `times(struct tms *)` (номер Linux i386 43).
+pub fn times(pointer: u32) -> i32 {
+    let (utime, stime, cutime, cstime) = unsafe {
+        match find(CURRENT) {
+            Some(index) => {
+                let entry = slot(index);
+                (
+                    (*entry).utime_tsc,
+                    (*entry).stime_tsc,
+                    (*entry).cutime_tsc,
+                    (*entry).cstime_tsc,
+                )
+            }
+            None => (0, 0, 0, 0),
+        }
+    };
+
+    if pointer != 0 {
+        let values = [
+            tsc_to_clock(utime),
+            tsc_to_clock(stime),
+            tsc_to_clock(cutime),
+            tsc_to_clock(cstime),
+        ];
+
+        for (offset, value) in values.iter().enumerate() {
+            if !crate::usercopy::write_u32(
+                pointer.wrapping_add((offset * 4) as u32),
+                *value,
+            ) {
+                return -errno::EFAULT;
+            }
+        }
+    }
+
+    crate::timer::elapsed_ticks(CLK_TCK).min(i32::MAX as u64) as i32
+}
+
+/// `getrusage(who, struct rusage *)` (номер Linux i386 77).
+pub fn getrusage(who: i32, pointer: u32) -> i32 {
+    if pointer == 0 {
+        return -errno::EFAULT;
+    }
+
+    let (user_ticks, system_ticks) = unsafe {
+        match find(CURRENT) {
+            Some(index) => {
+                let entry = slot(index);
+
+                match who {
+                    0 | 1 => ((*entry).utime_tsc, (*entry).stime_tsc),
+                    -1 => ((*entry).cutime_tsc, (*entry).cstime_tsc),
+                    _ => return -errno::EINVAL,
+                }
+            }
+            None => (0, 0),
+        }
+    };
+
+    let mut usage = [0u8; 72];
+    let (utime_sec, utime_usec) = tsc_to_timeval(user_ticks);
+    let (stime_sec, stime_usec) = tsc_to_timeval(system_ticks);
+
+    usage[0..4].copy_from_slice(&utime_sec.to_le_bytes());
+    usage[4..8].copy_from_slice(&utime_usec.to_le_bytes());
+    usage[8..12].copy_from_slice(&stime_sec.to_le_bytes());
+    usage[12..16].copy_from_slice(&stime_usec.to_le_bytes());
+
+    if !crate::usercopy::copy_to_user(pointer, &usage) {
+        return -errno::EFAULT;
+    }
+
+    0
+}
+
+/// Выделяет процесс с указанным родителем./// Выделяет процесс с указанным родителем.
 ///
 /// Планируемый процесс создаётся готовым (`Ready`), синхронный — сразу
 /// текущим (`Running`), потому что его запускает тот же вызов.
@@ -1238,6 +1440,12 @@ pub fn create(parent: u32, style: Style) -> Option<u32> {
                 continue_event: false,
                 signal_restore_mask: 0,
                 signal_restore_active: false,
+                utime_tsc: 0,
+                stime_tsc: 0,
+                cutime_tsc: 0,
+                cstime_tsc: 0,
+                last_tsc: 0,
+                in_syscall: false,
             };
 
             return Some(pid);
@@ -1552,6 +1760,12 @@ fn reap_kernel_orphans() {
 
 fn finish_process(code: i32, term_signal: u32) {
     let pid = current_pid();
+    unsafe {
+        if let Some(index) = find(pid) {
+            account_process_time(index, crate::timer::rdtsc());
+            (*slot(index)).last_tsc = 0;
+        }
+    }
     let session = unsafe {
         match find(pid) {
             Some(index) => (*slot(index)).session,
@@ -1640,6 +1854,7 @@ pub fn reap_child(parent: u32, target: i32) -> Option<(u32, i32, u32)> {
             let style = (*entry).style;
             let stack_top = (*entry).stack_top;
 
+            accumulate_child_times(parent, entry);
             crate::sysfile::close_process(pid);
 
             if style == Style::Scheduled && stack_top != 0 {
@@ -1660,7 +1875,13 @@ pub fn reap(pid: u32) {
 
     unsafe {
         if let Some(index) = find(pid) {
-            *slot(index) = EMPTY;
+            let entry = slot(index);
+
+            if (*entry).state == State::Zombie && (*entry).parent != 0 {
+                accumulate_child_times((*entry).parent, entry);
+            }
+
+            *entry = EMPTY;
         }
     }
 }
@@ -1706,7 +1927,15 @@ fn switch_to(from: u32, to: u32) {
             None => return,
         };
 
+        let now = crate::timer::rdtsc();
+
+        if let Some(from_index) = find(from) {
+            account_process_time(from_index, now);
+            (*slot(from_index)).last_tsc = 0;
+        }
+
         let to_entry = slot(to_index);
+        (*to_entry).last_tsc = now;
         let to_esp = (*to_entry).kernel_esp;
         let to_stack = (*to_entry).stack_top;
         let to_space = (*to_entry).space;

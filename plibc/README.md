@@ -81,6 +81,9 @@ bash tools/build-plibc-csrc.sh
   `sigsuspend`.
 - `time.h`: `time`, `clock`, `nanosleep`, `localtime`/`gmtime`/`mktime`
   и `strftime`.
+- `sys/times.h`: `struct tms` и `times`; `sys/resource.h`: `struct rusage`,
+  `RUSAGE_SELF`/`RUSAGE_CHILDREN`/`RUSAGE_THREAD` и `getrusage` (на i386
+  через системные вызовы 43 и 77; на других архитектурах — заглушки).
 - `sys/wait.h`: `wait`, `waitpid`, `wait3`, `wait4`, `WNOHANG`,
   `WUNTRACED`, `WCONTINUED` и макросы `WIF*`/`W*STATUS`/`WTERMSIG`.
 - `fcntl.h`: `open`, `openat`, `fcntl` (`F_GETFD`/`F_SETFD`,
