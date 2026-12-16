@@ -65,13 +65,17 @@ bash tools/build-plibc-csrc.sh
   `ferror`, `fileno`, `ungetc`.
 - `stdlib.h`: `malloc`, `calloc`, `realloc`, `free`, `exit`, `abort`,
   `atoi`, `atol`, `strtol`, `strtoul`, `strtoll`, `strtoull`, `strtod`,
-  `getenv`, `qsort`, `bsearch`.
+  `getenv`, `setenv`, `unsetenv`, `putenv`, `qsort`, `bsearch`.
 - `unistd.h`: `read`, `write`, `close`, `pipe`, `fsync`, `fdatasync`,
   `sync`, `dup`, `dup2`, `lseek`, `getcwd`, `unlink`,
   `isatty`, `ttyname`, `ttyname_r`, `sleep`, `usleep`, `alarm`, `pause`,
   `getpid`, `getppid`, `getpgrp`, `setpgid`, `getpgid`, `setsid`,
   `getsid`, `setpgrp`, `sysconf`, `pathconf`, `fpathconf`, `confstr`,
-  `ctermid` и константы `_SC_*`/`_PC_*`/`_CS_PATH`.
+  `ctermid`, `fork`, `execve`, `execv`, `execvp`, `execl`, `execlp`,
+  `execle`, `environ` и константы `_SC_*`/`_PC_*`/`_CS_PATH`.
+  `execvp` ищет файл по `PATH` (по умолчанию `/bin:/usr/bin`), а
+  `setenv`/`unsetenv`/`putenv` изменяют окружение, передаваемое
+  `execv`/`execvp` дочерним программам.
 - `limits.h`: фактические пределы i386-профиля (`PATH_MAX = 512`,
   `NAME_MAX = 255`, `PIPE_BUF = 1024`) и минимальные гарантии
   `_POSIX_*`.
@@ -118,15 +122,20 @@ bash tools/build-plibc-csrc.sh
 | Номер | Вызов | Аргументы |
 |-------|-------|-----------|
 | 1 | `exit` | `ebx` — код возврата |
+| 2 | `fork` | — |
 | 3 | `read` | `ebx` — fd, `ecx` — буфер, `edx` — длина |
 | 4 | `write` | `ebx` — fd, `ecx` — буфер, `edx` — длина |
 | 5 | `open` | `ebx` — путь, `ecx` — флаги, `edx` — режим |
 | 6 | `close` | `ebx` — fd |
 | 8 | `creat` | `ebx` — путь, `ecx` — режим |
+| 11 | `execve` | `ebx` — путь, `ecx` — `argv`, `edx` — `envp` |
+| 13 | `time` | `ebx` — указатель на `time_t` или `NULL` |
 | 19 | `lseek` | `ebx` — fd, `ecx` — смещение, `edx` — точка отсчёта |
 | 36 | `sync` | — |
+| 43 | `times` | `ebx` — `struct tms` или `NULL` |
 | 45 | `brk` | `ebx` — новая граница кучи |
 | 54 | `ioctl` | `ebx` — fd, `ecx` — запрос, `edx` — аргумент |
+| 77 | `getrusage` | `ebx` — `who`, `ecx` — `struct rusage` |
 | 118 | `fsync` | `ebx` — fd |
 | 148 | `fdatasync` | `ebx` — fd |
 
@@ -145,5 +154,8 @@ bash tools/build-plibc-csrc.sh
   Запись в файл буферизуется (до 512 КиБ) и сохраняется при `close`,
   `fsync`/`fdatasync`/`sync` или завершении программы; `O_SYNC` и
   `O_DSYNC` сбрасывают файл после каждой записи.
-- Программа работает в ring 0 без изоляции адресного пространства:
-  это среда для доверенных программ, а не песочница.
+- Программа работает в ring 3 со своим адресным пространством:
+  память и порты ядра из неё недоступны, общение с ядром идёт через
+  системные вызовы `int 0x80`. Прямой доступ к оборудованию из ring 3
+  невозможен; для старых программ, работающих напрямую с портами,
+  остаётся legacy-линия.

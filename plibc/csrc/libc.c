@@ -1702,20 +1702,6 @@ char *getenv(const char *name)
     return NULL;
 }
 
-int setenv(const char *name, const char *value, int overwrite)
-{
-    (void)name;
-    (void)value;
-    (void)overwrite;
-    return 0;
-}
-
-int unsetenv(const char *name)
-{
-    (void)name;
-    return 0;
-}
-
 /* ------------------------------------------------------------------ */
 /* Строки, которых нет в Rust-части                                    */
 
@@ -2990,12 +2976,86 @@ int setpgrp(void)
 }
 #endif
 
-int execvp(const char *path, char *const argv[])
+int execl(const char *path, const char *arg, ...)
 {
-    (void)path;
-    (void)argv;
-    errno = ENOENT;
-    return -1;
+    char *argv[256];
+    size_t count = 0;
+    va_list arguments;
+
+    argv[count++] = (char *)arg;
+    if (arg != NULL) {
+        va_start(arguments, arg);
+        while (count < 255) {
+            char *next = va_arg(arguments, char *);
+            argv[count++] = next;
+            if (next == NULL) {
+                break;
+            }
+        }
+        va_end(arguments);
+    }
+
+    if (argv[count - 1] != NULL) {
+        errno = E2BIG;
+        return -1;
+    }
+    return execv(path, argv);
+}
+
+int execlp(const char *file, const char *arg, ...)
+{
+    char *argv[256];
+    size_t count = 0;
+    va_list arguments;
+
+    argv[count++] = (char *)arg;
+    if (arg != NULL) {
+        va_start(arguments, arg);
+        while (count < 255) {
+            char *next = va_arg(arguments, char *);
+            argv[count++] = next;
+            if (next == NULL) {
+                break;
+            }
+        }
+        va_end(arguments);
+    }
+
+    if (argv[count - 1] != NULL) {
+        errno = E2BIG;
+        return -1;
+    }
+    return execvp(file, argv);
+}
+
+int execle(const char *path, const char *arg, ...)
+{
+    char *argv[256];
+    char *const *envp = NULL;
+    size_t count = 0;
+    va_list arguments;
+
+    va_start(arguments, arg);
+    argv[count++] = (char *)arg;
+    if (arg == NULL) {
+        envp = va_arg(arguments, char *const *);
+    } else {
+        while (count < 255) {
+            char *next = va_arg(arguments, char *);
+            argv[count++] = next;
+            if (next == NULL) {
+                envp = va_arg(arguments, char *const *);
+                break;
+            }
+        }
+    }
+    va_end(arguments);
+
+    if (argv[count - 1] != NULL) {
+        errno = E2BIG;
+        return -1;
+    }
+    return execve(path, argv, envp);
 }
 
 #ifdef __i386__
