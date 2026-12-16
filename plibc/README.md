@@ -70,7 +70,11 @@ bash tools/build-plibc-csrc.sh
   `sync`, `dup`, `dup2`, `lseek`, `getcwd`, `unlink`,
   `isatty`, `ttyname`, `ttyname_r`, `sleep`, `usleep`, `alarm`, `pause`,
   `getpid`, `getppid`, `getpgrp`, `setpgid`, `getpgid`, `setsid`,
-  `getsid`, `setpgrp`.
+  `getsid`, `setpgrp`, `sysconf`, `pathconf`, `fpathconf`, `confstr`,
+  `ctermid` и константы `_SC_*`/`_PC_*`/`_CS_PATH`.
+- `limits.h`: фактические пределы i386-профиля (`PATH_MAX = 512`,
+  `NAME_MAX = 255`, `PIPE_BUF = 1024`) и минимальные гарантии
+  `_POSIX_*`.
 - `termios.h`, `sys/ioctl.h`: `struct termios`, `struct winsize`, флаги
   и индексы `c_cc`, `ioctl`, `tcgetattr`, `tcsetattr`, `tcdrain`,
   `tcflush`, `tcflow`, `tcgetpgrp`, `tcsetpgrp`,
