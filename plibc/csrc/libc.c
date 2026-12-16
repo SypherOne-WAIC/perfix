@@ -2459,6 +2459,75 @@ int chmod(const char *path, mode_t mode)
 #endif
 
 #ifndef __i386__
+int seteuid(uid_t euid)
+{
+    (void)euid;
+    errno = ENOSYS;
+    return -1;
+}
+
+int setegid(gid_t egid)
+{
+    (void)egid;
+    errno = ENOSYS;
+    return -1;
+}
+
+int setreuid(uid_t ruid, uid_t euid)
+{
+    (void)ruid;
+    (void)euid;
+    errno = ENOSYS;
+    return -1;
+}
+
+int setregid(gid_t rgid, gid_t egid)
+{
+    (void)rgid;
+    (void)egid;
+    errno = ENOSYS;
+    return -1;
+}
+
+int setresuid(uid_t ruid, uid_t euid, uid_t suid)
+{
+    (void)ruid;
+    (void)euid;
+    (void)suid;
+    errno = ENOSYS;
+    return -1;
+}
+
+int getresuid(uid_t *ruid, uid_t *euid, uid_t *suid)
+{
+    (void)ruid;
+    (void)euid;
+    (void)suid;
+    errno = ENOSYS;
+    return -1;
+}
+
+int setresgid(gid_t rgid, gid_t egid, gid_t sgid)
+{
+    (void)rgid;
+    (void)egid;
+    (void)sgid;
+    errno = ENOSYS;
+    return -1;
+}
+
+int getresgid(gid_t *rgid, gid_t *egid, gid_t *sgid)
+{
+    (void)rgid;
+    (void)egid;
+    (void)sgid;
+    errno = ENOSYS;
+    return -1;
+}
+
+#endif
+
+#ifndef __i386__
 int mkdir(const char *path, mode_t mode)
 {
 

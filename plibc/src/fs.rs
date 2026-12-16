@@ -44,6 +44,18 @@ const SYS_GETEUID: u32 = 49;
 #[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
 const SYS_GETEGID: u32 = 50;
 #[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+const SYS_SETREUID: u32 = 70;
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+const SYS_SETREGID: u32 = 71;
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+const SYS_SETRESUID: u32 = 164;
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+const SYS_GETRESUID: u32 = 165;
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+const SYS_SETRESGID: u32 = 170;
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+const SYS_GETRESGID: u32 = 171;
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
 const SYS_UMASK: u32 = 60;
 #[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
 const SYS_FCHMOD: u32 = 94;
@@ -415,6 +427,100 @@ pub unsafe extern "C" fn setgid(gid: u32) -> c_int {
     }
 
     0
+}
+
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn setreuid(ruid: u32, euid: u32) -> c_int {
+    let result = unsafe {
+        syscall3(SYS_SETREUID, ruid as usize, euid as usize, 0)
+    };
+    unsafe { at_result_int(result) }
+}
+
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn setregid(rgid: u32, egid: u32) -> c_int {
+    let result = unsafe {
+        syscall3(SYS_SETREGID, rgid as usize, egid as usize, 0)
+    };
+    unsafe { at_result_int(result) }
+}
+
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn seteuid(euid: u32) -> c_int {
+    unsafe { setreuid(u32::MAX, euid) }
+}
+
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn setegid(egid: u32) -> c_int {
+    unsafe { setregid(u32::MAX, egid) }
+}
+
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn setresuid(ruid: u32, euid: u32, suid: u32) -> c_int {
+    let result = unsafe {
+        syscall3(
+            SYS_SETRESUID,
+            ruid as usize,
+            euid as usize,
+            suid as usize,
+        )
+    };
+    unsafe { at_result_int(result) }
+}
+
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn setresgid(rgid: u32, egid: u32, sgid: u32) -> c_int {
+    let result = unsafe {
+        syscall3(
+            SYS_SETRESGID,
+            rgid as usize,
+            egid as usize,
+            sgid as usize,
+        )
+    };
+    unsafe { at_result_int(result) }
+}
+
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn getresuid(
+    ruid: *mut u32,
+    euid: *mut u32,
+    suid: *mut u32,
+) -> c_int {
+    let result = unsafe {
+        syscall3(
+            SYS_GETRESUID,
+            ruid as usize,
+            euid as usize,
+            suid as usize,
+        )
+    };
+    unsafe { at_result_int(result) }
+}
+
+#[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn getresgid(
+    rgid: *mut u32,
+    egid: *mut u32,
+    sgid: *mut u32,
+) -> c_int {
+    let result = unsafe {
+        syscall3(
+            SYS_GETRESGID,
+            rgid as usize,
+            egid as usize,
+            sgid as usize,
+        )
+    };
+    unsafe { at_result_int(result) }
 }
 
 #[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
