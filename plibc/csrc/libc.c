@@ -1841,87 +1841,101 @@ void perror(const char *prefix)
 
 static struct tm time_value;
 
-time_t time(time_t *result)
+static int64_t tm_floor_div(int64_t value, int64_t divisor)
 {
-    struct timeval value;
-    time_t seconds = 0;
+    int64_t quotient = value / divisor;
+    int64_t remainder = value % divisor;
 
-    if (gettimeofday(&value, NULL) == 0) {
-        seconds = (time_t)value.tv_sec;
+    if (remainder != 0 && ((remainder < 0) != (divisor < 0))) {
+        quotient--;
     }
 
-    if (result != NULL) {
-        *result = seconds;
-    }
-
-    return seconds;
+    return quotient;
 }
 
-clock_t clock(void)
+static int64_t tm_floor_mod(int64_t value, int64_t divisor)
 {
-    struct timeval value;
+    return value - tm_floor_div(value, divisor) * divisor;
+}
 
-    if (gettimeofday(&value, NULL) != 0) {
-        return (clock_t)-1;
+static int tm_is_leap(int64_t year)
+{
+    return (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+}
+
+static int tm_month_length(int64_t year, int month)
+{
+    static const int lengths[12] = {
+        31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31
+    };
+
+    if (month < 0 || month > 11) {
+        return 30;
     }
 
-    return (clock_t)value.tv_sec * CLOCKS_PER_SEC + (clock_t)value.tv_usec;
+    return lengths[month] + (month == 1 && tm_is_leap(year));
+}
+
+static int64_t tm_days_from_civil(int64_t year, int month, int day)
+{
+    int64_t y = year - (month <= 2 ? 1 : 0);
+    int64_t era = tm_floor_div(y, 400);
+    int64_t yoe = y - era * 400;
+    int64_t mp = month + (month > 2 ? -3 : 9);
+    int64_t doy = (153 * mp + 2) / 5 + day - 1;
+    int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+
+    return era * 146097 + doe - 719468;
+}
+
+static void tm_civil_from_days(int64_t days, int64_t *year, int *month, int *day)
+{
+    int64_t z = days + 719468;
+    int64_t era = tm_floor_div(z, 146097);
+    int64_t doe = z - era * 146097;
+    int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    int64_t y = yoe + era * 400;
+    int64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    int64_t mp = (5 * doy + 2) / 153;
+    int64_t d = doy - (153 * mp + 2) / 5 + 1;
+    int64_t m = mp + (mp < 10 ? 3 : -9);
+
+    y += (m <= 2 ? 1 : 0);
+    *year = y;
+    *month = (int)m;
+    *day = (int)d;
+}
+
+static void tm_from_seconds(int64_t seconds, struct tm *out)
+{
+    int64_t days = tm_floor_div(seconds, 86400);
+    int64_t remainder = seconds - days * 86400;
+    int64_t year = 0;
+    int month = 1;
+    int day = 1;
+
+    tm_civil_from_days(days, &year, &month, &day);
+    out->tm_sec = (int)(remainder % 60);
+    out->tm_min = (int)((remainder / 60) % 60);
+    out->tm_hour = (int)(remainder / 3600);
+    out->tm_mday = day;
+    out->tm_mon = month - 1;
+    out->tm_year = (int)(year - 1900);
+    out->tm_wday = (int)tm_floor_mod(days + 4, 7);
+    out->tm_yday = (int)(days - tm_days_from_civil(year, 1, 1));
+    out->tm_isdst = 0;
 }
 
 double difftime(time_t later, time_t earlier)
 {
-    return (double)(later - earlier);
+    return (double)((int64_t)later - (int64_t)earlier);
 }
 
 struct tm *gmtime(const time_t *value)
 {
-    long seconds = value == NULL ? 0 : (long)*value;
-    long days = seconds / 86400;
-    long remainder = seconds % 86400;
-    int year = 1970;
-    static const int month_days[12] = {
-        31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31
-    };
+    int64_t seconds = value == NULL ? 0 : (int64_t)*value;
 
-    time_value.tm_hour = (int)(remainder / 3600);
-    time_value.tm_min = (int)((remainder % 3600) / 60);
-    time_value.tm_sec = (int)(remainder % 60);
-    time_value.tm_wday = (int)((days + 4) % 7);
-    time_value.tm_isdst = 0;
-
-    while (1) {
-        int leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
-
-        if (days < (leap ? 366 : 365)) {
-            break;
-        }
-
-        days -= leap ? 366 : 365;
-        year++;
-    }
-
-    time_value.tm_year = year - 1900;
-    time_value.tm_yday = (int)days;
-
-    {
-        int month;
-
-        for (month = 0; month < 12; month++) {
-            int length = month_days[month] +
-                (month == 1 && ((year % 4 == 0 && year % 100 != 0) ||
-                                year % 400 == 0));
-
-            if (days < length) {
-                break;
-            }
-
-            days -= length;
-        }
-
-        time_value.tm_mon = month;
-        time_value.tm_mday = (int)days + 1;
-    }
-
+    tm_from_seconds(seconds, &time_value);
     return &time_value;
 }
 
@@ -1932,21 +1946,452 @@ struct tm *localtime(const time_t *value)
 
 time_t mktime(struct tm *value)
 {
-    (void)value;
-    return 0;
+    int64_t year;
+    int64_t month;
+    int64_t year_adjust;
+    int normalized_month;
+    int64_t days;
+    int64_t seconds;
+    time_t result;
+
+    if (value == NULL) {
+        errno = EINVAL;
+        return (time_t)-1;
+    }
+
+    year = (int64_t)value->tm_year + 1900;
+    month = value->tm_mon;
+    year_adjust = tm_floor_div(month, 12);
+    year += year_adjust;
+    normalized_month = (int)(month - year_adjust * 12);
+    days = tm_days_from_civil(year, normalized_month + 1, 1) +
+        ((int64_t)value->tm_mday - 1);
+    seconds = days * 86400 +
+        (int64_t)value->tm_hour * 3600 +
+        (int64_t)value->tm_min * 60 +
+        (int64_t)value->tm_sec;
+    result = (time_t)seconds;
+
+    if ((int64_t)result != seconds) {
+        errno = EOVERFLOW;
+        return (time_t)-1;
+    }
+
+    tm_from_seconds(seconds, value);
+    return result;
+}
+
+static const char *const tm_short_weekdays[7] = {
+    "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"
+};
+static const char *const tm_long_weekdays[7] = {
+    "Sunday", "Monday", "Tuesday", "Wednesday",
+    "Thursday", "Friday", "Saturday"
+};
+static const char *const tm_short_months[12] = {
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
+};
+static const char *const tm_long_months[12] = {
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December"
+};
+
+struct tm_format_output {
+    char *buffer;
+    size_t size;
+    size_t length;
+    int overflow;
+};
+
+static void tm_format_char(struct tm_format_output *out, char value)
+{
+    if (out->length + 1 < out->size) {
+        out->buffer[out->length] = value;
+    } else {
+        out->overflow = 1;
+    }
+
+    out->length++;
+}
+
+static void tm_format_text(struct tm_format_output *out, const char *text)
+{
+    while (*text != '\0') {
+        tm_format_char(out, *text++);
+    }
+}
+
+static void tm_format_number(struct tm_format_output *out, int64_t value,
+                             int width, char pad)
+{
+    char digits[32];
+    int length = 0;
+    int negative = value < 0;
+    uint64_t magnitude = negative ? (uint64_t)(-(value + 1)) + 1 :
+                                   (uint64_t)value;
+
+    if (magnitude == 0) {
+        digits[length++] = '0';
+    }
+
+    while (magnitude > 0) {
+        digits[length++] = (char)('0' + magnitude % 10);
+        magnitude /= 10;
+    }
+
+    if (negative) {
+        tm_format_char(out, '-');
+    }
+
+    while (length < width) {
+        tm_format_char(out, pad);
+        width--;
+    }
+
+    while (length > 0) {
+        tm_format_char(out, digits[--length]);
+    }
+}
+
+static const char *tm_weekday_name(int wday, int long_name)
+{
+    if (wday < 0 || wday > 6) {
+        return "???";
+    }
+
+    return long_name ? tm_long_weekdays[wday] : tm_short_weekdays[wday];
+}
+
+static const char *tm_month_name(int month, int long_name)
+{
+    if (month < 0 || month > 11) {
+        return "???";
+    }
+
+    return long_name ? tm_long_months[month] : tm_short_months[month];
+}
+
+static int tm_iso_week(const struct tm *value, int64_t *iso_year)
+{
+    int64_t year = (int64_t)value->tm_year + 1900;
+    int weekday_monday = (value->tm_wday + 6) % 7;
+    int64_t thursday = (int64_t)value->tm_yday - weekday_monday + 3;
+
+    if (thursday < 0) {
+        year--;
+        thursday += tm_is_leap(year) ? 366 : 365;
+    } else {
+        int64_t year_days = tm_is_leap(year) ? 366 : 365;
+
+        if (thursday >= year_days) {
+            thursday -= year_days;
+            year++;
+        }
+    }
+
+    *iso_year = year;
+    return (int)(thursday / 7) + 1;
+}
+
+static size_t tm_strftime_impl(char *buffer, size_t size,
+                               const char *format, const struct tm *value)
+{
+    struct tm_format_output out;
+
+    out.buffer = buffer;
+    out.size = size;
+    out.length = 0;
+    out.overflow = 0;
+
+    if (buffer == NULL || size == 0 || format == NULL || value == NULL) {
+        return 0;
+    }
+
+    while (*format != '\0') {
+        char specifier;
+
+        if (*format != '%') {
+            tm_format_char(&out, *format++);
+            continue;
+        }
+
+        format++;
+
+        if (*format == 'E' || *format == 'O') {
+            format++;
+        }
+
+        specifier = *format;
+
+        if (specifier == '\0') {
+            out.overflow = 1;
+            break;
+        }
+
+        format++;
+
+        switch (specifier) {
+        case 'a':
+            tm_format_text(&out, tm_weekday_name(value->tm_wday, 0));
+            break;
+        case 'A':
+            tm_format_text(&out, tm_weekday_name(value->tm_wday, 1));
+            break;
+        case 'b':
+        case 'h':
+            tm_format_text(&out, tm_month_name(value->tm_mon, 0));
+            break;
+        case 'B':
+            tm_format_text(&out, tm_month_name(value->tm_mon, 1));
+            break;
+        case 'c':
+            tm_format_text(&out, tm_weekday_name(value->tm_wday, 0));
+            tm_format_char(&out, ' ');
+            tm_format_text(&out, tm_month_name(value->tm_mon, 0));
+            tm_format_char(&out, ' ');
+            tm_format_number(&out, value->tm_mday, 2, ' ');
+            tm_format_char(&out, ' ');
+            tm_format_number(&out, value->tm_hour, 2, '0');
+            tm_format_char(&out, ':');
+            tm_format_number(&out, value->tm_min, 2, '0');
+            tm_format_char(&out, ':');
+            tm_format_number(&out, value->tm_sec, 2, '0');
+            tm_format_char(&out, ' ');
+            tm_format_number(&out, (int64_t)value->tm_year + 1900, 4, '0');
+            break;
+        case 'C':
+            tm_format_number(&out,
+                tm_floor_div((int64_t)value->tm_year + 1900, 100), 2, '0');
+            break;
+        case 'd':
+            tm_format_number(&out, value->tm_mday, 2, '0');
+            break;
+        case 'D':
+            tm_format_number(&out, value->tm_mon + 1, 2, '0');
+            tm_format_char(&out, '/');
+            tm_format_number(&out, value->tm_mday, 2, '0');
+            tm_format_char(&out, '/');
+            tm_format_number(&out, tm_floor_mod(value->tm_year + 1900, 100), 2, '0');
+            break;
+        case 'e':
+            tm_format_number(&out, value->tm_mday, 2, ' ');
+            break;
+        case 'F':
+            tm_format_number(&out, (int64_t)value->tm_year + 1900, 4, '0');
+            tm_format_char(&out, '-');
+            tm_format_number(&out, value->tm_mon + 1, 2, '0');
+            tm_format_char(&out, '-');
+            tm_format_number(&out, value->tm_mday, 2, '0');
+            break;
+        case 'g': {
+            int64_t iso_year = 0;
+
+            tm_iso_week(value, &iso_year);
+            tm_format_number(&out, tm_floor_mod(iso_year, 100), 2, '0');
+            break;
+        }
+        case 'G': {
+            int64_t iso_year = 0;
+
+            tm_iso_week(value, &iso_year);
+            tm_format_number(&out, iso_year, 4, '0');
+            break;
+        }
+        case 'H':
+            tm_format_number(&out, value->tm_hour, 2, '0');
+            break;
+        case 'I': {
+            int hour = value->tm_hour % 12;
+
+            if (hour == 0) {
+                hour = 12;
+            }
+            tm_format_number(&out, hour, 2, '0');
+            break;
+        }
+        case 'j':
+            tm_format_number(&out, value->tm_yday + 1, 3, '0');
+            break;
+        case 'k':
+            tm_format_number(&out, value->tm_hour, 2, ' ');
+            break;
+        case 'l': {
+            int hour = value->tm_hour % 12;
+
+            if (hour == 0) {
+                hour = 12;
+            }
+            tm_format_number(&out, hour, 2, ' ');
+            break;
+        }
+        case 'm':
+            tm_format_number(&out, value->tm_mon + 1, 2, '0');
+            break;
+        case 'M':
+            tm_format_number(&out, value->tm_min, 2, '0');
+            break;
+        case 'n':
+            tm_format_char(&out, '\n');
+            break;
+        case 'p':
+            tm_format_text(&out, value->tm_hour < 12 ? "AM" : "PM");
+            break;
+        case 'P':
+            tm_format_text(&out, value->tm_hour < 12 ? "am" : "pm");
+            break;
+        case 'r': {
+            int hour = value->tm_hour % 12;
+
+            if (hour == 0) {
+                hour = 12;
+            }
+            tm_format_number(&out, hour, 2, '0');
+            tm_format_char(&out, ':');
+            tm_format_number(&out, value->tm_min, 2, '0');
+            tm_format_char(&out, ':');
+            tm_format_number(&out, value->tm_sec, 2, '0');
+            tm_format_char(&out, ' ');
+            tm_format_text(&out, value->tm_hour < 12 ? "AM" : "PM");
+            break;
+        }
+        case 'R':
+            tm_format_number(&out, value->tm_hour, 2, '0');
+            tm_format_char(&out, ':');
+            tm_format_number(&out, value->tm_min, 2, '0');
+            break;
+        case 's': {
+            struct tm copy = *value;
+            time_t epoch = mktime(&copy);
+
+            tm_format_number(&out, (int64_t)epoch, 1, '0');
+            break;
+        }
+        case 'S':
+            tm_format_number(&out, value->tm_sec, 2, '0');
+            break;
+        case 't':
+            tm_format_char(&out, '\t');
+            break;
+        case 'T':
+            tm_format_number(&out, value->tm_hour, 2, '0');
+            tm_format_char(&out, ':');
+            tm_format_number(&out, value->tm_min, 2, '0');
+            tm_format_char(&out, ':');
+            tm_format_number(&out, value->tm_sec, 2, '0');
+            break;
+        case 'u':
+            tm_format_number(&out, value->tm_wday == 0 ? 7 : value->tm_wday, 1, '0');
+            break;
+        case 'U':
+            tm_format_number(&out,
+                (value->tm_yday + 7 - value->tm_wday) / 7, 2, '0');
+            break;
+        case 'V': {
+            int64_t iso_year = 0;
+
+            tm_format_number(&out, tm_iso_week(value, &iso_year), 2, '0');
+            break;
+        }
+        case 'w':
+            tm_format_number(&out, value->tm_wday, 1, '0');
+            break;
+        case 'W': {
+            int weekday_monday = (value->tm_wday + 6) % 7;
+
+            tm_format_number(&out,
+                (value->tm_yday + 7 - weekday_monday) / 7, 2, '0');
+            break;
+        }
+        case 'x':
+            tm_format_number(&out, value->tm_mon + 1, 2, '0');
+            tm_format_char(&out, '/');
+            tm_format_number(&out, value->tm_mday, 2, '0');
+            tm_format_char(&out, '/');
+            tm_format_number(&out, tm_floor_mod(value->tm_year + 1900, 100), 2, '0');
+            break;
+        case 'X':
+            tm_format_number(&out, value->tm_hour, 2, '0');
+            tm_format_char(&out, ':');
+            tm_format_number(&out, value->tm_min, 2, '0');
+            tm_format_char(&out, ':');
+            tm_format_number(&out, value->tm_sec, 2, '0');
+            break;
+        case 'y':
+            tm_format_number(&out, tm_floor_mod(value->tm_year + 1900, 100), 2, '0');
+            break;
+        case 'Y':
+            tm_format_number(&out, (int64_t)value->tm_year + 1900, 4, '0');
+            break;
+        case 'z':
+            tm_format_text(&out, "+0000");
+            break;
+        case 'Z':
+            tm_format_text(&out, "UTC");
+            break;
+        case '%':
+            tm_format_char(&out, '%');
+            break;
+        default:
+            tm_format_char(&out, '%');
+            tm_format_char(&out, specifier);
+            break;
+        }
+    }
+
+    if (out.overflow || out.length + 1 > out.size) {
+        buffer[0] = '\0';
+        return 0;
+    }
+
+    buffer[out.length] = '\0';
+    return out.length;
 }
 
 size_t strftime(char *buffer, size_t size, const char *format,
                 const struct tm *value)
 {
-    (void)format;
-    (void)value;
+    return tm_strftime_impl(buffer, size, format, value);
+}
 
-    if (size > 0) {
-        buffer[0] = '\0';
+char *asctime(const struct tm *value)
+{
+    static char result[32];
+    char temporary[64];
+    size_t length;
+
+    if (value == NULL) {
+        errno = EINVAL;
+        return NULL;
     }
 
-    return 0;
+    length = tm_strftime_impl(temporary, sizeof(temporary),
+        "%a %b %e %H:%M:%S %Y\n", value);
+
+    if (length == 0 || length >= sizeof(result)) {
+        result[0] = '\0';
+        return result;
+    }
+
+    memcpy(result, temporary, length + 1);
+    return result;
+}
+
+char *ctime(const time_t *value)
+{
+    return asctime(localtime(value));
+}
+
+char *tzname[2] = { "UTC", "UTC" };
+long timezone = 0;
+int daylight = 0;
+
+void tzset(void)
+{
+    tzname[0] = "UTC";
+    tzname[1] = "UTC";
+    timezone = 0;
+    daylight = 0;
 }
 
 #ifdef __aarch64__

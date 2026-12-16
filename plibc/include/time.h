@@ -39,8 +39,14 @@ double difftime(time_t later, time_t earlier);
 struct tm *localtime(const time_t *value);
 struct tm *gmtime(const time_t *value);
 time_t mktime(struct tm *value);
+char *asctime(const struct tm *value);
+char *ctime(const time_t *value);
 size_t strftime(char *buffer, size_t size, const char *format,
                 const struct tm *value);
+void tzset(void);
+extern char *tzname[2];
+extern long timezone;
+extern int daylight;
 
 #ifdef __cplusplus
 }
