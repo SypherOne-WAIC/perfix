@@ -335,6 +335,18 @@ pub extern "C" fn syscall_handler(frame: *mut u32) {
             registers[7] =
                 crate::sysfile::lseek(registers[4], registers[6] as i32, registers[5]) as u32;
         }
+        // stat(path, struct stat *)
+        106 => {
+            registers[7] = crate::sysfile::stat(registers[4], registers[6]) as u32;
+        }
+        // lstat(path, struct stat *)
+        107 => {
+            registers[7] = crate::sysfile::lstat(registers[4], registers[6]) as u32;
+        }
+        // fstat(fd, struct stat *)
+        108 => {
+            registers[7] = crate::sysfile::fstat(registers[4], registers[6]) as u32;
+        }
         // stat64(path, struct stat64 *)
         195 => {
             registers[7] = crate::sysfile::stat64(registers[4], registers[6]) as u32;
@@ -346,6 +358,14 @@ pub extern "C" fn syscall_handler(frame: *mut u32) {
         // fstat64(fd, struct stat64 *)
         197 => {
             registers[7] = crate::sysfile::fstat64(registers[4], registers[6]) as u32;
+        }
+        // getdents(fd, dirp, count) — старый формат linux_dirent.
+        141 => {
+            registers[7] = crate::sysfile::getdents(
+                registers[4],
+                registers[6],
+                registers[5],
+            ) as u32;
         }
         // getdents64(fd, dirp, count)
         220 => {

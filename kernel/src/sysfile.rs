@@ -1468,6 +1468,13 @@ fn put_u64(buffer: &mut [u8], offset: usize, value: u64) {
     buffer[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
 }
 
+fn put_u16(buffer: &mut [u8], offset: usize, value: u16) {
+    buffer[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+}
+
+/// Размер Linux i386 `struct stat` (новый 32-битный stat, syscall 106).
+const STAT32_SIZE: usize = 64;
+
 fn stat64_buffer(meta: &fs::Metadata) -> [u8; STAT64_SIZE] {
     let mut output = [0u8; STAT64_SIZE];
 
@@ -1491,14 +1498,49 @@ fn stat64_buffer(meta: &fs::Metadata) -> [u8; STAT64_SIZE] {
     output
 }
 
-fn copy_stat64(pointer: u32, meta: &fs::Metadata) -> i32 {
-    if pointer == 0 || !usercopy::access(pointer, STAT64_SIZE, true) {
+/// Linux i386 `struct stat` для syscall 106/107/108.
+///
+/// В отличие от `stat64` здесь 32-битные `st_dev`/`st_ino`/`st_size`/
+/// `st_blocks`, 16-битные `st_mode`/`st_nlink`/`st_uid`/`st_gid` и
+/// `st_blksize = 4096`; времена хранятся в секундах и наносекундах.
+fn stat32_buffer(meta: &fs::Metadata) -> [u8; STAT32_SIZE] {
+    let mut output = [0u8; STAT32_SIZE];
+
+    put_u32(&mut output, 0, meta.dev as u32);
+    put_u32(&mut output, 4, meta.ino as u32);
+    put_u16(&mut output, 8, meta.mode as u16);
+    put_u16(&mut output, 10, meta.nlink as u16);
+    put_u16(&mut output, 12, meta.uid as u16);
+    put_u16(&mut output, 14, meta.gid as u16);
+    put_u32(&mut output, 16, 0);
+    put_u32(&mut output, 20, meta.size as u32);
+    put_u32(&mut output, 24, 4096);
+    put_u32(&mut output, 28, meta.blocks as u32);
+    put_u32(&mut output, 32, meta.atime);
+    put_u32(&mut output, 36, 0);
+    put_u32(&mut output, 40, meta.mtime);
+    put_u32(&mut output, 44, 0);
+    put_u32(&mut output, 48, meta.ctime);
+    put_u32(&mut output, 52, 0);
+    output
+}
+
+fn copy_stat(pointer: u32, meta: &fs::Metadata, legacy: bool) -> i32 {
+    let size = if legacy { STAT32_SIZE } else { STAT64_SIZE };
+
+    if pointer == 0 || !usercopy::access(pointer, size, true) {
         return -errno::EFAULT;
     }
 
-    let output = stat64_buffer(meta);
+    let copied = if legacy {
+        let output = stat32_buffer(meta);
+        usercopy::copy_to_user(pointer, &output)
+    } else {
+        let output = stat64_buffer(meta);
+        usercopy::copy_to_user(pointer, &output)
+    };
 
-    if usercopy::copy_to_user(pointer, &output) {
+    if copied {
         0
     } else {
         -errno::EFAULT
@@ -1613,6 +1655,7 @@ fn stat_from_location(
     location: FileLocation,
     buffer_pointer: u32,
     follow_final: bool,
+    legacy: bool,
 ) -> i32 {
     let credentials = current_credentials();
     let location = match resolve_location(
@@ -1632,27 +1675,42 @@ fn stat_from_location(
     }
 
     match fs::metadata(&location) {
-        Ok(metadata) => copy_stat64(buffer_pointer, &metadata),
+        Ok(metadata) => copy_stat(buffer_pointer, &metadata, legacy),
         Err(error) => transfer_errno(error),
     }
 }
 
-/// `stat64(path, struct stat64 *)` (номер Linux i386 195).
-pub fn stat64(path_pointer: u32, buffer_pointer: u32) -> i32 {
+fn stat_path_common(
+    path_pointer: u32,
+    buffer_pointer: u32,
+    follow_final: bool,
+    legacy: bool,
+) -> i32 {
     let location = match resolve_user_path(path_pointer) {
         Ok(location) => location,
         Err(error) => return -error,
     };
-    stat_from_location(location, buffer_pointer, true)
+    stat_from_location(location, buffer_pointer, follow_final, legacy)
+}
+
+/// `stat(path, struct stat *)` (номер Linux i386 106).
+pub fn stat(path_pointer: u32, buffer_pointer: u32) -> i32 {
+    stat_path_common(path_pointer, buffer_pointer, true, true)
+}
+
+/// `lstat(path, struct stat *)` (номер Linux i386 107).
+pub fn lstat(path_pointer: u32, buffer_pointer: u32) -> i32 {
+    stat_path_common(path_pointer, buffer_pointer, false, true)
+}
+
+/// `stat64(path, struct stat64 *)` (номер Linux i386 195).
+pub fn stat64(path_pointer: u32, buffer_pointer: u32) -> i32 {
+    stat_path_common(path_pointer, buffer_pointer, true, false)
 }
 
 /// `lstat64(path, struct stat64 *)` (номер Linux i386 196).
 pub fn lstat64(path_pointer: u32, buffer_pointer: u32) -> i32 {
-    let location = match resolve_user_path(path_pointer) {
-        Ok(location) => location,
-        Err(error) => return -error,
-    };
-    stat_from_location(location, buffer_pointer, false)
+    stat_path_common(path_pointer, buffer_pointer, false, false)
 }
 
 /// `fstatat64(dirfd, path, struct stat64 *, flags)` (номер Linux i386 300).
@@ -1689,17 +1747,17 @@ pub fn fstatat64(
         location,
         buffer_pointer,
         flags & AT_SYMLINK_NOFOLLOW == 0,
+        false,
     )
 }
 
-/// `fstat64(fd, struct stat64 *)` (номер Linux i386 197).
-pub fn fstat64(fd: u32, buffer_pointer: u32) -> i32 {
+fn fd_metadata(fd: u32) -> Result<fs::Metadata, i32> {
     let Some(description) = fd_description(fd) else {
-        return -errno::EBADF;
+        return Err(-errno::EBADF);
     };
 
     if description == CONSOLE_IN || description == CONSOLE_OUT {
-        let metadata = fs::Metadata {
+        return Ok(fs::Metadata {
             ino: 0,
             dev: 0,
             mode: 0o020600,
@@ -1711,18 +1769,17 @@ pub fn fstat64(fd: u32, buffer_pointer: u32) -> i32 {
             atime: 0,
             mtime: 0,
             ctime: 0,
-        };
-        return copy_stat64(buffer_pointer, &metadata);
+        });
     }
 
     let file = slot(description as usize);
 
     if !file.used {
-        return -errno::EBADF;
+        return Err(-errno::EBADF);
     }
 
     if file.pipe >= 0 {
-        let metadata = fs::Metadata {
+        return Ok(fs::Metadata {
             ino: 0x1000_0000 + file.pipe as u64,
             dev: 0,
             mode: 0o010600,
@@ -1734,17 +1791,16 @@ pub fn fstat64(fd: u32, buffer_pointer: u32) -> i32 {
             atime: 0,
             mtime: 0,
             ctime: 0,
-        };
-        return copy_stat64(buffer_pointer, &metadata);
+        });
     }
 
     let Some(location) = file.location() else {
-        return -errno::EIO;
+        return Err(-errno::EIO);
     };
 
     let mut metadata = match fs::metadata(&location) {
         Ok(metadata) => metadata,
-        Err(error) => return transfer_errno(error),
+        Err(error) => return Err(transfer_errno(error)),
     };
 
     if !metadata.is_directory() {
@@ -1752,11 +1808,27 @@ pub fn fstat64(fd: u32, buffer_pointer: u32) -> i32 {
         metadata.blocks = (file.length + 511) / 512;
     }
 
-    copy_stat64(buffer_pointer, &metadata)
+    Ok(metadata)
 }
 
-/// `getdents64(fd, dirp, count)` (номер Linux i386 220).
-pub fn getdents64(fd: u32, pointer: u32, count: u32) -> i32 {
+fn fstat_common(fd: u32, buffer_pointer: u32, legacy: bool) -> i32 {
+    match fd_metadata(fd) {
+        Ok(metadata) => copy_stat(buffer_pointer, &metadata, legacy),
+        Err(error) => error,
+    }
+}
+
+/// `fstat(fd, struct stat *)` (номер Linux i386 108).
+pub fn fstat(fd: u32, buffer_pointer: u32) -> i32 {
+    fstat_common(fd, buffer_pointer, true)
+}
+
+/// `fstat64(fd, struct stat64 *)` (номер Linux i386 197).
+pub fn fstat64(fd: u32, buffer_pointer: u32) -> i32 {
+    fstat_common(fd, buffer_pointer, false)
+}
+
+fn getdents_common(fd: u32, pointer: u32, count: u32, legacy: bool) -> i32 {
     let Some(description) = fd_description(fd) else {
         return -errno::EBADF;
     };
@@ -1807,7 +1879,8 @@ pub fn getdents64(fd: u32, pointer: u32, count: u32) -> i32 {
         };
 
         let name_len = entry.name_len;
-        let record_len = (19 + name_len + 1 + 3) & !3;
+        let header_len = if legacy { 10 } else { 19 };
+        let record_len = (header_len + name_len + 1 + 3) & !3;
 
         if record_len > count - written {
             if written == 0 {
@@ -1818,19 +1891,44 @@ pub fn getdents64(fd: u32, pointer: u32, count: u32) -> i32 {
 
         let base = written;
         output[base..base + record_len].fill(0);
-        put_u64(output, base, entry.ino);
-        put_u64(output, base + 8, file.offset + 1);
-        output[base + 16..base + 18]
-            .copy_from_slice(&(record_len as u16).to_le_bytes());
-        output[base + 18] = entry.file_type;
-        output[base + 19..base + 19 + name_len]
-            .copy_from_slice(&entry.name[..name_len]);
-        output[base + 19 + name_len] = 0;
+
+        if legacy {
+            put_u32(output, base, entry.ino as u32);
+            put_u32(output, base + 4, (file.offset + 1) as u32);
+            output[base + 8..base + 10]
+                .copy_from_slice(&(record_len as u16).to_le_bytes());
+            output[base + 10..base + 10 + name_len]
+                .copy_from_slice(&entry.name[..name_len]);
+            output[base + 10 + name_len] = 0;
+        } else {
+            put_u64(output, base, entry.ino);
+            put_u64(output, base + 8, file.offset + 1);
+            output[base + 16..base + 18]
+                .copy_from_slice(&(record_len as u16).to_le_bytes());
+            output[base + 18] = entry.file_type;
+            output[base + 19..base + 19 + name_len]
+                .copy_from_slice(&entry.name[..name_len]);
+            output[base + 19 + name_len] = 0;
+        }
+
         written += record_len;
         file.offset += 1;
     }
 
     written as i32
+}
+
+/// `getdents(fd, dirp, count)` (номер Linux i386 141).
+///
+/// Старый формат `struct linux_dirent`: 32-битные `d_ino`/`d_off`,
+/// 16-битный `d_reclen`, имя с NUL на смещении 10; без `d_type`.
+pub fn getdents(fd: u32, pointer: u32, count: u32) -> i32 {
+    getdents_common(fd, pointer, count, true)
+}
+
+/// `getdents64(fd, dirp, count)` (номер Linux i386 220).
+pub fn getdents64(fd: u32, pointer: u32, count: u32) -> i32 {
+    getdents_common(fd, pointer, count, false)
 }
 
 /// `mkdir(path, mode)` (номер Linux i386 39).
