@@ -106,6 +106,9 @@ pub extern "C" fn syscall_handler(frame: *mut u32) {
     let registers = unsafe { &mut *(frame as *mut [u32; 8]) };
     let number = registers[7];
 
+    // Учитываем время, проведённое процессом в user mode, до входа в ядро.
+    crate::process::account_syscall_enter();
+
     // Истёкший alarm становится ожидающим SIGALRM до выполнения вызова.
     crate::signals::check_alarm();
 
@@ -760,6 +763,28 @@ pub extern "C" fn syscall_handler(frame: *mut u32) {
         45 => {
             registers[7] = crate::exec::set_break(registers[4]);
         }
+        // time(time_t *): секунды Unix по RTC.
+        13 => {
+            let seconds = crate::rtc::unix_now();
+            if registers[4] != 0
+                && !crate::usercopy::write_u32(registers[4], seconds)
+            {
+                registers[7] = (-crate::errno::EFAULT) as u32;
+            } else {
+                registers[7] = seconds;
+            }
+        }
+        // times(struct tms *)
+        43 => {
+            registers[7] = crate::process::times(registers[4]) as u32;
+        }
+        // getrusage(who, struct rusage *)
+        77 => {
+            registers[7] = crate::process::getrusage(
+                registers[4] as i32,
+                registers[6],
+            ) as u32;
+        }
         // gettimeofday: plibc передаёт два отдельных указателя — на
         // секунды и на микросекунды, чтобы структура оставалась
         // определённой только в C-части.
@@ -826,6 +851,10 @@ pub extern "C" fn syscall_handler(frame: *mut u32) {
             registers[7] = u32::MAX;
         }
     }
+
+    // Учитываем время работы системного вызова и возвращаемся к учёту
+    // user-времени до доставки сигнала.
+    crate::process::account_syscall_leave();
 
     // Доставка ожидающего сигнала на возврате в user mode. Для PID 1 и
     // legacy-режима функция ничего не делает.

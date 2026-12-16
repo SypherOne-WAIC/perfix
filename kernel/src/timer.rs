@@ -165,6 +165,27 @@ pub fn tenth_millis_since(start: u64) -> u64 {
     rdtsc().wrapping_sub(start).saturating_mul(10_000) / frequency
 }
 
+/// Сколько тактов длительностью `hz` прошло с момента инициализации.
+///
+/// Число умножается на `hz` без переполнения: сначала выделяются
+/// целые секунды, затем дробная часть.
+pub fn elapsed_ticks(hz: u64) -> u64 {
+    let boot = unsafe { BOOT_TICKS };
+
+    if boot == 0 {
+        return 0;
+    }
+
+    let frequency = frequency();
+    let delta = rdtsc().wrapping_sub(boot);
+    let whole = delta / frequency;
+    let remainder = delta % frequency;
+
+    whole
+        .saturating_mul(hz)
+        .saturating_add(remainder.saturating_mul(hz) / frequency)
+}
+
 /// Абсолютный срок в тактах TSC через `seconds` секунд.
 ///
 /// В отличие от [`rtc::second`], счётчик тактов монотонен и не
