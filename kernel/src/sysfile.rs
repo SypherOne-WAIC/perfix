@@ -785,6 +785,13 @@ pub fn sync() -> i32 {
         }
     }
 
+    // Запись секторов больше не делает FLUSH CACHE после каждого блока,
+    // поэтому `sync` должен явно сбросить кэши всех устройств, включая
+    // метаданные файловых систем.
+    for device in 0..crate::block::MAX_DEVICES {
+        let _ = crate::block::flush(device);
+    }
+
     0
 }
 
