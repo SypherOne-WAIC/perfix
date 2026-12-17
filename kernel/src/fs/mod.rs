@@ -857,6 +857,7 @@ pub fn make_directory(
                     .map_err(map_ext4_error)?;
             }
 
+            let _ = crate::block::flush(location.device);
             Ok(())
         }
         FsKind::Other => Err(TransferError::Unsupported),
@@ -885,7 +886,9 @@ pub fn unlink(location: &FileLocation) -> Result<(), TransferError> {
             let filesystem = ext4_mount_write(&device, location)?;
             filesystem
                 .remove_file_path(location.path())
-                .map_err(map_ext4_error)
+                .map_err(map_ext4_error)?;
+            let _ = crate::block::flush(location.device);
+            Ok(())
         }
         FsKind::Other => Err(TransferError::Unsupported),
     }
@@ -915,7 +918,9 @@ pub fn remove_directory(
             let filesystem = ext4_mount_write(&device, location)?;
             filesystem
                 .remove_directory_path(location.path())
-                .map_err(map_ext4_error)
+                .map_err(map_ext4_error)?;
+            let _ = crate::block::flush(location.device);
+            Ok(())
         }
         FsKind::Other => Err(TransferError::Unsupported),
     }
@@ -932,7 +937,9 @@ pub fn set_mode(
             let filesystem = ext4_mount_write(&device, location)?;
             filesystem
                 .set_mode_path(location.path(), (mode & 0o7777) as u16)
-                .map_err(map_ext4_error)
+                .map_err(map_ext4_error)?;
+            let _ = crate::block::flush(location.device);
+            Ok(())
         }
         FsKind::Exfat => Err(TransferError::Unsupported),
         FsKind::Other => Err(TransferError::Unsupported),
@@ -952,7 +959,9 @@ pub fn set_owner(
             let filesystem = ext4_mount_write(&device, location)?;
             filesystem
                 .set_owner_path(location.path(), uid, gid)
-                .map_err(map_ext4_error)
+                .map_err(map_ext4_error)?;
+            let _ = crate::block::flush(location.device);
+            Ok(())
         }
         FsKind::Exfat => Err(TransferError::Unsupported),
         FsKind::Other => Err(TransferError::Unsupported),
@@ -973,7 +982,9 @@ pub fn set_times(
             let filesystem = ext4_mount_write(&device, location)?;
             filesystem
                 .set_times_path(location.path(), atime, mtime, ctime)
-                .map_err(map_ext4_error)
+                .map_err(map_ext4_error)?;
+            let _ = crate::block::flush(location.device);
+            Ok(())
         }
         FsKind::Exfat => Err(TransferError::Unsupported),
         FsKind::Other => Err(TransferError::Unsupported),
@@ -991,8 +1002,9 @@ pub fn make_symlink(
             let filesystem = ext4_mount_write(&device, location)?;
             filesystem
                 .symlink_path(target, location.path())
-                .map(|_| ())
-                .map_err(map_ext4_error)
+                .map_err(map_ext4_error)?;
+            let _ = crate::block::flush(location.device);
+            Ok(())
         }
         FsKind::Exfat => Err(TransferError::Unsupported),
         FsKind::Other => Err(TransferError::Unsupported),
@@ -1022,7 +1034,9 @@ pub fn hard_link(
             let filesystem = ext4_mount_write(&device, new_location)?;
             filesystem
                 .link_path(existing.path(), new_location.path())
-                .map_err(map_ext4_error)
+                .map_err(map_ext4_error)?;
+            let _ = crate::block::flush(new_location.device);
+            Ok(())
         }
         FsKind::Exfat => Err(TransferError::Unsupported),
         FsKind::Other => Err(TransferError::Unsupported),
@@ -1044,7 +1058,9 @@ pub fn rename(
             let filesystem = ext4_mount_write(&device, new_location)?;
             filesystem
                 .rename_path(old_location.path(), new_location.path())
-                .map_err(map_ext4_error)
+                .map_err(map_ext4_error)?;
+            let _ = crate::block::flush(new_location.device);
+            Ok(())
         }
         FsKind::Exfat => Err(TransferError::Unsupported),
         FsKind::Other => Err(TransferError::Unsupported),
@@ -1329,7 +1345,10 @@ pub fn write_file(
             let filesystem = ext4_mount_write(&device, location)?;
 
             match filesystem.write_file_path(location.path(), data) {
-                Ok(_) => Ok(()),
+                Ok(_) => {
+                    let _ = crate::block::flush(location.device);
+                    Ok(())
+                }
                 Err(crate::fs::ext4::Ext4Error::InvalidGeometry) => {
                     Err(TransferError::IsDirectory)
                 }
@@ -1355,7 +1374,10 @@ pub fn truncate_file(
             let filesystem = ext4_mount_write(&device, location)?;
 
             match filesystem.truncate_file_path(location.path(), size) {
-                Ok(()) => Ok(()),
+                Ok(()) => {
+                    let _ = crate::block::flush(location.device);
+                    Ok(())
+                }
                 Err(crate::fs::ext4::Ext4Error::InvalidGeometry) => {
                     Err(TransferError::IsDirectory)
                 }
@@ -1434,7 +1456,9 @@ pub fn remove_file(location: &FileLocation) -> Result<(), TransferError> {
 
             filesystem
                 .remove_file_path(location.path())
-                .map_err(map_ext4_error)
+                .map_err(map_ext4_error)?;
+            let _ = crate::block::flush(location.device);
+            Ok(())
         }
         FsKind::Other => Err(TransferError::Unsupported),
     }
@@ -1999,6 +2023,7 @@ impl DirectoryFileSystem for Ext4DirectoryFileSystem {
 
         match ext4.write_file_path(path, &utf8[..text_len]) {
             Ok(_) => {
+                let _ = crate::block::flush(crate::disk::selected_device());
                 crate::vga::print_at(row, 0, b"File written successfully");
                 1
             }
@@ -2060,6 +2085,7 @@ impl DirectoryFileSystem for Ext4DirectoryFileSystem {
 
         match ext4.remove_file_path(path) {
             Ok(()) => {
+                let _ = crate::block::flush(crate::disk::selected_device());
                 crate::vga::print_at(row, 0, b"File removed successfully");
                 1
             }
@@ -2110,6 +2136,7 @@ impl DirectoryFileSystem for Ext4DirectoryFileSystem {
 
         match ext4.mkdir_path(path) {
             Ok(_) => {
+                let _ = crate::block::flush(crate::disk::selected_device());
                 crate::vga::print_at(row, 0, b"Directory created successfully");
                 1
             }
@@ -2160,6 +2187,7 @@ impl DirectoryFileSystem for Ext4DirectoryFileSystem {
 
         match ext4.remove_directory_path(path) {
             Ok(()) => {
+                let _ = crate::block::flush(crate::disk::selected_device());
                 crate::vga::print_at(row, 0, b"Directory removed successfully");
                 1
             }

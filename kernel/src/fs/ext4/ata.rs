@@ -40,4 +40,8 @@ impl BlockDevice for AtaDevice {
         crate::block::write_sector(self.device, lba, buffer)
             .map_err(|_| Ext4Error::Io)
     }
+
+    fn flush(&self) -> Result<(), Ext4Error> {
+        crate::block::flush(self.device).map_err(|_| Ext4Error::Io)
+    }
 }
