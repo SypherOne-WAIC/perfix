@@ -7,15 +7,24 @@
  * Поддерживает сценарии и `-c`, простые списки (`;`, `&&`, `||`),
  * конвейеры (`|`), перенаправления `<`, `>`, `>>`, кавычки и
  * подстановку `$VAR`/`$?`/`$$`, а также встроенные команды `cd`, `pwd`,
- * `echo`, `export`, `unset`, `exit`, `exec`, `:`, `true`, `false`.
+ * `echo`, `export`, `unset`, `exit`, `exec`, `:`, `true`, `false`,
+ * `history` и `ls`.
+ *
+ * В интерактивном режиме строка ввода редактируется самой оболочкой:
+ * поддерживаются стрелки влево/вправо/вверх/вниз, Home/End, Delete,
+ * Backspace, Ctrl+A/E/B/F/K/U/W/L/C/D и история команд текущего сеанса.
  */
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <unistd.h>
 
 #define LINE_LIMIT 1024
@@ -24,6 +33,7 @@
 #define MAX_ARGS 64
 #define RAW_LIMIT 4096
 #define EXPAND_LIMIT 8192
+#define HISTORY_DEPTH 32
 
 enum token_kind {
     TOK_WORD,
@@ -65,6 +75,42 @@ static int last_status;
 static int shell_exit;
 static int shell_exit_code;
 static const char *shell_name = "sh";
+
+static char history_lines[HISTORY_DEPTH][LINE_LIMIT];
+static int history_count;
+
+static void history_add(const char *line)
+{
+    size_t length = strlen(line);
+
+    if (length == 0) {
+        return;
+    }
+    if (length >= LINE_LIMIT) {
+        length = LINE_LIMIT - 1;
+    }
+
+    if (history_count > 0) {
+        int last = history_count - 1;
+        if (strlen(history_lines[last]) == length &&
+            memcmp(history_lines[last], line, length) == 0) {
+            return;
+        }
+    }
+
+    int slot;
+    if (history_count < HISTORY_DEPTH) {
+        slot = history_count;
+        history_count++;
+    } else {
+        memmove(history_lines[0], history_lines[1],
+                (HISTORY_DEPTH - 1) * LINE_LIMIT);
+        slot = HISTORY_DEPTH - 1;
+    }
+
+    memcpy(history_lines[slot], line, length);
+    history_lines[slot][length] = '\0';
+}
 
 static int is_blank(char c)
 {
@@ -499,13 +545,655 @@ static int tokenize(const char *line)
     return 1;
 }
 
+struct ls_options {
+    int all;
+    int long_format;
+};
+
+struct ls_entry {
+    char *name;
+};
+
+static int ls_compare(const void *left, const void *right)
+{
+    const struct ls_entry *a = left;
+    const struct ls_entry *b = right;
+
+    return strcmp(a->name, b->name);
+}
+
+static void ls_mode_string(mode_t mode, char out[11])
+{
+    char type = '-';
+
+    switch (mode & S_IFMT) {
+    case S_IFDIR:
+        type = 'd';
+        break;
+    case S_IFLNK:
+        type = 'l';
+        break;
+    case S_IFCHR:
+        type = 'c';
+        break;
+    case S_IFIFO:
+        type = 'p';
+        break;
+    case 0060000:
+        type = 'b';
+        break;
+    default:
+        type = '-';
+        break;
+    }
+
+    out[0] = type;
+    for (int bit = 0; bit < 9; bit++) {
+        static const char letters[] = "rwxrwxrwx";
+        out[1 + bit] = (mode & (1u << (8 - bit))) ? letters[bit] : '-';
+    }
+
+    if (mode & S_ISUID) {
+        out[3] = (mode & 0100) ? 's' : 'S';
+    }
+    if (mode & S_ISGID) {
+        out[6] = (mode & 0010) ? 's' : 'S';
+    }
+    if (mode & S_ISVTX) {
+        out[9] = (mode & 0001) ? 't' : 'T';
+    }
+    out[10] = '\0';
+}
+
+static void ls_print_long(const char *name, const struct stat *info)
+{
+    char modes[11];
+
+    ls_mode_string(info->st_mode, modes);
+    printf("%s %3u %4u %4u %8lld %s\n", modes,
+           (unsigned int)info->st_nlink,
+           (unsigned int)info->st_uid,
+           (unsigned int)info->st_gid,
+           (long long)info->st_size,
+           name);
+}
+
+static char *ls_join_path(const char *directory, const char *name)
+{
+    size_t directory_length = strlen(directory);
+    size_t name_length = strlen(name);
+    int need_slash = directory_length > 0 &&
+                     directory[directory_length - 1] != '/';
+    char *result = malloc(directory_length + name_length + 2);
+
+    if (result == NULL) {
+        return NULL;
+    }
+
+    memcpy(result, directory, directory_length);
+    size_t offset = directory_length;
+    if (need_slash) {
+        result[offset++] = '/';
+    }
+    memcpy(result + offset, name, name_length);
+    result[offset + name_length] = '\0';
+    return result;
+}
+
+static int ls_list_directory(const char *path, const struct ls_options *options)
+{
+    DIR *directory = opendir(path);
+
+    if (directory == NULL) {
+        fprintf(stderr, "ls: %s: %s\n", path, strerror(errno));
+        return 1;
+    }
+
+    struct ls_entry *entries = NULL;
+    size_t count = 0;
+    size_t capacity = 0;
+    int status = 0;
+
+    for (;;) {
+        errno = 0;
+        struct dirent *entry = readdir(directory);
+        if (entry == NULL) {
+            if (errno != 0) {
+                fprintf(stderr, "ls: %s: %s\n", path, strerror(errno));
+                status = 1;
+            }
+            break;
+        }
+
+        if (!options->all &&
+            (strcmp(entry->d_name, ".") == 0 ||
+             strcmp(entry->d_name, "..") == 0)) {
+            continue;
+        }
+
+        if (count == capacity) {
+            size_t next = capacity == 0 ? 16 : capacity * 2;
+            struct ls_entry *grown =
+                realloc(entries, next * sizeof(*entries));
+            if (grown == NULL) {
+                fprintf(stderr, "ls: %s\n", strerror(ENOMEM));
+                status = 1;
+                break;
+            }
+            entries = grown;
+            capacity = next;
+        }
+
+        entries[count].name = strdup(entry->d_name);
+        if (entries[count].name == NULL) {
+            fprintf(stderr, "ls: %s\n", strerror(ENOMEM));
+            status = 1;
+            break;
+        }
+        count++;
+    }
+
+    closedir(directory);
+
+    qsort(entries, count, sizeof(*entries), ls_compare);
+
+    for (size_t index = 0; index < count; index++) {
+        if (options->long_format) {
+            char *full = ls_join_path(path, entries[index].name);
+            struct stat info;
+
+            if (full == NULL) {
+                fprintf(stderr, "ls: %s\n", strerror(ENOMEM));
+                status = 1;
+            } else if (lstat(full, &info) != 0) {
+                fprintf(stderr, "ls: %s: %s\n", full, strerror(errno));
+                status = 1;
+            } else {
+                ls_print_long(entries[index].name, &info);
+            }
+            free(full);
+        } else {
+            printf("%s\n", entries[index].name);
+        }
+        free(entries[index].name);
+    }
+    free(entries);
+    return status;
+}
+
+static int ls_operand(const char *path, const struct ls_options *options,
+                      int show_header)
+{
+    struct stat info;
+
+    if (lstat(path, &info) != 0) {
+        fprintf(stderr, "ls: %s: %s\n", path, strerror(errno));
+        return 1;
+    }
+
+    if (S_ISDIR(info.st_mode)) {
+        if (show_header) {
+            printf("%s:\n", path);
+        }
+        return ls_list_directory(path, options);
+    }
+
+    if (options->long_format) {
+        ls_print_long(path, &info);
+    } else {
+        printf("%s\n", path);
+    }
+    return 0;
+}
+
+static int run_ls(int argc, char *const argv[])
+{
+    struct ls_options options;
+    int index = 1;
+
+    options.all = 0;
+    options.long_format = 0;
+
+    while (index < argc && argv[index][0] == '-' &&
+           argv[index][1] != '\0') {
+        if (strcmp(argv[index], "--") == 0) {
+            index++;
+            break;
+        }
+        for (const char *option = argv[index] + 1; *option != '\0';
+             option++) {
+            if (*option == 'a') {
+                options.all = 1;
+            } else if (*option == 'l') {
+                options.long_format = 1;
+            } else if (*option == '1') {
+                /* По умолчанию и так по одному имени на строку. */
+            } else {
+                fprintf(stderr, "ls: invalid option -- '%c'\n", *option);
+                return 2;
+            }
+        }
+        index++;
+    }
+
+    if (index >= argc) {
+        return ls_operand(".", &options, 0);
+    }
+
+    int status = 0;
+    int multiple = argc - index > 1;
+
+    for (; index < argc; index++) {
+        if (ls_operand(argv[index], &options, multiple) != 0) {
+            status = 1;
+        }
+    }
+    return status;
+}
+
+struct line_state {
+    int fd;
+    const char *prompt;
+    char *buffer;
+    size_t size;
+    size_t length;
+    size_t cursor;
+    int history_pos;
+    char draft[LINE_LIMIT];
+    size_t draft_len;
+};
+
+static void write_all(int fd, const char *data, size_t length)
+{
+    while (length > 0) {
+        ssize_t result = write(fd, data, length);
+        if (result < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (result == 0) {
+            break;
+        }
+        data += result;
+        length -= (size_t)result;
+    }
+}
+
+static void line_redraw(struct line_state *state)
+{
+    char sequence[32];
+
+    write_all(STDOUT_FILENO, "\r", 1);
+    write_all(STDOUT_FILENO, state->prompt, strlen(state->prompt));
+    write_all(STDOUT_FILENO, state->buffer, state->length);
+    write_all(STDOUT_FILENO, "\x1b[K", 3);
+
+    if (state->cursor < state->length) {
+        int length = snprintf(sequence, sizeof(sequence), "\x1b[%uD",
+                              (unsigned int)(state->length - state->cursor));
+        if (length > 0) {
+            write_all(STDOUT_FILENO, sequence, (size_t)length);
+        }
+    }
+}
+
+static int line_read_byte(int fd, unsigned char *byte)
+{
+    for (;;) {
+        ssize_t result = read(fd, byte, 1);
+        if (result == 1) {
+            return 1;
+        }
+        if (result == 0) {
+            return 0;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        return -1;
+    }
+}
+
+/* Читает продолжение ESC-последовательности, только если оно уже в
+   очереди терминала: одиночный Esc не должен блокировать ввод. */
+static int line_read_escape(int fd, size_t *parameter, unsigned char *final)
+{
+    int available = 0;
+    unsigned char byte = 0;
+
+    if (ioctl(fd, FIONREAD, &available) != 0 || available <= 0) {
+        return 0;
+    }
+    if (line_read_byte(fd, &byte) != 1 || (byte != '[' && byte != 'O')) {
+        return 0;
+    }
+
+    *parameter = 0;
+    for (;;) {
+        if (ioctl(fd, FIONREAD, &available) != 0 || available <= 0) {
+            return 0;
+        }
+        if (line_read_byte(fd, &byte) != 1) {
+            return 0;
+        }
+        if (byte >= '0' && byte <= '9') {
+            *parameter = *parameter * 10 + (size_t)(byte - '0');
+            continue;
+        }
+        if (byte == ';') {
+            *parameter = 0;
+            continue;
+        }
+        *final = byte;
+        return 1;
+    }
+}
+
+static void line_load(struct line_state *state, const char *text)
+{
+    size_t length = strlen(text);
+
+    if (length >= state->size) {
+        length = state->size - 1;
+    }
+    memcpy(state->buffer, text, length);
+    state->buffer[length] = '\0';
+    state->length = length;
+    state->cursor = length;
+}
+
+static void line_history_previous(struct line_state *state)
+{
+    if (history_count == 0) {
+        return;
+    }
+
+    int target;
+    if (state->history_pos < 0) {
+        state->draft_len = state->length;
+        memcpy(state->draft, state->buffer, state->draft_len);
+        state->draft[state->draft_len] = '\0';
+        target = history_count - 1;
+    } else if (state->history_pos > 0) {
+        target = state->history_pos - 1;
+    } else {
+        return;
+    }
+
+    state->history_pos = target;
+    line_load(state, history_lines[target]);
+    line_redraw(state);
+}
+
+static void line_history_next(struct line_state *state)
+{
+    if (state->history_pos < 0) {
+        return;
+    }
+
+    if (state->history_pos + 1 < history_count) {
+        state->history_pos++;
+        line_load(state, history_lines[state->history_pos]);
+    } else {
+        state->history_pos = -1;
+        line_load(state, state->draft);
+        state->length = state->draft_len;
+        state->cursor = state->length;
+        state->buffer[state->length] = '\0';
+    }
+    line_redraw(state);
+}
+
+static void line_insert(struct line_state *state, unsigned char byte)
+{
+    if (state->length + 1 >= state->size) {
+        return;
+    }
+
+    if (state->cursor == state->length) {
+        state->buffer[state->length++] = (char)byte;
+        state->buffer[state->length] = '\0';
+        state->cursor = state->length;
+        write_all(STDOUT_FILENO, (const char *)&byte, 1);
+        return;
+    }
+
+    memmove(state->buffer + state->cursor + 1,
+            state->buffer + state->cursor,
+            state->length - state->cursor);
+    state->buffer[state->cursor] = (char)byte;
+    state->length++;
+    state->cursor++;
+    state->buffer[state->length] = '\0';
+    line_redraw(state);
+}
+
+static int read_line(int fd, char *buffer, size_t size);
+
+static int read_line_interactive(int fd, char *buffer, size_t size,
+                                 const char *prompt)
+{
+    struct termios original;
+    struct termios raw;
+    int terminal = tcgetattr(fd, &original) == 0;
+
+    if (!terminal) {
+        printf("%s", prompt);
+        return read_line(fd, buffer, size);
+    }
+
+    raw = original;
+    raw.c_lflag &= ~(tcflag_t)(ICANON | ECHO | ECHOE | ECHOK | ECHONL |
+                               IEXTEN | ISIG);
+    raw.c_cc[VMIN] = 1;
+    raw.c_cc[VTIME] = 0;
+
+    if (tcsetattr(fd, TCSANOW, &raw) != 0) {
+        printf("%s", prompt);
+        return read_line(fd, buffer, size);
+    }
+
+    struct line_state state;
+    memset(&state, 0, sizeof(state));
+    state.fd = fd;
+    state.prompt = prompt;
+    state.buffer = buffer;
+    state.size = size;
+    state.history_pos = -1;
+    buffer[0] = '\0';
+
+    write_all(STDOUT_FILENO, prompt, strlen(prompt));
+
+    int status = 1;
+    for (;;) {
+        unsigned char byte = 0;
+        int result = line_read_byte(fd, &byte);
+
+        if (result < 0) {
+            status = -1;
+            break;
+        }
+        if (result == 0) {
+            if (state.length == 0) {
+                status = 0;
+            } else {
+                write_all(STDOUT_FILENO, "\n", 1);
+            }
+            break;
+        }
+
+        if (byte == '\r' || byte == '\n') {
+            write_all(STDOUT_FILENO, "\n", 1);
+            break;
+        }
+
+        if (byte == 3) {
+            /* Ctrl+C: отменяем строку и возвращаем приглашение. */
+            write_all(STDOUT_FILENO, "^C\n", 3);
+            state.length = 0;
+            state.cursor = 0;
+            state.history_pos = -1;
+            state.draft_len = 0;
+            buffer[0] = '\0';
+            write_all(STDOUT_FILENO, prompt, strlen(prompt));
+            continue;
+        }
+
+        if (byte == 4) {
+            /* Ctrl+D: на пустой строке завершает оболочку. */
+            if (state.length == 0) {
+                status = 0;
+                break;
+            }
+            if (state.cursor < state.length) {
+                memmove(buffer + state.cursor, buffer + state.cursor + 1,
+                        state.length - state.cursor - 1);
+                state.length--;
+                buffer[state.length] = '\0';
+                line_redraw(&state);
+            }
+            continue;
+        }
+
+        if (byte == 127 || byte == 8) {
+            if (state.cursor > 0) {
+                memmove(buffer + state.cursor - 1, buffer + state.cursor,
+                        state.length - state.cursor);
+                state.cursor--;
+                state.length--;
+                buffer[state.length] = '\0';
+                line_redraw(&state);
+            }
+            continue;
+        }
+
+        if (byte == 1) {
+            state.cursor = 0;
+            line_redraw(&state);
+            continue;
+        }
+        if (byte == 5) {
+            state.cursor = state.length;
+            line_redraw(&state);
+            continue;
+        }
+        if (byte == 2) {
+            if (state.cursor > 0) {
+                state.cursor--;
+                line_redraw(&state);
+            }
+            continue;
+        }
+        if (byte == 6) {
+            if (state.cursor < state.length) {
+                state.cursor++;
+                line_redraw(&state);
+            }
+            continue;
+        }
+        if (byte == 11) {
+            state.length = state.cursor;
+            buffer[state.length] = '\0';
+            line_redraw(&state);
+            continue;
+        }
+        if (byte == 21) {
+            if (state.cursor > 0) {
+                memmove(buffer, buffer + state.cursor,
+                        state.length - state.cursor);
+                state.length -= state.cursor;
+                state.cursor = 0;
+                buffer[state.length] = '\0';
+                line_redraw(&state);
+            }
+            continue;
+        }
+        if (byte == 23) {
+            if (state.cursor > 0) {
+                size_t start = state.cursor;
+                while (start > 0 && is_blank(buffer[start - 1])) {
+                    start--;
+                }
+                while (start > 0 && !is_blank(buffer[start - 1])) {
+                    start--;
+                }
+                memmove(buffer + start, buffer + state.cursor,
+                        state.length - state.cursor);
+                state.length -= state.cursor - start;
+                state.cursor = start;
+                buffer[state.length] = '\0';
+                line_redraw(&state);
+            }
+            continue;
+        }
+        if (byte == 12) {
+            write_all(STDOUT_FILENO, "\x1b[2J\x1b[H", 7);
+            line_redraw(&state);
+            continue;
+        }
+
+        if (byte == 27) {
+            size_t parameter = 0;
+            unsigned char final = 0;
+
+            if (line_read_escape(fd, &parameter, &final)) {
+                if (final == 'A') {
+                    line_history_previous(&state);
+                } else if (final == 'B') {
+                    line_history_next(&state);
+                } else if (final == 'C') {
+                    if (state.cursor < state.length) {
+                        state.cursor++;
+                        line_redraw(&state);
+                    }
+                } else if (final == 'D') {
+                    if (state.cursor > 0) {
+                        state.cursor--;
+                        line_redraw(&state);
+                    }
+                } else if (final == 'H' ||
+                           (final == '~' && parameter == 1)) {
+                    state.cursor = 0;
+                    line_redraw(&state);
+                } else if (final == 'F' ||
+                           (final == '~' && parameter == 4)) {
+                    state.cursor = state.length;
+                    line_redraw(&state);
+                } else if (final == '~' && parameter == 3) {
+                    if (state.cursor < state.length) {
+                        memmove(buffer + state.cursor,
+                                buffer + state.cursor + 1,
+                                state.length - state.cursor - 1);
+                        state.length--;
+                        buffer[state.length] = '\0';
+                        line_redraw(&state);
+                    }
+                }
+            }
+            continue;
+        }
+
+        if (byte < 32) {
+            continue;
+        }
+
+        line_insert(&state, byte);
+    }
+
+    tcsetattr(fd, TCSANOW, &original);
+    return status;
+}
+
 static int is_builtin(const char *name)
 {
     return strcmp(name, "cd") == 0 || strcmp(name, "pwd") == 0 ||
            strcmp(name, "echo") == 0 || strcmp(name, "exit") == 0 ||
            strcmp(name, "exec") == 0 || strcmp(name, "export") == 0 ||
            strcmp(name, "unset") == 0 || strcmp(name, ":") == 0 ||
-           strcmp(name, "true") == 0 || strcmp(name, "false") == 0;
+           strcmp(name, "true") == 0 || strcmp(name, "false") == 0 ||
+           strcmp(name, "history") == 0 || strcmp(name, "ls") == 0;
 }
 
 static int run_builtin(int argc, char *const argv[])
@@ -603,6 +1291,15 @@ static int run_builtin(int argc, char *const argv[])
         int code = errno == ENOENT ? 127 : 126;
         fprintf(stderr, "sh: %s: %s\n", argv[1], strerror(errno));
         return code;
+    }
+    if (strcmp(name, "history") == 0) {
+        for (int i = 0; i < history_count; i++) {
+            printf("%d %s\n", i + 1, history_lines[i]);
+        }
+        return 0;
+    }
+    if (strcmp(name, "ls") == 0) {
+        return run_ls(argc, argv);
     }
 
     return 127;
@@ -1073,11 +1770,15 @@ static int run_stream(int fd, int interactive)
     char line[LINE_LIMIT];
 
     for (;;) {
+        int result;
+
         if (interactive) {
-            printf(getuid() == 0 ? "# " : "$ ");
+            const char *prompt = getuid() == 0 ? "# " : "$ ";
+            result = read_line_interactive(fd, line, sizeof(line), prompt);
+        } else {
+            result = read_line(fd, line, sizeof(line));
         }
 
-        int result = read_line(fd, line, sizeof(line));
         if (result < 0) {
             fprintf(stderr, "sh: read: %s\n", strerror(errno));
             return 1;
@@ -1086,6 +1787,7 @@ static int run_stream(int fd, int interactive)
             break;
         }
 
+        history_add(line);
         execute_line(line);
         if (shell_exit) {
             break;
