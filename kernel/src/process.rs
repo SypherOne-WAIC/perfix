@@ -62,6 +62,8 @@ pub struct Process {
     pub kernel_esp: u32,
     /// Индекс адресного пространства или -1, если его ещё нет.
     pub space: i32,
+    /// Селектор GS пользовательского TLS-дескриптора.
+    pub user_gs: u32,
     /// Точка входа ELF для первого запуска планируемого процесса.
     pub entry: u32,
     /// Вершина user-стека для первого запуска.
@@ -131,6 +133,7 @@ const EMPTY: Process = Process {
     stack_top: 0,
     kernel_esp: 0,
     space: -1,
+    user_gs: 0x23,
     entry: 0,
     user_stack: 0,
     program_break: 0,
@@ -241,6 +244,7 @@ pub fn init() {
             stack_top: 0,
             kernel_esp: 0,
             space: -1,
+            user_gs: 0x23,
             entry: 0,
             user_stack: 0,
             program_break: 0,
@@ -1362,6 +1366,7 @@ pub fn create(parent: u32, style: Style) -> Option<u32> {
 
             let mut cwd = root_cwd();
             let mut cwd_len = 1;
+            let mut user_gs = 0x23u32;
             let mut credentials = (0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32);
             let mut fsuid = 0u32;
             let mut fsgid = 0u32;
@@ -1375,6 +1380,7 @@ pub fn create(parent: u32, style: Style) -> Option<u32> {
             if let Some(parent_index) = find(parent) {
                 let parent_process = slot(parent_index);
                 cwd = (*parent_process).cwd;
+                user_gs = (*parent_process).user_gs;
                 cwd_len = (*parent_process).cwd_len;
                 credentials = (
                     (*parent_process).uid,
@@ -1411,6 +1417,7 @@ pub fn create(parent: u32, style: Style) -> Option<u32> {
                 stack_top: 0,
                 kernel_esp: 0,
                 space: -1,
+                user_gs,
                 entry: 0,
                 user_stack: 0,
                 program_break: 0,
@@ -1530,6 +1537,22 @@ pub fn set_heap_state(pid: u32, program_break: u32, mapped_end: u32) {
     }
 }
 
+/// Накопленное процессорное время текущего процесса в тактах TSC.
+pub fn current_cpu_ticks() -> u64 {
+    unsafe {
+        let Some(index) = find(CURRENT) else {
+            return 0;
+        };
+        let process = slot(index);
+        let mut total = (*process).utime_tsc.saturating_add((*process).stime_tsc);
+        if (*process).last_tsc != 0 {
+            let now = crate::timer::rdtsc();
+            total = total.saturating_add(now.wrapping_sub((*process).last_tsc));
+        }
+        total
+    }
+}
+
 pub fn heap_state_of(pid: u32) -> (u32, u32) {
     unsafe {
         match find(pid) {
@@ -1550,6 +1573,45 @@ pub fn current_heap_state() -> (u32, u32) {
                 ((*process).program_break, (*process).heap_mapped_end)
             }
             None => (0, 0),
+        }
+    }
+}
+
+/// Селектор GS текущего пользовательского процесса.
+pub fn current_user_gs() -> u32 {
+    unsafe {
+        match find(CURRENT) {
+            Some(index) => (*slot(index)).user_gs,
+            None => 0x23,
+        }
+    }
+}
+
+/// Запоминает фактический селектор GS на входе в системный вызов.
+pub fn set_current_user_gs(selector: u32) {
+    unsafe {
+        if let Some(index) = find(CURRENT) {
+            (*slot(index)).user_gs = selector;
+        }
+    }
+}
+
+/// Сбрасывает TLS-селектор конкретного процесса (новый образ ELF).
+pub fn reset_user_gs(pid: u32) {
+    unsafe {
+        if let Some(index) = find(pid) {
+            (*slot(index)).user_gs = 0x23;
+        }
+    }
+}
+
+/// Сбрасывает TLS-селектор для нового образа после `execve`.
+pub fn reset_current_user_gs() {
+    unsafe {
+        if let Some(index) = find(CURRENT) {
+            let old = (*slot(index)).user_gs;
+            crate::gdt::release_selector(old);
+            (*slot(index)).user_gs = 0x23;
         }
     }
 }
@@ -1588,9 +1650,9 @@ pub fn prepare_forked(pid: u32, saved: [u32; 11]) -> bool {
             return false;
         }
 
-        // 4 регистра для context_switch + адрес возврата + 11 слов
-        // пользовательского состояния = 16 слов (64 байта).
-        let esp = stack_top - 64;
+        // 4 регистра для context_switch + адрес возврата + 6 регистров
+        // пользователя + сохранённый селектор GS + 5 слов iret = 17 слов.
+        let esp = stack_top - 68;
         let frame = esp as *mut u32;
 
         frame.add(0).write_volatile(0);
@@ -1601,8 +1663,12 @@ pub fn prepare_forked(pid: u32, saved: [u32; 11]) -> bool {
             .add(4)
             .write_volatile(fork_child_restore as *const () as u32);
 
-        for (offset, value) in saved.iter().enumerate() {
-            frame.add(5 + offset).write_volatile(*value);
+        for offset in 0..6usize {
+            frame.add(5 + offset).write_volatile(saved[offset]);
+        }
+        frame.add(11).write_volatile((*process).user_gs);
+        for offset in 6..11usize {
+            frame.add(12 + offset - 6).write_volatile(saved[offset]);
         }
 
         (*process).kernel_esp = esp;
@@ -1856,6 +1922,7 @@ pub fn reap_child(parent: u32, target: i32) -> Option<(u32, i32, u32)> {
 
             accumulate_child_times(parent, entry);
             crate::sysfile::close_process(pid);
+            crate::gdt::release_selector((*entry).user_gs);
 
             if style == Style::Scheduled && stack_top != 0 {
                 crate::gdt::release_kernel_stack(stack_top);
@@ -1881,6 +1948,7 @@ pub fn reap(pid: u32) {
                 accumulate_child_times((*entry).parent, entry);
             }
 
+            crate::gdt::release_selector((*entry).user_gs);
             *entry = EMPTY;
         }
     }

@@ -1192,6 +1192,59 @@ pub fn dup2(fd: u32, new_fd: u32) -> i32 {
     new_fd as i32
 }
 
+
+/// `dup3(oldfd, newfd, flags)` (номер Linux i386 330).
+pub fn dup3(fd: u32, new_fd: u32, flags: u32) -> i32 {
+    if flags & !(O_CLOEXEC) != 0 {
+        return -errno::EINVAL;
+    }
+
+    if fd == new_fd {
+        return -errno::EINVAL;
+    }
+
+    let result = dup2(fd, new_fd);
+
+    if result >= 0 && flags & O_CLOEXEC != 0 {
+        let _ = fcntl(new_fd, F_SETFD, FD_CLOEXEC as u32);
+    }
+
+    result
+}
+
+/// `pipe2(fds, flags)` (номер Linux i386 331).
+pub fn pipe2(fds_pointer: u32, flags: u32) -> i32 {
+    if flags & !(O_CLOEXEC | O_NONBLOCK) != 0 {
+        return -errno::EINVAL;
+    }
+
+    let result = pipe(fds_pointer);
+
+    if result < 0 || flags == 0 {
+        return result;
+    }
+
+    let mut fds = [0u8; 8];
+
+    if !usercopy::copy_from_user(&mut fds, fds_pointer) {
+        return -errno::EFAULT;
+    }
+
+    let read_fd = u32::from_le_bytes([fds[0], fds[1], fds[2], fds[3]]);
+    let write_fd = u32::from_le_bytes([fds[4], fds[5], fds[6], fds[7]]);
+
+    for fd in [read_fd, write_fd] {
+        if flags & O_CLOEXEC != 0 {
+            let _ = fcntl(fd, F_SETFD, FD_CLOEXEC as u32);
+        }
+        if flags & O_NONBLOCK != 0 {
+            let _ = fcntl(fd, F_SETFL, O_NONBLOCK);
+        }
+    }
+
+    0
+}
+
 /// `fcntl(fd, cmd, arg)` для команд, нужных POSIX.1-1988 и shell.
 pub fn fcntl(fd: u32, command: u32, argument: u32) -> i32 {
     let Some(description) = fd_description(fd) else {
@@ -1860,6 +1913,201 @@ pub fn write(fd: u32, pointer: u32, count: u32) -> i32 {
     }
 
     count as i32
+}
+
+
+/// `readv(fd, iovec *, iovcnt)` (номер Linux i386 145).
+pub fn readv(fd: u32, vector: u32, count: u32) -> i32 {
+    if count == 0 {
+        return 0;
+    }
+
+    if vector == 0 {
+        return -errno::EFAULT;
+    }
+
+    let count = count.min(64);
+
+    if !usercopy::access(vector, count as usize * 8, false) {
+        return -errno::EFAULT;
+    }
+
+    let mut total = 0i32;
+
+    for index in 0..count {
+        let entry = vector.wrapping_add(index * 8);
+        let Some(base) = usercopy::read_u32(entry) else {
+            return -errno::EFAULT;
+        };
+        let Some(length) = usercopy::read_u32(entry.wrapping_add(4)) else {
+            return -errno::EFAULT;
+        };
+
+        if base == 0 || length == 0 {
+            continue;
+        }
+
+        let result = read(fd, base, length);
+
+        if result < 0 {
+            return if total > 0 { total } else { result };
+        }
+
+        total = total.saturating_add(result);
+
+        if result as u32 != length {
+            break;
+        }
+    }
+
+    total
+}
+
+/// `writev(fd, iovec *, iovcnt)` (номер Linux i386 146).
+pub fn writev(fd: u32, vector: u32, count: u32) -> i32 {
+    if count == 0 {
+        return 0;
+    }
+
+    if vector == 0 {
+        return -errno::EFAULT;
+    }
+
+    let count = count.min(64);
+
+    if !usercopy::access(vector, count as usize * 8, false) {
+        return -errno::EFAULT;
+    }
+
+    let mut total = 0i32;
+
+    for index in 0..count {
+        let entry = vector.wrapping_add(index * 8);
+        let Some(base) = usercopy::read_u32(entry) else {
+            return -errno::EFAULT;
+        };
+        let Some(length) = usercopy::read_u32(entry.wrapping_add(4)) else {
+            return -errno::EFAULT;
+        };
+
+        if base == 0 || length == 0 {
+            continue;
+        }
+
+        let result = write(fd, base, length);
+
+        if result < 0 {
+            return if total > 0 { total } else { result };
+        }
+
+        total = total.saturating_add(result);
+
+        if result as u32 != length {
+            break;
+        }
+    }
+
+    total
+}
+
+/// Опрос готовности дескриптора для `poll`/`select`.
+///
+/// Возвращает `revents`; `0` означает «пока не готов». Для консоли
+/// готовность ввода проверяется по буферу line discipline, для каналов —
+/// по количеству байт и открытым концам.
+pub fn poll_status(fd: i32, events: i16) -> i16 {
+    const POLLIN: i16 = 0x001;
+    const POLLOUT: i16 = 0x004;
+    const POLLERR: i16 = 0x008;
+    const POLLHUP: i16 = 0x010;
+    const POLLNVAL: i16 = 0x020;
+    const POLLRDNORM: i16 = 0x040;
+    const POLLWRNORM: i16 = 0x100;
+
+    if fd < 0 {
+        return 0;
+    }
+
+    let Some(description) = fd_description(fd as u32) else {
+        return POLLNVAL;
+    };
+
+    if is_console_description(description) {
+        #[cfg(target_arch = "x86")]
+        {
+            crate::tty::poll_input();
+        }
+
+        let mut revents = 0;
+
+        if console_readable(description) {
+            let ready = {
+                #[cfg(target_arch = "x86")]
+                {
+                    crate::tty::input_ready()
+                }
+                #[cfg(not(target_arch = "x86"))]
+                {
+                    true
+                }
+            };
+
+            if ready {
+                revents |= POLLIN | POLLRDNORM;
+            }
+        }
+
+        if console_writable(description) {
+            revents |= POLLOUT | POLLWRNORM;
+        }
+
+        return revents & (events | POLLERR | POLLHUP | POLLNVAL);
+    }
+
+    let file = slot(description as usize);
+
+    if !file.used {
+        return POLLNVAL;
+    }
+
+    if file.pipe >= 0 {
+        let index = file.pipe as usize;
+        let mut revents = 0;
+
+        unsafe {
+            if file.readable {
+                if PIPE_LEN[index] > 0 || PIPE_WRITERS[index] == 0 {
+                    revents |= POLLIN | POLLRDNORM;
+                }
+            }
+
+            if file.writable {
+                if PIPE_LEN[index] < PIPE_SIZE || PIPE_READERS[index] == 0 {
+                    revents |= POLLOUT | POLLWRNORM;
+                }
+                if PIPE_READERS[index] == 0 {
+                    revents |= POLLERR;
+                }
+            }
+
+            if PIPE_READERS[index] == 0 && PIPE_WRITERS[index] == 0 {
+                revents |= POLLHUP;
+            }
+        }
+
+        return revents & (events | POLLERR | POLLHUP | POLLNVAL);
+    }
+
+    let mut revents = 0;
+
+    if file.readable {
+        revents |= POLLIN | POLLRDNORM;
+    }
+    if file.writable {
+        revents |= POLLOUT | POLLWRNORM;
+    }
+
+    revents & (events | POLLERR | POLLHUP | POLLNVAL)
 }
 
 /// `lseek(fd, offset, whence)`.

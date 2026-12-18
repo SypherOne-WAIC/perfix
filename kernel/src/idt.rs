@@ -103,6 +103,16 @@ pub extern "C" fn syscall_handler(frame: *mut u32) {
         return;
     }
 
+    let mut user_gs: u32 = 0x23;
+    unsafe {
+        core::arch::asm!(
+            "mov {0:e}, gs",
+            out(reg) user_gs,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+    crate::process::set_current_user_gs(user_gs);
+
     let registers = unsafe { &mut *(frame as *mut [u32; 8]) };
     let number = registers[7];
 
@@ -532,18 +542,25 @@ pub extern "C" fn syscall_handler(frame: *mut u32) {
                 registers[1],
             ) as u32;
         }
-        // writev(fd, iovec *, iovcnt)
+        // writev(fd, iovec *, iovcnt): через таблицу дескрипторов.
         146 => {
-            registers[7] =
-                crate::exec::writev_output(registers[6], registers[5]) as u32;
+            registers[7] = crate::sysfile::writev(
+                registers[4],
+                registers[6],
+                registers[5],
+            ) as u32;
         }
         // uname(struct utsname *)
         122 => {
             registers[7] = crate::exec::uname_output(registers[4]) as u32;
         }
-        // mprotect(addr, len, prot): страницы уже доступны на запись.
+        // mprotect(addr, len, prot)
         125 => {
-            registers[7] = 0;
+            registers[7] = crate::exec::mprotect_user(
+                registers[4],
+                registers[6],
+                registers[5],
+            ) as u32;
         }
         // getpid
         20 => {
@@ -866,6 +883,287 @@ pub extern "C" fn syscall_handler(frame: *mut u32) {
                 registers[6],
             ) as u32;
         }
+        // readv(fd, iovec *, iovcnt)
+        145 => {
+            registers[7] = crate::sysfile::readv(
+                registers[4],
+                registers[6],
+                registers[5],
+            ) as u32;
+        }
+        // mmap(addr, len, prot, flags, fd, offset байт)
+        90 => {
+            let offset = registers[2];
+            if offset & (crate::exec::PAGE_SIZE_PUBLIC - 1) != 0 {
+                registers[7] = (-crate::errno::EINVAL) as u32;
+            } else {
+                registers[7] = crate::exec::mmap_user(
+                    registers[4],
+                    registers[6],
+                    registers[5],
+                    registers[1],
+                    registers[0],
+                    offset / crate::exec::PAGE_SIZE_PUBLIC,
+                ) as u32;
+            }
+        }
+        // mmap2(addr, len, prot, flags, fd, offset в страницах)
+        192 => {
+            registers[7] = crate::exec::mmap_user(
+                registers[4],
+                registers[6],
+                registers[5],
+                registers[1],
+                registers[0],
+                registers[2],
+            ) as u32;
+        }
+        // munmap(addr, len)
+        91 => {
+            registers[7] = crate::exec::munmap_user(
+                registers[4],
+                registers[6],
+            ) as u32;
+        }
+        // mremap(old, old_len, new_len, flags, new_addr)
+        163 => {
+            registers[7] = crate::exec::mremap_user(
+                registers[4],
+                registers[6],
+                registers[5],
+                registers[1],
+                registers[0],
+            ) as u32;
+        }
+        // poll(fds, nfds, timeout)
+        168 => {
+            registers[7] = crate::poll::poll(
+                registers[4],
+                registers[6],
+                registers[5] as i32,
+            ) as u32;
+        }
+        // ppoll(fds, nfds, timeout, sigmask, sigsetsize)
+        309 => {
+            registers[7] = crate::poll::ppoll(
+                registers[4],
+                registers[6],
+                registers[5],
+                registers[1],
+                registers[0],
+            ) as u32;
+        }
+        // ppoll_time64
+        414 => {
+            registers[7] = crate::poll::ppoll64(
+                registers[4],
+                registers[6],
+                registers[5],
+                registers[1],
+                registers[0],
+            ) as u32;
+        }
+        // _newselect(n, rfds, wfds, efds, timeout)
+        142 => {
+            registers[7] = crate::poll::select(
+                registers[4],
+                registers[6],
+                registers[5],
+                registers[1],
+                registers[0],
+            ) as u32;
+        }
+        // rt_sigreturn — тот же кадр, что и старый sigreturn.
+        173 => {
+            let result = crate::signals::sigreturn(frame);
+            if result < 0 {
+                registers[7] = result as u32;
+            }
+        }
+        // rt_sigaction(sig, act, oldact, sigsetsize)
+        174 => {
+            registers[7] = crate::signals::rt_sigaction(
+                registers[4] as i32,
+                registers[6],
+                registers[5],
+                registers[1],
+            ) as u32;
+        }
+        // rt_sigprocmask(how, set, oldset, sigsetsize)
+        175 => {
+            registers[7] = crate::signals::rt_sigprocmask(
+                registers[4] as i32,
+                registers[6],
+                registers[5],
+                registers[1],
+            ) as u32;
+        }
+        // rt_sigpending(set, sigsetsize)
+        176 => {
+            registers[7] = crate::signals::rt_sigpending(
+                registers[4],
+                registers[6],
+            ) as u32;
+        }
+        // rt_sigsuspend(mask, sigsetsize)
+        179 => {
+            registers[7] = crate::signals::rt_sigsuspend(
+                registers[4],
+                registers[6],
+            ) as u32;
+        }
+        // sigaltstack(ss, old_ss)
+        186 => {
+            registers[7] = crate::signals::sigaltstack(
+                registers[4],
+                registers[6],
+            ) as u32;
+        }
+        // gettid
+        224 => {
+            registers[7] = crate::process::current_pid();
+        }
+        // set_tid_address(tidptr)
+        258 => {
+            registers[7] = crate::process::current_pid();
+        }
+        // tkill(tid, sig)
+        238 => {
+            let tid = registers[4] as i32;
+            if tid != crate::process::current_pid() as i32 {
+                registers[7] = (-crate::errno::ESRCH) as u32;
+            } else {
+                registers[7] = crate::signals::kill(
+                    tid,
+                    registers[6] as i32,
+                ) as u32;
+            }
+        }
+        // tgkill(tgid, tid, sig)
+        270 => {
+            let tgid = registers[4] as i32;
+            let tid = registers[6] as i32;
+            if tgid != crate::process::current_pid() as i32
+                || tid != crate::process::current_pid() as i32
+            {
+                registers[7] = (-crate::errno::ESRCH) as u32;
+            } else {
+                registers[7] = crate::signals::kill(
+                    tid,
+                    registers[5] as i32,
+                ) as u32;
+            }
+        }
+        // futex / futex_time64
+        240 | 422 => {
+            registers[7] = crate::futex::futex(
+                registers[4],
+                registers[6],
+                registers[5],
+                registers[1],
+                registers[0],
+                registers[2],
+                number == 422,
+            ) as u32;
+        }
+        // set_robust_list(head, len)
+        311 => {
+            registers[7] = 0;
+        }
+        // fcntl64(fd, cmd, arg)
+        221 => {
+            registers[7] = crate::sysfile::fcntl(
+                registers[4],
+                registers[6],
+                registers[5],
+            ) as u32;
+        }
+        // dup3(oldfd, newfd, flags)
+        330 => {
+            registers[7] = crate::sysfile::dup3(
+                registers[4],
+                registers[6],
+                registers[5],
+            ) as u32;
+        }
+        // pipe2(fds, flags)
+        331 => {
+            registers[7] = crate::sysfile::pipe2(
+                registers[4],
+                registers[6],
+            ) as u32;
+        }
+        // clock_gettime / clock_gettime64
+        265 => {
+            registers[7] = crate::exec::clock_gettime(
+                registers[4],
+                registers[6],
+            ) as u32;
+        }
+        403 => {
+            registers[7] = crate::exec::clock_gettime64(
+                registers[4],
+                registers[6],
+            ) as u32;
+        }
+        // clock_getres / clock_getres_time64
+        266 => {
+            registers[7] = crate::exec::clock_getres(
+                registers[4],
+                registers[6],
+            ) as u32;
+        }
+        406 => {
+            registers[7] = crate::exec::clock_getres64(
+                registers[4],
+                registers[6],
+            ) as u32;
+        }
+        // clock_nanosleep / clock_nanosleep_time64
+        267 => {
+            registers[7] = crate::exec::clock_nanosleep(
+                registers[4],
+                registers[6],
+                registers[5],
+                registers[1],
+            ) as u32;
+        }
+        407 => {
+            registers[7] = crate::exec::clock_nanosleep64(
+                registers[4],
+                registers[6],
+                registers[5],
+                registers[1],
+            ) as u32;
+        }
+        // getrandom(buf, len, flags)
+        355 => {
+            registers[7] = crate::exec::getrandom_user(
+                registers[4],
+                registers[6],
+                registers[5],
+            ) as u32;
+        }
+        // prlimit64(pid, resource, new_limit, old_limit)
+        340 => {
+            registers[7] = crate::exec::prlimit64(
+                registers[4],
+                registers[6],
+                registers[5],
+                registers[1],
+            ) as u32;
+        }
+        // getrlimit / ugetrlimit
+        76 | 191 => {
+            registers[7] = crate::exec::ugetrlimit(
+                registers[4],
+                registers[6],
+            ) as u32;
+        }
+        // madvise(addr, len, advice): подсказки не требуются.
+        219 => {
+            registers[7] = 0;
+        }
         _ => {
             registers[7] = u32::MAX;
         }
@@ -878,6 +1176,17 @@ pub extern "C" fn syscall_handler(frame: *mut u32) {
     // Доставка ожидающего сигнала на возврате в user mode. Для PID 1 и
     // legacy-режима функция ничего не делает.
     crate::signals::on_syscall_return(frame);
+
+    // Восстанавливаем GS процесса, который покидает ядро: при кооперативном
+    // переключении селектор мог принадлежать другому процессу.
+    let restore_gs = crate::process::current_user_gs();
+    unsafe {
+        core::arch::asm!(
+            "mov gs, {0:e}",
+            in(reg) restore_gs,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
 }
 
 fn exception_name(vector: u32) -> &'static [u8] {

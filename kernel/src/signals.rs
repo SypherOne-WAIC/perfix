@@ -637,6 +637,236 @@ pub fn sigprocmask(how: i32, set: u32, oldset: u32) -> i32 {
     0
 }
 
+
+fn read_rt_action(pointer: u32) -> Option<(u32, u32, u32, u32)> {
+    let handler = usercopy::read_u32(pointer)?;
+    let flags = usercopy::read_u32(pointer.wrapping_add(4))?;
+    let restorer = usercopy::read_u32(pointer.wrapping_add(8))?;
+    let mask = usercopy::read_u32(pointer.wrapping_add(12))?;
+    Some((handler, flags, restorer, mask))
+}
+
+fn write_rt_action(pointer: u32, action: SignalAction) -> bool {
+    usercopy::write_u32(pointer, action.handler)
+        && usercopy::write_u32(pointer.wrapping_add(4), action.flags)
+        && usercopy::write_u32(pointer.wrapping_add(8), action.restorer)
+        && usercopy::write_u32(pointer.wrapping_add(12), action.mask)
+        && usercopy::write_u32(pointer.wrapping_add(16), 0)
+}
+
+/// `rt_sigaction(sig, act, oldact, sigsetsize)` (номер 174).
+///
+/// Формат `struct k_sigaction` у musl i386:
+/// `{ handler, flags, restorer, mask[2] }`. Старшее слово маски пока
+/// игнорируется: ядро поддерживает сигналы 1..31.
+pub fn rt_sigaction(
+    signal: i32,
+    act: u32,
+    oldact: u32,
+    sigsetsize: u32,
+) -> i32 {
+    if sigsetsize < 8 {
+        return -errno::EINVAL;
+    }
+
+    if signal <= 0 || signal > 31 {
+        return -errno::EINVAL;
+    }
+
+    let signal = signal as u32;
+    let index = signal as usize;
+
+    if signal == SIGKILL || signal == SIGSTOP {
+        return -errno::EINVAL;
+    }
+
+    let Some(caller) = process::current_process_mut() else {
+        return -errno::ESRCH;
+    };
+
+    if oldact != 0 && !usercopy::access(oldact, 20, true) {
+        return -errno::EFAULT;
+    }
+
+    let new_action = if act != 0 {
+        let Some((handler, flags, restorer, mask)) = read_rt_action(act) else {
+            return -errno::EFAULT;
+        };
+
+        if flags & (SA_SIGINFO | SA_ONSTACK) != 0 {
+            return -errno::EINVAL;
+        }
+
+        Some(SignalAction {
+            handler,
+            restorer,
+            mask: blocked_mask(mask),
+            flags,
+        })
+    } else {
+        None
+    };
+
+    unsafe {
+        let state = &mut (*caller).signals;
+        let old_action = state.actions[index];
+
+        if oldact != 0 && !write_rt_action(oldact, old_action) {
+            return -errno::EFAULT;
+        }
+
+        if let Some(action) = new_action {
+            state.actions[index] = action;
+
+            if action.handler == SIG_IGN {
+                state.pending &= !signal_bit(signal).unwrap_or(0);
+            }
+        }
+    }
+
+    0
+}
+
+fn read_sigset(pointer: u32) -> Option<u32> {
+    usercopy::read_u32(pointer)
+}
+
+fn write_sigset(pointer: u32, mask: u32) -> bool {
+    usercopy::write_u32(pointer, mask)
+        && usercopy::write_u32(pointer.wrapping_add(4), 0)
+}
+
+/// `rt_sigprocmask(how, set, oldset, sigsetsize)` (номер 175).
+pub fn rt_sigprocmask(
+    how: i32,
+    set: u32,
+    oldset: u32,
+    sigsetsize: u32,
+) -> i32 {
+    if sigsetsize < 8 {
+        return -errno::EINVAL;
+    }
+
+    if !matches!(how, SIG_BLOCK | SIG_UNBLOCK | SIG_SETMASK) {
+        return -errno::EINVAL;
+    }
+
+    let Some(caller) = process::current_process_mut() else {
+        return -errno::ESRCH;
+    };
+
+    if oldset != 0 && !usercopy::access(oldset, 8, true) {
+        return -errno::EFAULT;
+    }
+
+    let new_set = if set != 0 {
+        match read_sigset(set) {
+            Some(value) => Some(blocked_mask(value)),
+            None => return -errno::EFAULT,
+        }
+    } else {
+        None
+    };
+
+    unsafe {
+        let state = &mut (*caller).signals;
+        let old_mask = state.blocked;
+
+        if oldset != 0 && !write_sigset(oldset, old_mask) {
+            return -errno::EFAULT;
+        }
+
+        if let Some(value) = new_set {
+            state.blocked = match how {
+                SIG_BLOCK => blocked_mask(old_mask | value),
+                SIG_UNBLOCK => blocked_mask(old_mask & !value),
+                SIG_SETMASK => value,
+                _ => old_mask,
+            };
+        }
+    }
+
+    0
+}
+
+/// `rt_sigpending(set, sigsetsize)` (номер 176).
+pub fn rt_sigpending(set: u32, sigsetsize: u32) -> i32 {
+    if sigsetsize < 8 {
+        return -errno::EINVAL;
+    }
+
+    if set == 0 || !usercopy::access(set, 8, true) {
+        return -errno::EFAULT;
+    }
+
+    let Some(caller) = process::current_process_mut() else {
+        return -errno::ESRCH;
+    };
+
+    let value = unsafe {
+        let state = &(*caller).signals;
+        state.pending & state.blocked
+    };
+
+    if write_sigset(set, value) {
+        0
+    } else {
+        -errno::EFAULT
+    }
+}
+
+/// `rt_sigsuspend(mask, sigsetsize)` (номер 179).
+pub fn rt_sigsuspend(mask: u32, sigsetsize: u32) -> i32 {
+    if sigsetsize < 8 {
+        return -errno::EINVAL;
+    }
+
+    if mask == 0 || !usercopy::access(mask, 8, false) {
+        return -errno::EFAULT;
+    }
+
+    let Some(value) = read_sigset(mask) else {
+        return -errno::EFAULT;
+    };
+
+    sigsuspend_syscall(0, 0, value)
+}
+
+/// `sigaltstack(ss, old_ss)` (номер 186).
+///
+/// Альтернативный стек пока не используется доставкой сигналов, но вызов
+/// принимается: программы проверяют его на старте, а установка стека не
+/// должна ломать запуск.
+pub fn sigaltstack(ss: u32, old_ss: u32) -> i32 {
+    if ss != 0 {
+        if !usercopy::access(ss, 12, false) {
+            return -errno::EFAULT;
+        }
+
+        let flags = match usercopy::read_u32(ss.wrapping_add(4)) {
+            Some(flags) => flags,
+            None => return -errno::EFAULT,
+        };
+
+        if flags & 0x1 != 0 {
+            return -errno::EINVAL;
+        }
+    }
+
+    if old_ss != 0 {
+        if !usercopy::access(old_ss, 12, true) {
+            return -errno::EFAULT;
+        }
+
+        let output = [0u8; 12];
+        if !usercopy::copy_to_user(old_ss, &output) {
+            return -errno::EFAULT;
+        }
+    }
+
+    0
+}
+
 /// `sgetmask` (68).
 pub fn sigmask_get() -> i32 {
     let Some(caller) = process::current_process_mut() else {
@@ -1053,11 +1283,30 @@ pub fn sigreturn(frame: *mut u32) -> i32 {
 
     let user_esp = unsafe { *frame.add(11) };
 
-    if user_esp < SIGRETURN_FRAME_BACK {
+    if user_esp < SIGRETURN_FRAME_BACK + 4 {
         return -errno::EFAULT;
     }
 
-    let base = user_esp.wrapping_sub(SIGRETURN_FRAME_BACK);
+    let read_magic = |base: u32| -> Option<u32> {
+        let pointer = base.wrapping_add(SIGFRAME_MAGIC_OFFSET as u32);
+        usercopy::read_u32(pointer)
+    };
+
+    // plibc и `__restore_rt` оставляют ESP на 4 байта выше начала кадра
+    // (после `ret` из обработчика), а старый musl `__restore` делает ещё
+    // `popl %eax` и приходит с ESP на 8 байт выше. Выбираем кандидата по
+    // сигнатуре кадра, чтобы поддержать оба соглашения.
+    let mut base = user_esp.wrapping_sub(SIGRETURN_FRAME_BACK);
+
+    if read_magic(base) != Some(SIGFRAME_MAGIC) {
+        let alternative = user_esp.wrapping_sub(SIGRETURN_FRAME_BACK + 4);
+
+        if read_magic(alternative) == Some(SIGFRAME_MAGIC) {
+            base = alternative;
+        } else {
+            return -errno::EFAULT;
+        }
+    }
 
     if base < 0x1000 {
         return -errno::EFAULT;
@@ -1078,10 +1327,6 @@ pub fn sigreturn(frame: *mut u32) -> i32 {
             bytes[offset + 3],
         ])
     };
-
-    if read(SIGFRAME_MAGIC_OFFSET / 4) != SIGFRAME_MAGIC {
-        return -errno::EFAULT;
-    }
 
     let saved = SIGFRAME_SAVE_OFFSET / 4;
 

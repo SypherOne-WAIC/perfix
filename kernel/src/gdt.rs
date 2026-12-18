@@ -55,7 +55,7 @@ pub const TSS: u16 = 0x28;
 /// 0 — null, 1 — код ядра, 2 — данные ядра, 3 — код user mode,
 /// 4 — данные user mode, 5 — TSS. Остальные записи отдаются под TLS
 /// через `set_thread_area`.
-const GDT_ENTRIES: usize = 16;
+const GDT_ENTRIES: usize = 64;
 const TSS_ENTRY_INDEX: usize = 5;
 const FIRST_TLS_ENTRY: usize = 6;
 
@@ -82,10 +82,64 @@ static mut GDT: Gdt = Gdt {
         GdtEntry::null(),
         GdtEntry::null(),
         GdtEntry::null(),
+        GdtEntry::null(),
+        GdtEntry::null(),
+        GdtEntry::null(),
+        GdtEntry::null(),
+        GdtEntry::null(),
+        GdtEntry::null(),
+        GdtEntry::null(),
+        GdtEntry::null(),
+        GdtEntry::null(),
+        GdtEntry::null(),
+        GdtEntry::null(),
+        GdtEntry::null(),
+        GdtEntry::null(),
+        GdtEntry::null(),
+        GdtEntry::null(),
+        GdtEntry::null(),
+        GdtEntry::null(),
+        GdtEntry::null(),
+        GdtEntry::null(),
+        GdtEntry::null(),
+        GdtEntry::null(),
+        GdtEntry::null(),
+        GdtEntry::null(),
+        GdtEntry::null(),
+        GdtEntry::null(),
+        GdtEntry::null(),
+        GdtEntry::null(),
+        GdtEntry::null(),
+        GdtEntry::null(),
+        GdtEntry::null(),
+        GdtEntry::null(),
+        GdtEntry::null(),
+        GdtEntry::null(),
+        GdtEntry::null(),
+        GdtEntry::null(),
+        GdtEntry::null(),
+        GdtEntry::null(),
+        GdtEntry::null(),
+        GdtEntry::null(),
+        GdtEntry::null(),
+        GdtEntry::null(),
+        GdtEntry::null(),
+        GdtEntry::null(),
+        GdtEntry::null(),
+        GdtEntry::null(),
+        GdtEntry::null(),
+        GdtEntry::null(),
+        GdtEntry::null(),
     ],
 };
 
-static mut NEXT_TLS_ENTRY: usize = FIRST_TLS_ENTRY;
+/// Сколько живых процессов используют каждую TLS-запись GDT.
+///
+/// `fork` увеличивает счётчик (ребёнок наследует селектор GS), `execve`
+/// и завершение процесса уменьшают. Запись с нулём можно выдать заново,
+/// поэтому длинная серия запусков статических musl-программ не исчерпает
+/// таблицу.
+static mut TLS_REFS: [u32; GDT_ENTRIES] = [0; GDT_ENTRIES];
 
 /// 32-битный TSS. На i386 его дескриптор занимает одну запись GDT.
 #[repr(C, packed)]
@@ -281,14 +335,28 @@ pub fn set_thread_area(pointer: u32) -> i32 {
     };
 
     let index = if requested == u32::MAX {
-        let index = unsafe { NEXT_TLS_ENTRY };
+        // Сначала освобождаем прежнюю TLS-запись этого процесса (если
+        // программа переинициализирует TLS), затем ищем свободную.
+        let old_gs = crate::process::current_user_gs();
+        release_selector(old_gs);
 
-        if index >= GDT_ENTRIES {
-            return -crate::errno::EINVAL;
-        }
+        let mut found = None;
 
         unsafe {
-            NEXT_TLS_ENTRY += 1;
+            for slot in FIRST_TLS_ENTRY..GDT_ENTRIES {
+                if TLS_REFS[slot] == 0 {
+                    found = Some(slot);
+                    break;
+                }
+            }
+        }
+
+        let Some(index) = found else {
+            return -crate::errno::EINVAL;
+        };
+
+        unsafe {
+            TLS_REFS[index] = 1;
         }
 
         index
@@ -297,6 +365,12 @@ pub fn set_thread_area(pointer: u32) -> i32 {
 
         if index < FIRST_TLS_ENTRY || index >= GDT_ENTRIES {
             return -crate::errno::EINVAL;
+        }
+
+        unsafe {
+            if TLS_REFS[index] == 0 {
+                TLS_REFS[index] = 1;
+            }
         }
 
         index
@@ -324,4 +398,32 @@ pub fn set_thread_area(pointer: u32) -> i32 {
     }
 
     0
+}
+
+/// Увеличивает счётчик использований TLS-записи (наследование при `fork`).
+pub fn retain_selector(selector: u32) {
+    let index = (selector >> 3) as usize;
+
+    if (FIRST_TLS_ENTRY..GDT_ENTRIES).contains(&index) {
+        unsafe {
+            TLS_REFS[index] = TLS_REFS[index].saturating_add(1);
+        }
+    }
+}
+
+/// Уменьшает счётчик использований TLS-записи и освобождает её при нуле.
+pub fn release_selector(selector: u32) {
+    let index = (selector >> 3) as usize;
+
+    if (FIRST_TLS_ENTRY..GDT_ENTRIES).contains(&index) {
+        unsafe {
+            if TLS_REFS[index] > 0 {
+                TLS_REFS[index] -= 1;
+            }
+            if TLS_REFS[index] == 0 {
+                let gdt = core::ptr::addr_of_mut!(GDT).cast::<GdtEntry>();
+                gdt.add(index).write(GdtEntry::null());
+            }
+        }
+    }
 }
