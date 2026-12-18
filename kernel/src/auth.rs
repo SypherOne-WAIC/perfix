@@ -200,6 +200,19 @@ pub fn is_elevated() -> bool {
     unsafe { ELEVATED || SESSION_SUPER || !ACCOUNTS_PRESENT }
 }
 
+/// UID/GID, которые должны получать POSIX-программы, запущенные из
+/// сеанса обычного пользователя. Для root и установочного носителя
+/// возвращает `None`: программы продолжают работать с UID 0.
+pub fn session_credentials() -> Option<(u32, u32)> {
+    unsafe {
+        if ACCOUNTS_PRESENT && SESSION_NAME_LEN > 0 && !SESSION_SUPER {
+            Some((1000, 1000))
+        } else {
+            None
+        }
+    }
+}
+
 /// Включает или выключает временное повышение прав (`elev`).
 pub fn set_elevated(value: bool) {
     unsafe {

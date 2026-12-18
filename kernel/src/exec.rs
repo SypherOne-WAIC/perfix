@@ -488,8 +488,16 @@ fn run_loaded(
     argv: &[&[u8]],
     nested: bool,
 ) -> usize {
+    // Встроенная оболочка ядра и pterm передают FileLocation напрямую,
+    // не проходя через POSIX execve. Раскрываем конечную ссылку в
+    // отдельном кадре стека, чтобы `exec uname` находил
+    // `/bin/uname -> toybox`, а argv[0] сохранял исходное имя программы.
+    let source = match fs::resolve_path(location, true, 0, 0, &[0]) {
+        Ok(resolved) => resolved,
+        Err(error) => return fail(start_row, error.message()),
+    };
     let loaded = match load_program(
-        location,
+        &source,
         argv,
         &[],
         nested,
@@ -659,7 +667,8 @@ fn load_program(
         }
     };
 
-    let pid = match crate::process::create(crate::process::current_pid(), style) {
+    let parent_pid = crate::process::current_pid();
+    let pid = match crate::process::create(parent_pid, style) {
         Some(pid) => pid,
         None => {
             crate::gdt::release_kernel_stack(kernel_stack);
@@ -667,6 +676,14 @@ fn load_program(
             return Err(out_of_memory());
         }
     };
+
+    // В установленной системе верхнеуровневые программы обычного
+    // пользователя должны работать с его UID/GID, а не с UID 0 ядра.
+    if parent_pid == crate::process::KERNEL_PID {
+        if let Some((uid, gid)) = crate::auth::session_credentials() {
+            crate::process::set_process_credentials(pid, uid, gid);
+        }
+    }
 
     crate::process::set_space(pid, image.space as i32);
     crate::process::reset_user_gs(pid);

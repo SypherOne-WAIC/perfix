@@ -16,6 +16,16 @@ use crate::fs::ext4::{AtaDevice, Ext4};
 
 /// Сколько Multiboot-модулей запоминаем.
 const MAX_MODULES: usize = 8;
+/// Маркер сжатого Multiboot-модуля `/bin/toybox`.
+const TOYBOX_MAGIC: &[u8] = b"PERFTOY1";
+/// Маркер сжатого tar-архива musl (`/usr/include` и `/usr/lib`).
+const MUSL_MAGIC: &[u8] = b"PERFMUS1";
+/// Предел размера файла при распаковке встроенного musl: `libc.a`
+/// статической i386-сборки занимает около 2,3 МиБ.
+const MUSL_MAX_FILE_SIZE: usize = 4 * 1024 * 1024;
+/// Список апплетов встроенного Toybox 0.8.15 для создания ссылок
+/// `/bin/<апплет> -> toybox`. Сгенерирован из `toybox --long`.
+const TOYBOX_APPLETS: &[u8] = b"[\nacpi\narch\nascii\nbase32\nbase64\nbasename\nblkdiscard\nblkid\nblockdev\nbunzip2\nbzcat\ncal\ncat\nchattr\nchgrp\nchmod\nchown\nchroot\nchrt\nchvt\ncksum\nclear\ncmp\ncomm\ncount\ncp\ncpio\ncrc32\ncut\ndate\ndd\ndeallocvt\ndevmem\ndf\ndirname\ndmesg\ndnsdomainname\ndos2unix\ndu\necho\negrep\neject\nenv\nexpand\nfactor\nfallocate\nfalse\nfgrep\nfile\nfind\nflock\nfmt\nfold\nfree\nfreeramdisk\nfsfreeze\nfstype\nfsync\nftpget\nftpput\ngetconf\ngetopt\ngpiodetect\ngpiofind\ngpioget\ngpioinfo\ngpioset\ngrep\ngroups\ngunzip\nhalt\nhd\nhead\nhelp\nhexedit\nhost\nhostname\nhttpd\nhwclock\ni2cdetect\ni2cdump\ni2cget\ni2cset\ni2ctransfer\niconv\nid\nifconfig\ninotifyd\ninsmod\ninstall\nionice\niorenice\niotop\nkill\nkillall\nkillall5\nlink\nlinux32\nln\nlogger\nlogin\nlogname\nlosetup\nls\nlsattr\nlsmod\nlspci\nlsusb\nmakedevs\nmcookie\nmd5sum\nmemeater\nmicrocom\nmix\nmkdir\nmkfifo\nmknod\nmkpasswd\nmkswap\nmktemp\nmodinfo\nmount\nmountpoint\nmv\nnbd-client\nnbd-server\nnc\nnetcat\nnetstat\nnice\nnl\nnohup\nnologin\nnproc\nnsenter\nod\noneit\nopenvt\npartprobe\npaste\npatch\npgrep\npidof\nping\nping6\npivot_root\npkill\npmap\npoweroff\nprintenv\nprintf\nprlimit\nps\npwd\npwdx\npwgen\nreadahead\nreadelf\nreadlink\nrealpath\nreboot\nrenice\nreset\nrev\nrfkill\nrm\nrmdir\nrmmod\nrtcwake\nsed\nseq\nsetfattr\nsetsid\nsha1sum\nsha224sum\nsha256sum\nsha384sum\nsha3sum\nsha512sum\nshred\nshuf\nsleep\nsntp\nsort\nsplit\nstat\nstrings\nsu\nswapoff\nswapon\nswitch_root\nsync\nsysctl\ntac\ntail\ntar\ntaskset\ntee\ntest\ntime\ntimeout\ntop\ntouch\ntrue\ntruncate\nts\ntsort\ntty\ntunctl\nuclampset\nucsicontrol\nulimit\numount\nuname\nunicode\nuniq\nunix2dos\nunlink\nunshare\nuptime\nusleep\nuudecode\nuuencode\nuuidgen\nvconfig\nvmstat\nw\nwatch\nwatchdog\nwc\nwget\nwhich\nwho\nwhoami\nxargs\nxxd\nyes\nzcat\n";
 /// Сколько ext4-разделов показываем как цели установки.
 const MAX_TARGETS: usize = 8;
 /// Меню GRUB установленной системы.
@@ -367,6 +377,24 @@ fn shell_payload() -> Option<&'static [u8]> {
     find_module(|bytes| is_elf(bytes) && !has_multiboot_header(bytes))
 }
 
+fn payload_after_magic<'a>(magic: &[u8], data: &'a [u8]) -> Option<&'a [u8]> {
+    if data.len() > magic.len() && data.starts_with(magic) {
+        Some(&data[magic.len()..])
+    } else {
+        None
+    }
+}
+
+fn toybox_payload() -> Option<&'static [u8]> {
+    find_module(|bytes| payload_after_magic(TOYBOX_MAGIC, bytes).is_some())
+        .and_then(|bytes| payload_after_magic(TOYBOX_MAGIC, bytes))
+}
+
+fn musl_payload() -> Option<&'static [u8]> {
+    find_module(|bytes| payload_after_magic(MUSL_MAGIC, bytes).is_some())
+        .and_then(|bytes| payload_after_magic(MUSL_MAGIC, bytes))
+}
+
 fn boot_image_payload() -> Option<&'static [u8]> {
     find_module(|bytes| bytes.len() == 512)
 }
@@ -702,6 +730,175 @@ fn write_core_image(device: usize, core: &[u8]) -> Result<(), InstallError> {
     Ok(())
 }
 
+struct BufferSink<'a> {
+    buffer: &'a mut [u8],
+    length: usize,
+}
+
+impl crate::pfpak::inflate::Sink for BufferSink<'_> {
+    fn write(&mut self, data: &[u8]) -> Result<(), &'static [u8]> {
+        let end = self
+            .length
+            .checked_add(data.len())
+            .ok_or(b"gzip output is too large" as &'static [u8])?;
+
+        if end > self.buffer.len() {
+            return Err(b"gzip output is too large");
+        }
+
+        self.buffer[self.length..end].copy_from_slice(data);
+        self.length = end;
+        Ok(())
+    }
+}
+
+fn gzip_output_size(data: &[u8]) -> Option<usize> {
+    if data.len() < 18 || data[..2] != [0x1F, 0x8B] {
+        return None;
+    }
+
+    let tail = &data[data.len() - 4..];
+    Some(u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]) as usize)
+}
+
+fn install_toybox_applets(filesystem: &Ext4<'_, AtaDevice>) -> Result<(), ()> {
+    for name in TOYBOX_APPLETS.split(|&byte| byte == b'\n') {
+        if name.is_empty() {
+            continue;
+        }
+
+        let mut path = [0u8; 32];
+        let prefix = b"/bin/";
+        let end = prefix.len() + name.len();
+
+        if end > path.len() {
+            return Err(());
+        }
+
+        path[..prefix.len()].copy_from_slice(prefix);
+        path[prefix.len()..end].copy_from_slice(name);
+        let path = &path[..end];
+
+        match filesystem.path_exists(path) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(_) => return Err(()),
+        }
+
+        filesystem
+            .symlink_path(b"toybox", path)
+            .map_err(|_| ())?;
+    }
+
+    Ok(())
+}
+
+fn install_toybox(
+    filesystem: &Ext4<'_, AtaDevice>,
+    compressed: &[u8],
+) -> Result<(), ()> {
+    let size = gzip_output_size(compressed).ok_or(())?;
+    let mark = crate::arena::mark();
+
+    let result = (|| -> Result<(), ()> {
+        let Some(buffer) = crate::arena::allocate(size, 16) else {
+            return Err(());
+        };
+        let mut sink = BufferSink {
+            buffer,
+            length: 0,
+        };
+
+        crate::pfpak::inflate::gunzip(compressed, &mut sink).map_err(|_| ())?;
+
+        if sink.length != size {
+            return Err(());
+        }
+
+        filesystem
+            .ensure_directory_path(b"/bin")
+            .map_err(|_| ())?;
+        filesystem
+            .write_file_path(b"/bin/toybox", &sink.buffer[..sink.length])
+            .map_err(|_| ())?;
+        filesystem
+            .set_mode_path(b"/bin/toybox", 0o755)
+            .map_err(|_| ())?;
+        install_toybox_applets(filesystem)?;
+        Ok(())
+    })();
+
+    crate::arena::release(mark);
+    result
+}
+
+struct MuslTarget<'a, 'b> {
+    filesystem: &'a Ext4<'b, AtaDevice>,
+}
+
+fn musl_directory_path(path: &[u8]) -> bool {
+    path == b"/usr"
+        || path == b"/usr/include"
+        || path == b"/usr/lib"
+        || path.starts_with(b"/usr/include/")
+        || path.starts_with(b"/usr/lib/")
+}
+
+fn musl_file_path(path: &[u8]) -> bool {
+    path.starts_with(b"/usr/include/")
+        || path.starts_with(b"/usr/lib/")
+}
+
+impl crate::pfpak::tar::Target for MuslTarget<'_, '_> {
+    fn directory(&mut self, path: &[u8]) -> Result<(), &'static [u8]> {
+        if !musl_directory_path(path) {
+            return Err(b"unexpected musl archive directory");
+        }
+
+        self.filesystem
+            .ensure_directory_path(path)
+            .map(|_| ())
+            .map_err(|_| b"could not create musl directory" as &'static [u8])
+    }
+
+    fn file(&mut self, path: &[u8], data: &[u8]) -> Result<(), &'static [u8]> {
+        if !musl_file_path(path) {
+            return Err(b"unexpected musl archive file");
+        }
+
+        self.filesystem
+            .write_file_path(path, data)
+            .map_err(|_| b"could not write musl file" as &'static [u8])?;
+        self.filesystem
+            .set_mode_path(path, 0o644)
+            .map_err(|_| b"could not set musl file mode" as &'static [u8])?;
+        Ok(())
+    }
+}
+
+fn install_musl(
+    filesystem: &Ext4<'_, AtaDevice>,
+    archive: &[u8],
+) -> Result<(), ()> {
+    let mark = crate::arena::mark();
+
+    let result = (|| -> Result<(), ()> {
+        let mut target = MuslTarget { filesystem };
+        let mut extractor = crate::pfpak::tar::Extractor::with_limits(
+            &mut target,
+            false,
+            MUSL_MAX_FILE_SIZE,
+        );
+        let result = crate::pfpak::inflate::gunzip(archive, &mut extractor)
+            .map_err(|_| ());
+        extractor.finish();
+        result
+    })();
+
+    crate::arena::release(mark);
+    result
+}
+
 /// Устанавливает Perfix, при необходимости сначала форматируя раздел.
 ///
 /// Имя пользователя и пароли записываются в `/etc/users`, а домашний
@@ -719,6 +916,8 @@ pub fn install_with_format(
     let boot_image = boot_image_payload().ok_or(InstallError::NoPayload)?;
     let core_image = core_image_payload().ok_or(InstallError::NoPayload)?;
     let shell = shell_payload();
+    let toybox = toybox_payload();
+    let musl = musl_payload();
 
     if boot_image.len() < 512 {
         return Err(InstallError::NoPayload);
@@ -851,6 +1050,16 @@ pub fn install_with_format(
             .map_err(|_| InstallError::SystemFilesWriteFailed)?;
     }
 
+    // Toybox и статический тулчейн musl из Multiboot-модулей ISO.
+    if let Some(toybox) = toybox {
+        install_toybox(&filesystem, toybox)
+            .map_err(|_| InstallError::SystemFilesWriteFailed)?;
+    }
+    if let Some(musl) = musl {
+        install_musl(&filesystem, musl)
+            .map_err(|_| InstallError::SystemFilesWriteFailed)?;
+    }
+
     // Часовой пояс, выбранный при установке. Ядро читает его при
     // следующей загрузке, поэтому часы сразу показывают местное время.
     let mut timezone = [0u8; 16];
@@ -893,6 +1102,9 @@ pub fn install_with_format(
 
     filesystem
         .ensure_directory_path(&home[..home_len])
+        .map_err(|_| InstallError::AccountsWriteFailed)?;
+    filesystem
+        .set_owner_path(&home[..home_len], 1000, 1000)
         .map_err(|_| InstallError::AccountsWriteFailed)?;
 
     // Репозиторий pfpak по умолчанию. Без этого файла установленная

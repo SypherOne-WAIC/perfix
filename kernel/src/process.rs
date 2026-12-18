@@ -371,6 +371,30 @@ pub fn set_identity(pid: u32, exe_path: &[u8], argv: &[&[u8]]) {
     }
 }
 
+/// Устанавливает POSIX-идентификаторы нового процесса, запущенного из
+/// пользовательского сеанса. Используется только для верхнеуровневого
+/// запуска из оболочки/`pterm`, пока процесс ещё не начал исполнение.
+pub fn set_process_credentials(pid: u32, uid: u32, gid: u32) {
+    let Some(index) = find(pid) else {
+        return;
+    };
+
+    unsafe {
+        let process = slot(index);
+        (*process).uid = uid;
+        (*process).euid = uid;
+        (*process).suid = uid;
+        (*process).gid = gid;
+        (*process).egid = gid;
+        (*process).sgid = gid;
+        (*process).fsuid = uid;
+        (*process).fsgid = gid;
+        (*process).groups = [0; MAX_GROUPS];
+        (*process).groups[0] = gid;
+        (*process).group_count = 1;
+    }
+}
+
 /// Процессорное время процесса в тактах `CLK_TCK` и время создания.
 pub fn process_times(pid: u32) -> Option<(u32, u32, u32, u32, u64)> {
     let index = find(pid)?;
