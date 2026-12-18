@@ -122,6 +122,17 @@ pub struct Process {
     pub last_tsc: u64,
     /// Выполняется ли сейчас системный вызов процесса.
     pub in_syscall: bool,
+    /// Короткое имя процесса (`/proc/<pid>/comm`).
+    pub comm: [u8; 16],
+    pub comm_len: usize,
+    /// Аргументы командной строки через NUL (`/proc/<pid>/cmdline`).
+    pub cmdline: [u8; 256],
+    pub cmdline_len: usize,
+    /// Путь к исполняемому файлу (`/proc/<pid>/exe`).
+    pub exe: [u8; 256],
+    pub exe_len: usize,
+    /// Момент создания в тактах `CLK_TCK` после загрузки.
+    pub start_time: u64,
 }
 
 const EMPTY: Process = Process {
@@ -169,6 +180,13 @@ const EMPTY: Process = Process {
     cstime_tsc: 0,
     last_tsc: 0,
     in_syscall: false,
+    comm: [0; 16],
+    comm_len: 0,
+    cmdline: [0; 256],
+    cmdline_len: 0,
+    exe: [0; 256],
+    exe_len: 0,
+    start_time: 0,
 };
 
 static mut TABLE: [Process; MAX_PROCESSES] = [EMPTY; MAX_PROCESSES];
@@ -280,18 +298,105 @@ pub fn init() {
             cstime_tsc: 0,
             last_tsc: 0,
             in_syscall: false,
+            comm: [0; 16],
+            comm_len: 0,
+            cmdline: [0; 256],
+            cmdline_len: 0,
+            exe: [0; 256],
+            exe_len: 0,
+            start_time: 0,
         };
 
         NEXT_PID = KERNEL_PID + 1;
         CURRENT = KERNEL_PID;
     }
 
+    set_identity(KERNEL_PID, b"/bin/sh", &[b"sh"]);
     crate::sysfile::initialize_process(KERNEL_PID, None);
 }
 
 /// PID текущего процесса.
 pub fn current_pid() -> u32 {
     unsafe { CURRENT }
+}
+
+/// Обновляет имя, командную строку и путь исполняемого файла процесса.
+pub fn set_identity(pid: u32, exe_path: &[u8], argv: &[&[u8]]) {
+    let Some(index) = find(pid) else {
+        return;
+    };
+
+    unsafe {
+        let entry = slot(index);
+
+        let exe_len = exe_path.len().min((*entry).exe.len());
+        core::ptr::copy_nonoverlapping(exe_path.as_ptr(), (*entry).exe.as_mut_ptr(), exe_len);
+        (*entry).exe_len = exe_len;
+
+        let base_start = exe_path
+            .iter()
+            .rposition(|&byte| byte == b'/')
+            .map(|position| position + 1)
+            .unwrap_or(0);
+        let base = &exe_path[base_start..];
+        let comm_len = base.len().min(15).min((*entry).comm.len());
+        core::ptr::copy_nonoverlapping(base.as_ptr(), (*entry).comm.as_mut_ptr(), comm_len);
+        (*entry).comm_len = comm_len;
+
+        let mut used = 0usize;
+        for argument in argv {
+            let take = argument
+                .len()
+                .min((*entry).cmdline.len().saturating_sub(used + 1));
+            if take > 0 {
+                core::ptr::copy_nonoverlapping(
+                    argument.as_ptr(),
+                    (*entry).cmdline.as_mut_ptr().add(used),
+                    take,
+                );
+                used += take;
+            }
+            if used < (*entry).cmdline.len() {
+                (*entry).cmdline[used] = 0;
+                used += 1;
+            }
+        }
+        if argv.is_empty() && !exe_path.is_empty() {
+            let take = exe_path.len().min((*entry).cmdline.len() - 1);
+            core::ptr::copy_nonoverlapping(exe_path.as_ptr(), (*entry).cmdline.as_mut_ptr(), take);
+            (*entry).cmdline[take] = 0;
+            used = take + 1;
+        }
+        (*entry).cmdline_len = used;
+    }
+}
+
+/// Процессорное время процесса в тактах `CLK_TCK` и время создания.
+pub fn process_times(pid: u32) -> Option<(u32, u32, u32, u32, u64)> {
+    let index = find(pid)?;
+    unsafe {
+        let entry = slot(index);
+        Some((
+            tsc_to_clock((*entry).utime_tsc),
+            tsc_to_clock((*entry).stime_tsc),
+            tsc_to_clock((*entry).cutime_tsc),
+            tsc_to_clock((*entry).cstime_tsc),
+            (*entry).start_time,
+        ))
+    }
+}
+
+/// Число активных (не Free) записей таблицы процессов.
+pub fn active_count() -> u32 {
+    let mut count = 0u32;
+    unsafe {
+        for index in 0..MAX_PROCESSES {
+            if (*slot(index)).state != State::Free {
+                count += 1;
+            }
+        }
+    }
+    count
 }
 
 /// Индекс текущего процесса в таблице.
@@ -1376,10 +1481,22 @@ pub fn create(parent: u32, style: Style) -> Option<u32> {
             let mut session = pid;
             let mut group_orphaned = false;
             let mut signals = crate::signals::SignalState::new();
+            let mut comm = [0u8; 16];
+            let mut comm_len = 0usize;
+            let mut cmdline = [0u8; 256];
+            let mut cmdline_len = 0usize;
+            let mut exe = [0u8; 256];
+            let mut exe_len = 0usize;
 
             if let Some(parent_index) = find(parent) {
                 let parent_process = slot(parent_index);
                 cwd = (*parent_process).cwd;
+                comm = (*parent_process).comm;
+                comm_len = (*parent_process).comm_len;
+                cmdline = (*parent_process).cmdline;
+                cmdline_len = (*parent_process).cmdline_len;
+                exe = (*parent_process).exe;
+                exe_len = (*parent_process).exe_len;
                 user_gs = (*parent_process).user_gs;
                 cwd_len = (*parent_process).cwd_len;
                 credentials = (
@@ -1453,6 +1570,13 @@ pub fn create(parent: u32, style: Style) -> Option<u32> {
                 cstime_tsc: 0,
                 last_tsc: 0,
                 in_syscall: false,
+                comm,
+                comm_len,
+                cmdline,
+                cmdline_len,
+                exe,
+                exe_len,
+                start_time: crate::timer::elapsed_ticks(CLK_TCK),
             };
 
             return Some(pid);
@@ -1861,7 +1985,7 @@ fn finish_process(code: i32, term_signal: u32) {
                 }
             }
 
-            crate::signals::notify_child_exit(parent);
+            crate::signals::notify_child_exit(parent, pid, code, term_signal);
         }
     }
 
