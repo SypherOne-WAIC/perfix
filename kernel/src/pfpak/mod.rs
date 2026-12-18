@@ -17,7 +17,7 @@ mod manifest;
 mod paths;
 mod repo;
 mod store;
-mod tar;
+pub(crate) mod tar;
 
 use crate::arena;
 use crate::auth;

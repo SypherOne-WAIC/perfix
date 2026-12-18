@@ -56,12 +56,26 @@ pub struct Extractor<'a> {
     pax_len: usize,
     /// Пакету разрешено заменять системное ядро `/perfix.elf`.
     replace_kernel: bool,
+    /// Предел размера одного файла архива.
+    max_file_size: usize,
 }
 
 impl<'a> Extractor<'a> {
     /// Создаёт извлекатель; `replace_kernel` открывает только официальному
     /// пакету Perfix путь `/perfix.elf`.
     pub fn with_kernel_access(target: &'a mut dyn Target, replace_kernel: bool) -> Self {
+        Self::with_limits(target, replace_kernel, MAX_FILE_SIZE)
+    }
+
+    /// Извлекатель с явным пределом размера файла.
+    ///
+    /// Нужен установщику: встроенный архив musl содержит `libc.a`
+    /// больше стандартного лимита пакетов pfpak.
+    pub(crate) fn with_limits(
+        target: &'a mut dyn Target,
+        replace_kernel: bool,
+        max_file_size: usize,
+    ) -> Self {
         Self {
             target,
             state: State::Header,
@@ -78,6 +92,7 @@ impl<'a> Extractor<'a> {
             pax: [0; MAX_PAX_SIZE],
             pax_len: 0,
             replace_kernel,
+            max_file_size,
         }
     }
 
@@ -177,7 +192,7 @@ impl<'a> Extractor<'a> {
 
         match typeflag {
             b'0' | 0 => {
-                if size as usize > MAX_FILE_SIZE {
+                if size as usize > self.max_file_size {
                     return Err(b"tar file is too large");
                 }
 

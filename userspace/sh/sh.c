@@ -18,6 +18,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pwd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1242,6 +1243,14 @@ static int run_builtin(int argc, char *const argv[])
         const char *target = argc > 1 ? argv[1] : getenv("HOME");
 
         if (target == NULL || target[0] == '\0') {
+            struct passwd *entry = getpwuid(getuid());
+
+            if (entry != NULL && entry->pw_dir != NULL &&
+                entry->pw_dir[0] != '\0') {
+                target = entry->pw_dir;
+            }
+        }
+        if (target == NULL || target[0] == '\0') {
             target = "/";
         }
         if (chdir(target) != 0) {
@@ -1765,6 +1774,37 @@ static int read_line(int fd, char *buffer, size_t size)
     return 1;
 }
 
+static void build_prompt(char *out, size_t size)
+{
+    uid_t uid = getuid();
+    struct passwd *entry = getpwuid(uid);
+    const char *name = uid == 0 ? "root" : "user";
+    const char *home = NULL;
+
+    if (entry != NULL) {
+        if (entry->pw_name != NULL && entry->pw_name[0] != '\0') {
+            name = entry->pw_name;
+        }
+        if (entry->pw_dir != NULL && entry->pw_dir[0] != '\0') {
+            home = entry->pw_dir;
+        }
+    }
+
+    char cwd[512];
+    const char *where = "~";
+
+    if (getcwd(cwd, sizeof(cwd)) != NULL) {
+        if ((home != NULL && strcmp(cwd, home) == 0) ||
+            (uid == 0 && strcmp(cwd, "/") == 0)) {
+            where = "~";
+        } else {
+            where = cwd;
+        }
+    }
+
+    snprintf(out, size, "%s@perfix%s%c ", name, where, uid == 0 ? '#' : '$');
+}
+
 static int run_stream(int fd, int interactive)
 {
     char line[LINE_LIMIT];
@@ -1773,7 +1813,8 @@ static int run_stream(int fd, int interactive)
         int result;
 
         if (interactive) {
-            const char *prompt = getuid() == 0 ? "# " : "$ ";
+            char prompt[640];
+            build_prompt(prompt, sizeof(prompt));
             result = read_line_interactive(fd, line, sizeof(line), prompt);
         } else {
             result = read_line(fd, line, sizeof(line));

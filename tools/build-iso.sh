@@ -23,7 +23,7 @@ ISO="$BUILD_DIR/perfix-min.iso"
 GRUB_DIR="/usr/lib/grub/i386-pc"
 BOOT_IMG="$GRUB_DIR/boot.img"
 
-for tool in nasm cargo rustc grub-mkrescue grub-mkimage xorriso; do
+for tool in nasm cargo rustc grub-mkrescue grub-mkimage xorriso gzip; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         echo "error: не найден '$tool'" >&2
         exit 1
@@ -156,6 +156,22 @@ strip "$BUILD_DIR/iso/boot/perfix.elf"
 cp "$BOOT_IMG" "$BUILD_DIR/iso/boot/boot.img"
 cp "$BUILD_DIR/bin/sh.elf" "$BUILD_DIR/iso/boot/sh.elf"
 
+# Полезная нагрузка установщика: toybox (сжатый gzip) и статический
+# тулчейн musl (include + lib в tar.gz). Маркеры позволяют ядру
+# отличить модули от /bin/sh и друг от друга.
+TOYBOX_ASSET="$ROOT/assets/toybox-i386"
+MUSL_ASSET="$ROOT/assets/musl-i386.tar.gz"
+
+for payload in "$TOYBOX_ASSET" "$MUSL_ASSET"; do
+    if [ ! -f "$payload" ]; then
+        echo "error: не найден $payload" >&2
+        exit 1
+    fi
+done
+
+{ printf 'PERFTOY1'; gzip -n -c "$TOYBOX_ASSET"; } > "$BUILD_DIR/iso/boot/toybox.gz"
+{ printf 'PERFMUS1'; cat "$MUSL_ASSET"; } > "$BUILD_DIR/iso/boot/musl.tar.gz"
+
 # core.img ищет установленное ядро на любом разделе по файлу /perfix.elf,
 # поэтому номер раздела не зашивается в загрузчик.
 echo "[5/6] Генерация core.img"
@@ -191,6 +207,8 @@ menuentry "Perfix" {
     module /boot/boot.img
     module /boot/core.img
     module /boot/sh.elf
+    module /boot/toybox.gz
+    module /boot/musl.tar.gz
     boot
 }
 
@@ -202,6 +220,8 @@ menuentry "Perfix (1920x1080)" {
     module /boot/boot.img
     module /boot/core.img
     module /boot/sh.elf
+    module /boot/toybox.gz
+    module /boot/musl.tar.gz
     boot
 }
 
@@ -213,6 +233,8 @@ menuentry "Perfix (800x600)" {
     module /boot/boot.img
     module /boot/core.img
     module /boot/sh.elf
+    module /boot/toybox.gz
+    module /boot/musl.tar.gz
     boot
 }
 
@@ -224,6 +246,8 @@ menuentry "Perfix (1024x768, 16-bit)" {
     module /boot/boot.img
     module /boot/core.img
     module /boot/sh.elf
+    module /boot/toybox.gz
+    module /boot/musl.tar.gz
     boot
 }
 
@@ -235,6 +259,8 @@ menuentry "Perfix (1024x768, 24-bit)" {
     module /boot/boot.img
     module /boot/core.img
     module /boot/sh.elf
+    module /boot/toybox.gz
+    module /boot/musl.tar.gz
     boot
 }
 
@@ -246,6 +272,8 @@ menuentry "Perfix (800x600, 16-bit)" {
     module /boot/boot.img
     module /boot/core.img
     module /boot/sh.elf
+    module /boot/toybox.gz
+    module /boot/musl.tar.gz
     boot
 }
 
@@ -257,6 +285,8 @@ menuentry "Perfix (VGA text mode)" {
     module /boot/boot.img
     module /boot/core.img
     module /boot/sh.elf
+    module /boot/toybox.gz
+    module /boot/musl.tar.gz
     boot
 }
 EOF
