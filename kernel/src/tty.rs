@@ -703,6 +703,11 @@ fn key_to_bytes(key: keyboard::Key) -> ([u8; 8], usize) {
     }
 }
 
+/// Есть ли в line discipline готовые для чтения байты или EOF.
+pub fn input_ready() -> bool {
+    unsafe { READY_LEN > 0 || EOF_PENDING }
+}
+
 /// Забирает накопившиеся события клавиатуры в очередь терминала.
 pub fn poll_input() {
     loop {

@@ -46,6 +46,8 @@ mod signals;
 mod tty;
 mod exec;
 mod sysfile;
+mod poll;
+mod futex;
 mod usercopy;
 mod pci;
 mod port;

@@ -193,6 +193,8 @@ fork_child_restore:
     pop ebx
     pop edx
     pop ecx
+    pop eax
+    mov gs, ax
     xor eax, eax
     iret
 

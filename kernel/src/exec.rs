@@ -86,11 +86,11 @@ static mut ESC_PARAM: u32 = 0;
 static mut FRAME_NEXT: u32 = 0;
 static mut FRAME_FLOOR_CURRENT: u32 = 0;
 /// Освобождённые физические кадры, которые можно выдать повторно.
-const MAX_FREE_FRAMES: usize = 4096;
+const MAX_FREE_FRAMES: usize = 16384;
 static mut FREE_FRAMES: [u32; MAX_FREE_FRAMES] = [0; MAX_FREE_FRAMES];
 static mut FREE_FRAME_COUNT: usize = 0;
 /// Какие кадры выданы каждому адресному пространству.
-const MAX_SPACE_FRAMES: usize = 4096;
+const MAX_SPACE_FRAMES: usize = 16384;
 static mut SPACE_FRAMES: [[u32; MAX_SPACE_FRAMES]; paging::MAX_ADDRESS_SPACES] =
     [[0; MAX_SPACE_FRAMES]; paging::MAX_ADDRESS_SPACES];
 static mut SPACE_FRAME_COUNT: [usize; paging::MAX_ADDRESS_SPACES] =
@@ -669,6 +669,7 @@ fn load_program(
     };
 
     crate::process::set_space(pid, image.space as i32);
+    crate::process::reset_user_gs(pid);
     crate::process::set_stack(pid, kernel_stack);
     crate::process::set_entry(pid, image.entry, image.user_stack);
     crate::process::set_heap_state(pid, HEAP_VADDR, HEAP_VADDR + PAGE_SIZE);
@@ -851,6 +852,15 @@ pub fn fork_user(frame: *mut u32) -> i32 {
         crate::gdt::release_kernel_stack(kernel_stack);
         release_address_space(space);
         return -12;
+    }
+
+    // Ребёнок унаследовал селектор GS родителя: держим TLS-запись, пока
+    // живы оба процесса.
+    if let Some(index) = crate::process::index_of(child) {
+        if let Some(process) = crate::process::process_at(index) {
+            let gs = unsafe { (*process).user_gs };
+            crate::gdt::retain_selector(gs);
+        }
     }
 
     // Копирование шло в адресном пространстве ребёнка.
@@ -1105,6 +1115,7 @@ fn execve_resolved(
         metadata.gid,
     );
     crate::process::mark_current_executed();
+    crate::process::reset_current_user_gs();
     crate::signals::reset_current_on_exec();
 
     // Успешный execve закрывает дескрипторы, помеченные FD_CLOEXEC.
@@ -1708,6 +1719,758 @@ pub fn write_timeval(seconds: u32, micros: u32) -> i32 {
     }
 
     0
+}
+
+
+/// Начало области, из которой `mmap` выдаёт анонимные отображения.
+///
+/// 0x4000_0000 занят кучей, 0xAFFC_0000..0xB000_0000 — стеком, а ELF
+/// обычно грузится около 0x0804_8000. Диапазон ниже `MMAP_END` оставляет
+/// место под будущие разделяемые библиотеки.
+/// Размер страницы для диспетчера `mmap` (байтовый offset старого вызова).
+pub const PAGE_SIZE_PUBLIC: u32 = PAGE_SIZE;
+
+const USER_MMAP_START: u32 = 0x5000_0000;
+const USER_MMAP_END: u32 = 0xA000_0000;
+
+const MAP_SHARED: u32 = 0x01;
+const MAP_PRIVATE: u32 = 0x02;
+const MAP_FIXED: u32 = 0x10;
+const MAP_ANONYMOUS: u32 = 0x20;
+const MAP_GROWSDOWN: u32 = 0x0100;
+const MAP_DENYWRITE: u32 = 0x0800;
+const MAP_EXECUTABLE: u32 = 0x1000;
+const MAP_LOCKED: u32 = 0x2000;
+const MAP_NORESERVE: u32 = 0x4000;
+const MAP_POPULATE: u32 = 0x8000;
+const MAP_STACK: u32 = 0x20000;
+
+const MREMAP_MAYMOVE: u32 = 1;
+const MREMAP_FIXED: u32 = 2;
+
+fn page_align_down(address: u32) -> u32 {
+    address & !(PAGE_SIZE - 1)
+}
+
+fn page_align_up(address: u32) -> Option<u32> {
+    (address as u64)
+        .checked_add(PAGE_SIZE as u64 - 1)
+        .map(|value| (value & !(PAGE_SIZE as u64 - 1)) as u32)
+}
+
+/// Возвращает кадр в общий пул и убирает его из списка адресного
+/// пространства, чтобы `release_address_space` не вернул его повторно.
+fn release_frame(frame: u32) {
+    unsafe {
+        if let Some(space) = paging::active_space() {
+            let count = SPACE_FRAME_COUNT[space];
+
+            for index in 0..count {
+                if SPACE_FRAMES[space][index] == frame {
+                    let last = count - 1;
+                    SPACE_FRAMES[space][index] = SPACE_FRAMES[space][last];
+                    SPACE_FRAME_COUNT[space] = last;
+                    break;
+                }
+            }
+        }
+
+        if FREE_FRAME_COUNT < MAX_FREE_FRAMES {
+            FREE_FRAMES[FREE_FRAME_COUNT] = frame;
+            FREE_FRAME_COUNT += 1;
+        }
+    }
+}
+
+fn zero_user_page(address: u32) {
+    unsafe {
+        let destination = address as *mut u8;
+
+        for byte in 0..PAGE_SIZE as usize {
+            destination.add(byte).write_volatile(0);
+        }
+    }
+}
+
+fn map_anonymous_range(start: u32, pages: u32) -> bool {
+    let mut page = start;
+
+    for _ in 0..pages {
+        let Some(frame) = allocate_frame() else {
+            unmap_user_range(start, page);
+            return false;
+        };
+
+        if !paging::map_program_page(page, frame) {
+            release_frame(frame);
+            unmap_user_range(start, page);
+            return false;
+        }
+
+        zero_user_page(page);
+
+        match page.checked_add(PAGE_SIZE) {
+            Some(next) => page = next,
+            None => {
+                unmap_user_range(start, page);
+                return false;
+            }
+        }
+    }
+
+    true
+}
+
+fn unmap_user_range(start: u32, end: u32) {
+    let mut page = start;
+
+    while page < end {
+        if let Some(frame) = paging::unmap_program_page(page) {
+            release_frame(frame);
+        }
+
+        match page.checked_add(PAGE_SIZE) {
+            Some(next) => page = next,
+            None => break,
+        }
+    }
+}
+
+fn range_is_free(start: u32, pages: u32) -> bool {
+    let end = match (start as u64).checked_add(pages as u64 * PAGE_SIZE as u64) {
+        Some(end) if end <= u32::MAX as u64 => end as u32,
+        _ => return false,
+    };
+
+    if start < page_align_down(PAGE_SIZE) {
+        return false;
+    }
+
+    let mut page = start;
+
+    while page < end {
+        if paging::user_page_mapped(page) {
+            return false;
+        }
+
+        page += PAGE_SIZE;
+    }
+
+    true
+}
+
+/// `mmap2`/`mmap` (номера Linux i386 192/90).
+///
+/// Поддерживаются анонимные private/shared отображения — их используют
+/// TLS, `malloc` и большинство статических программ. Файловые отображения
+/// пока не реализованы: для них возвращается `ENODEV`.
+pub fn mmap_user(
+    address: u32,
+    length: u32,
+    _prot: u32,
+    flags: u32,
+    fd: u32,
+    offset_pages: u32,
+) -> i32 {
+    if length == 0 {
+        return -crate::errno::EINVAL;
+    }
+
+    let aligned_length = match page_align_up(length) {
+        Some(value) => value,
+        None => return -crate::errno::ENOMEM,
+    };
+
+    let pages = aligned_length / PAGE_SIZE;
+
+    if pages == 0 {
+        return -crate::errno::EINVAL;
+    }
+
+    let allowed = MAP_SHARED
+        | MAP_PRIVATE
+        | MAP_FIXED
+        | MAP_ANONYMOUS
+        | MAP_GROWSDOWN
+        | MAP_DENYWRITE
+        | MAP_EXECUTABLE
+        | MAP_LOCKED
+        | MAP_NORESERVE
+        | MAP_POPULATE
+        | MAP_STACK;
+
+    if flags & !allowed != 0 {
+        return -crate::errno::EINVAL;
+    }
+
+    if flags & MAP_ANONYMOUS == 0 || fd as i32 != -1 || offset_pages != 0 {
+        return -crate::errno::ENODEV;
+    }
+
+    let fixed = flags & MAP_FIXED != 0;
+    let start = if fixed {
+        let start = page_align_down(address);
+
+        if start < USER_MMAP_START
+            || (start as u64) + (pages as u64 * PAGE_SIZE as u64)
+                > USER_MMAP_END as u64
+        {
+            return -crate::errno::ENOMEM;
+        }
+
+        if !range_is_free(start, pages) {
+            return -crate::errno::ENOMEM;
+        }
+
+        start
+    } else {
+        match paging::find_free_user_range(pages, USER_MMAP_START, USER_MMAP_END) {
+            Some(start) => start,
+            None => return -crate::errno::ENOMEM,
+        }
+    };
+
+    if !map_anonymous_range(start, pages) {
+        return -crate::errno::ENOMEM;
+    }
+
+    start as i32
+}
+
+/// `munmap(addr, len)` (номер Linux i386 91).
+pub fn munmap_user(address: u32, length: u32) -> i32 {
+    if address & (PAGE_SIZE - 1) != 0 {
+        return -crate::errno::EINVAL;
+    }
+
+    if length == 0 {
+        return 0;
+    }
+
+    let end = match (address as u64)
+        .checked_add(length as u64)
+        .and_then(|end| page_align_up(end as u32))
+    {
+        Some(end) => end,
+        None => return -crate::errno::EINVAL,
+    };
+
+    unmap_user_range(address, end);
+    0
+}
+
+/// `mprotect(addr, len, prot)` (номер Linux i386 125).
+///
+/// Страницы программ и так доступны на чтение/запись; вызов проверяет,
+/// что диапазон отображён, и не меняет права до появления NX-битов.
+pub fn mprotect_user(address: u32, length: u32, _prot: u32) -> i32 {
+    if address & (PAGE_SIZE - 1) != 0 {
+        return -crate::errno::EINVAL;
+    }
+
+    if length == 0 {
+        return 0;
+    }
+
+    let end = match (address as u64)
+        .checked_add(length as u64)
+        .and_then(|end| page_align_up(end as u32))
+    {
+        Some(end) => end,
+        None => return -crate::errno::EINVAL,
+    };
+
+    let mut page = address;
+
+    while page < end {
+        if !paging::user_page_mapped(page) {
+            return -crate::errno::ENOMEM;
+        }
+
+        page += PAGE_SIZE;
+    }
+
+    0
+}
+
+/// `mremap(old, old_len, new_len, flags, new_addr)` (номер 163).
+pub fn mremap_user(
+    old_address: u32,
+    old_length: u32,
+    new_length: u32,
+    flags: u32,
+    new_address: u32,
+) -> i32 {
+    if old_address & (PAGE_SIZE - 1) != 0 {
+        return -crate::errno::EINVAL;
+    }
+
+    if flags & !(MREMAP_MAYMOVE | MREMAP_FIXED) != 0 {
+        return -crate::errno::EINVAL;
+    }
+
+    if flags & MREMAP_FIXED != 0 && flags & MREMAP_MAYMOVE == 0 {
+        return -crate::errno::EINVAL;
+    }
+
+    if old_length == 0 || new_length == 0 {
+        return -crate::errno::EINVAL;
+    }
+
+    let old_end = match page_align_up(old_length) {
+        Some(length) => match old_address.checked_add(length) {
+            Some(end) => end,
+            None => return -crate::errno::EINVAL,
+        },
+        None => return -crate::errno::EINVAL,
+    };
+
+    let new_span = match page_align_up(new_length) {
+        Some(length) => length,
+        None => return -crate::errno::ENOMEM,
+    };
+
+    // Уменьшение: отрезаем хвост и оставляем отображение на месте.
+    if new_span <= old_end - old_address {
+        unmap_user_range(old_address + new_span, old_end);
+        return old_address as i32;
+    }
+
+    let extra = new_span - (old_end - old_address);
+
+    let in_place = range_is_free(old_end, extra / PAGE_SIZE);
+    let fixed = flags & MREMAP_FIXED != 0;
+
+    if !fixed && in_place && flags & MREMAP_MAYMOVE == 0 {
+        if !map_anonymous_range(old_end, extra / PAGE_SIZE) {
+            return -crate::errno::ENOMEM;
+        }
+
+        return old_address as i32;
+    }
+
+    if !fixed && in_place {
+        if !map_anonymous_range(old_end, extra / PAGE_SIZE) {
+            return -crate::errno::ENOMEM;
+        }
+
+        return old_address as i32;
+    }
+
+    if !fixed && flags & MREMAP_MAYMOVE == 0 {
+        return -crate::errno::ENOMEM;
+    }
+
+    let target = if fixed {
+        let target = page_align_down(new_address);
+
+        if target < USER_MMAP_START
+            || (target as u64) + (new_span as u64) > USER_MMAP_END as u64
+            || !range_is_free(target, new_span / PAGE_SIZE)
+        {
+            return -crate::errno::ENOMEM;
+        }
+
+        target
+    } else {
+        match paging::find_free_user_range(
+            new_span / PAGE_SIZE,
+            USER_MMAP_START,
+            USER_MMAP_END,
+        ) {
+            Some(target) => target,
+            None => return -crate::errno::ENOMEM,
+        }
+    };
+
+    if !map_anonymous_range(target, new_span / PAGE_SIZE) {
+        return -crate::errno::ENOMEM;
+    }
+
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            old_address as *const u8,
+            target as *mut u8,
+            (old_end - old_address).min(new_span) as usize,
+        );
+    }
+
+    unmap_user_range(old_address, old_end);
+    target as i32
+}
+
+
+const CLOCK_REALTIME: u32 = 0;
+const CLOCK_MONOTONIC: u32 = 1;
+const CLOCK_PROCESS_CPUTIME_ID: u32 = 2;
+const CLOCK_THREAD_CPUTIME_ID: u32 = 3;
+const CLOCK_MONOTONIC_RAW: u32 = 4;
+const CLOCK_BOOTTIME: u32 = 7;
+
+const TIMER_ABSTIME: u32 = 1;
+
+fn put_u64(pointer: u32, value: u64) -> bool {
+    usercopy::write_u32(pointer, value as u32)
+        && usercopy::write_u32(pointer.wrapping_add(4), (value >> 32) as u32)
+}
+
+fn read_u64(pointer: u32) -> Option<u64> {
+    let low = usercopy::read_u32(pointer)?;
+    let high = usercopy::read_u32(pointer.wrapping_add(4))?;
+    Some(((high as u64) << 32) | low as u64)
+}
+
+/// Текущее время указанных часов в секундах и наносекундах.
+fn clock_now(clock: u32) -> Option<(u64, u32)> {
+    match clock {
+        CLOCK_REALTIME => Some((crate::rtc::unix_now() as u64, 0)),
+        CLOCK_MONOTONIC | CLOCK_MONOTONIC_RAW | CLOCK_BOOTTIME => {
+            let frequency = crate::timer::frequency();
+            let ticks = crate::timer::ticks();
+            let seconds = ticks / frequency;
+            let nanos = (ticks % frequency).saturating_mul(1_000_000_000) / frequency;
+            Some((seconds, nanos as u32))
+        }
+        CLOCK_PROCESS_CPUTIME_ID | CLOCK_THREAD_CPUTIME_ID => {
+            let frequency = crate::timer::frequency();
+            let ticks = crate::process::current_cpu_ticks();
+            Some((ticks / frequency, ((ticks % frequency) * 1_000_000_000 / frequency) as u32))
+        }
+        _ => None,
+    }
+}
+
+/// `clock_gettime64` (номер 403): 64-битные `tv_sec` и `tv_nsec`.
+pub fn clock_gettime64(clock: u32, pointer: u32) -> i32 {
+    if pointer == 0 || !usercopy::access(pointer, 16, true) {
+        return -crate::errno::EFAULT;
+    }
+
+    let Some((seconds, nanos)) = clock_now(clock) else {
+        return -crate::errno::EINVAL;
+    };
+
+    if put_u64(pointer, seconds) && put_u64(pointer.wrapping_add(8), nanos as u64) {
+        0
+    } else {
+        -crate::errno::EFAULT
+    }
+}
+
+/// `clock_gettime` (номер 265): 32-битный `struct timespec`.
+pub fn clock_gettime(clock: u32, pointer: u32) -> i32 {
+    if pointer == 0 || !usercopy::access(pointer, 8, true) {
+        return -crate::errno::EFAULT;
+    }
+
+    let Some((seconds, nanos)) = clock_now(clock) else {
+        return -crate::errno::EINVAL;
+    };
+
+    if usercopy::write_u32(pointer, seconds as u32)
+        && usercopy::write_u32(pointer.wrapping_add(4), nanos)
+    {
+        0
+    } else {
+        -crate::errno::EFAULT
+    }
+}
+
+fn clock_resolution(clock: u32) -> Option<(u64, u32)> {
+    match clock {
+        CLOCK_REALTIME | CLOCK_MONOTONIC | CLOCK_MONOTONIC_RAW | CLOCK_BOOTTIME => {
+            Some((0, 1_000_000))
+        }
+        CLOCK_PROCESS_CPUTIME_ID | CLOCK_THREAD_CPUTIME_ID => Some((0, 1_000_000)),
+        _ => None,
+    }
+}
+
+/// `clock_getres_time64` (номер 406).
+pub fn clock_getres64(clock: u32, pointer: u32) -> i32 {
+    let Some((seconds, nanos)) = clock_resolution(clock) else {
+        return -crate::errno::EINVAL;
+    };
+
+    if pointer == 0 {
+        return 0;
+    }
+
+    if !usercopy::access(pointer, 16, true) {
+        return -crate::errno::EFAULT;
+    }
+
+    if put_u64(pointer, seconds) && put_u64(pointer.wrapping_add(8), nanos as u64) {
+        0
+    } else {
+        -crate::errno::EFAULT
+    }
+}
+
+/// `clock_getres` (номер 266).
+pub fn clock_getres(clock: u32, pointer: u32) -> i32 {
+    let Some((seconds, nanos)) = clock_resolution(clock) else {
+        return -crate::errno::EINVAL;
+    };
+
+    if pointer == 0 {
+        return 0;
+    }
+
+    if !usercopy::access(pointer, 8, true) {
+        return -crate::errno::EFAULT;
+    }
+
+    if usercopy::write_u32(pointer, seconds as u32)
+        && usercopy::write_u32(pointer.wrapping_add(4), nanos)
+    {
+        0
+    } else {
+        -crate::errno::EFAULT
+    }
+}
+
+fn sleep_until(
+    deadline: u64,
+    clock: u32,
+    flags: u32,
+    rem: u32,
+    rem64: bool,
+) -> i32 {
+    loop {
+        crate::signals::check_alarm();
+
+        if crate::signals::has_deliverable_signal() {
+            if rem != 0 && flags & TIMER_ABSTIME == 0 {
+                let remaining = crate::timer::remaining_tenth_millis(deadline);
+                let nanos = remaining.saturating_mul(100_000);
+                let seconds = nanos / 1_000_000_000;
+                let nanos = (nanos % 1_000_000_000) as u32;
+
+                if rem64 {
+                    let _ = put_u64(rem, seconds);
+                    let _ = put_u64(rem.wrapping_add(8), nanos as u64);
+                } else {
+                    let _ = usercopy::write_u32(rem, seconds as u32);
+                    let _ = usercopy::write_u32(rem.wrapping_add(4), nanos);
+                }
+            }
+
+            return -crate::errno::EINTR;
+        }
+
+        if crate::timer::expired(deadline) {
+            return 0;
+        }
+
+        let _ = clock;
+        crate::process::yield_now();
+    }
+}
+
+fn clock_nanosleep_common(
+    clock: u32,
+    flags: u32,
+    request: u32,
+    remaining: u32,
+    time64: bool,
+) -> i32 {
+    if clock == CLOCK_PROCESS_CPUTIME_ID || clock == CLOCK_THREAD_CPUTIME_ID {
+        return -crate::errno::EINVAL;
+    }
+
+    if clock != CLOCK_REALTIME
+        && clock != CLOCK_MONOTONIC
+        && clock != CLOCK_MONOTONIC_RAW
+        && clock != CLOCK_BOOTTIME
+    {
+        return -crate::errno::EINVAL;
+    }
+
+    if request == 0 {
+        return -crate::errno::EFAULT;
+    }
+
+    if flags & !TIMER_ABSTIME != 0 {
+        return -crate::errno::EINVAL;
+    }
+
+    let size = if time64 { 16 } else { 8 };
+
+    if !usercopy::access(request, size, false) {
+        return -crate::errno::EFAULT;
+    }
+
+    let (mut seconds, nanos) = if time64 {
+        match (read_u64(request), read_u64(request.wrapping_add(8))) {
+            (Some(seconds), Some(nanos)) => (seconds, nanos),
+            _ => return -crate::errno::EFAULT,
+        }
+    } else {
+        match (
+            usercopy::read_u32(request),
+            usercopy::read_u32(request.wrapping_add(4)),
+        ) {
+            (Some(seconds), Some(nanos)) => (seconds as u64, nanos as u64),
+            _ => return -crate::errno::EFAULT,
+        }
+    };
+
+    if nanos >= 1_000_000_000 {
+        return -crate::errno::EINVAL;
+    }
+
+    if flags & TIMER_ABSTIME != 0 {
+        let Some((now_seconds, now_nanos)) = clock_now(clock) else {
+            return -crate::errno::EINVAL;
+        };
+
+        if seconds < now_seconds
+            || (seconds == now_seconds && nanos <= now_nanos as u64)
+        {
+            return 0;
+        }
+
+        let mut delta_seconds = seconds - now_seconds;
+        let mut delta_nanos = nanos as i64 - now_nanos as i64;
+
+        if delta_nanos < 0 {
+            delta_nanos += 1_000_000_000;
+            if delta_seconds == 0 {
+                return 0;
+            }
+            delta_seconds -= 1;
+        }
+
+        let deadline =
+            crate::timer::deadline_nanos(delta_seconds, delta_nanos as u32);
+        return sleep_until(deadline, clock, flags, remaining, time64);
+    }
+
+    if seconds == 0 && nanos == 0 {
+        return 0;
+    }
+
+    let deadline = crate::timer::deadline_nanos(seconds, nanos as u32);
+    sleep_until(deadline, clock, flags, remaining, time64)
+}
+
+/// `clock_nanosleep_time64` (номер 407).
+pub fn clock_nanosleep64(
+    clock: u32,
+    flags: u32,
+    request: u32,
+    remaining: u32,
+) -> i32 {
+    clock_nanosleep_common(clock, flags, request, remaining, true)
+}
+
+/// `clock_nanosleep` (номер 267).
+pub fn clock_nanosleep(
+    clock: u32,
+    flags: u32,
+    request: u32,
+    remaining: u32,
+) -> i32 {
+    clock_nanosleep_common(clock, flags, request, remaining, false)
+}
+
+/// `getrandom(buf, len, flags)` (номер 355).
+///
+/// Источник энтропии пока не собирает аппаратный шум; для инициализации
+/// libc достаточно быстрого xorshift от TSC. Флаг GRND_NONBLOCK не меняет
+/// поведение, потому что вызов никогда не блокируется.
+pub fn getrandom_user(pointer: u32, length: u32, _flags: u32) -> i32 {
+    let length = length.min(1024 * 1024) as usize;
+
+    if length == 0 {
+        return 0;
+    }
+
+    if pointer == 0 || !usercopy::access(pointer, length, true) {
+        return -crate::errno::EFAULT;
+    }
+
+    let mut state = crate::timer::ticks()
+        ^ ((crate::process::current_pid() as u64) << 32)
+        ^ 0x9e37_79b9_7f4a_7c15;
+    let output = unsafe { core::slice::from_raw_parts_mut(pointer as *mut u8, length) };
+
+    for byte in output {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        *byte = (state >> 24) as u8;
+    }
+
+    length as i32
+}
+
+/// `prlimit64(pid, resource, new_limit, old_limit)` (номер 340).
+///
+/// Ограничения описывают текущий профиль ядра. Установка новых значений
+/// не поддерживается: POSIX-программы на старте только читают их.
+pub fn prlimit64(
+    pid: u32,
+    resource: u32,
+    new_limit: u32,
+    old_limit: u32,
+) -> i32 {
+    if pid != 0 && pid != crate::process::current_pid() {
+        return -crate::errno::EPERM;
+    }
+
+    if new_limit != 0 {
+        return -crate::errno::EPERM;
+    }
+
+    let (current, maximum) = match resource {
+        7 => (16u64, 16u64),                 // RLIMIT_NOFILE
+        3 => (PROGRAM_STACK_SIZE as u64, PROGRAM_STACK_SIZE as u64),
+        6 => (crate::process::MAX_PROCESSES as u64, crate::process::MAX_PROCESSES as u64),
+        0 => (u64::MAX, u64::MAX),
+        1 => (crate::sysfile::FILE_BUFFER_SIZE as u64, crate::sysfile::FILE_BUFFER_SIZE as u64),
+        2 | 9 => (0x4000_0000u64, 0x4000_0000u64),
+        _ => (u64::MAX, u64::MAX),
+    };
+
+    if old_limit == 0 {
+        return 0;
+    }
+
+    if !usercopy::access(old_limit, 16, true) {
+        return -crate::errno::EFAULT;
+    }
+
+    if put_u64(old_limit, current) && put_u64(old_limit.wrapping_add(8), maximum) {
+        0
+    } else {
+        -crate::errno::EFAULT
+    }
+}
+
+/// `ugetrlimit` (номер 191): две 32-битные границы.
+pub fn ugetrlimit(resource: u32, pointer: u32) -> i32 {
+    if pointer == 0 || !usercopy::access(pointer, 8, true) {
+        return -crate::errno::EFAULT;
+    }
+
+    let limit = match resource {
+        7 => 16u32,
+        3 => PROGRAM_STACK_SIZE as u32,
+        6 => crate::process::MAX_PROCESSES as u32,
+        1 => crate::sysfile::FILE_BUFFER_SIZE as u32,
+        2 | 9 => 0x4000_0000,
+        _ => u32::MAX,
+    };
+
+    if usercopy::write_u32(pointer, limit)
+        && usercopy::write_u32(pointer.wrapping_add(4), limit)
+    {
+        0
+    } else {
+        -crate::errno::EFAULT
+    }
 }
 
 /// Реализация Linux-вызова `brk` (номер 45) для запущенной программы.

@@ -136,7 +136,7 @@ pub unsafe fn init(fb_address: u64, fb_size: u64) {
 ///
 /// Для каждого такого диапазона в адресном пространстве создаётся своя
 /// таблица страниц.
-const ADDRESS_SPACE_TABLES: usize = 16;
+const ADDRESS_SPACE_TABLES: usize = 64;
 
 /// Сколько адресных пространств можно держать одновременно.
 ///
@@ -506,6 +506,102 @@ pub fn map_program_page(virt: u32, phys: u32) -> bool {
 
     flush_tlb_page(virt);
     true
+}
+
+
+/// Снимает отображение одной 4 KiB user-страницы и возвращает её кадр.
+///
+/// Используется `munmap`/`mremap`: ядро должно не только убрать запись
+/// из таблицы, но и вернуть физический кадр в общий пул.
+pub fn unmap_program_page(virt: u32) -> Option<u32> {
+    let dir_index = (virt >> 22) as usize;
+
+    if dir_index == 0 {
+        return None;
+    }
+
+    unsafe {
+        if ACTIVE_SPACE == NO_SPACE {
+            return None;
+        }
+
+        let space = core::ptr::addr_of_mut!(ADDRESS_SPACES[ACTIVE_SPACE]);
+        let directory = core::ptr::addr_of_mut!((*space).directory) as *mut u32;
+        let pde = directory.add(dir_index).read_volatile();
+
+        if pde & PAGE_PRESENT_WRITABLE != PAGE_PRESENT_WRITABLE
+            || pde & PAGE_USER == 0
+            || pde & PAGE_SIZE_FLAG != 0
+        {
+            return None;
+        }
+
+        let table = (pde & !(PAGE_SIZE - 1)) as *mut u32;
+        let pte_index = ((virt >> 12) & 0x3FF) as usize;
+        let pte = table.add(pte_index).read_volatile();
+
+        if pte & PAGE_PRESENT_WRITABLE != PAGE_PRESENT_WRITABLE
+            || pte & PAGE_USER == 0
+        {
+            return None;
+        }
+
+        table.add(pte_index).write_volatile(0);
+        flush_tlb_page(virt);
+        Some(pte & !(PAGE_SIZE - 1))
+    }
+}
+
+/// Отображена ли конкретная user-страница (4 KiB).
+pub fn user_page_mapped(virt: u32) -> bool {
+    user_page_ok(virt, false)
+}
+
+/// Ищет непрерывный диапазон свободных user-страниц.
+///
+/// Сканирование идёт по таблицам текущего адресного пространства, поэтому
+/// уже занятые ELF-сегменты, куча, стек и прежние `mmap` автоматически
+/// пропускаются. Диапазон [`start`, `limit`) задаётся вызывающим кодом.
+pub fn find_free_user_range(
+    page_count: u32,
+    start: u32,
+    limit: u32,
+) -> Option<u32> {
+    if page_count == 0 {
+        return None;
+    }
+
+    let start = start & !(PAGE_SIZE - 1);
+    let limit = limit & !(PAGE_SIZE - 1);
+    let bytes = (page_count as u64) * PAGE_SIZE as u64;
+
+    if start >= limit || start as u64 + bytes > limit as u64 {
+        return None;
+    }
+
+    let mut candidate = start;
+
+    while (candidate as u64) + bytes <= limit as u64 {
+        let mut page = candidate;
+        let mut free = true;
+
+        for _ in 0..page_count {
+            if user_page_mapped(page) {
+                free = false;
+                break;
+            }
+
+            page = page.wrapping_add(PAGE_SIZE);
+        }
+
+        if free {
+            return Some(candidate);
+        }
+
+        candidate = candidate.wrapping_add(PAGE_SIZE);
+    }
+
+    None
 }
 
 /// Проверяет, что диапазон памяти принадлежит user mode.
