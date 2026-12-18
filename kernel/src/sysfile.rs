@@ -16,6 +16,7 @@ use crate::arena;
 use crate::disk::FsKind;
 use crate::errno;
 use crate::fs::{self, FileLocation};
+use crate::procfs;
 use crate::shell;
 use crate::usercopy;
 
@@ -131,6 +132,8 @@ struct File {
     sync: u32,
     console: bool,
     dirty: bool,
+    /// Виртуальный файл `/proc`, содержимое синтезируется procfs.
+    proc: bool,
     /// Открыт ли каталог (тогда `read` не используется, работает `getdents64`).
     directory: bool,
     /// Индекс канала или -1 для обычного файла.
@@ -157,6 +160,7 @@ const EMPTY_FILE: File = File {
     sync: 0,
     console: false,
     dirty: false,
+    proc: false,
     directory: false,
     pipe: -1,
     kind: FsKind::Other,
@@ -918,7 +922,57 @@ pub fn openat(dirfd: u32, path_pointer: u32, flags: u32, mode: u32) -> i32 {
     open_from_location(location, flags, mode)
 }
 
+fn open_proc(path: &[u8], flags: u32) -> i32 {
+    let metadata = match procfs::metadata(path, true) {
+        Ok(metadata) => metadata,
+        Err(error) => return error,
+    };
+    let access = flags & 0o3;
+    let directory = metadata.is_directory();
+    let write_request = flags
+        & (O_CREAT | O_TRUNC | O_APPEND | O_WRONLY | O_RDWR)
+        != 0;
+
+    if write_request {
+        return if directory { -errno::EISDIR } else { -errno::EACCES };
+    }
+    if access != O_RDONLY {
+        return if directory { -errno::EISDIR } else { -errno::EACCES };
+    }
+
+    let Some(fd) = allocate_fd() else {
+        return -errno::EMFILE;
+    };
+    let Some(index) = allocate_file() else {
+        return -errno::EMFILE;
+    };
+    let file = slot(index);
+    *file = EMPTY_FILE;
+    file.used = true;
+    file.refs = 1;
+    file.readable = true;
+    file.writable = false;
+    file.directory = directory;
+    file.proc = true;
+    file.kind = FsKind::Other;
+    let path_len = path.len().min(PATH_MAX);
+    file.path[..path_len].copy_from_slice(&path[..path_len]);
+    file.path_len = path_len;
+    file.length = metadata.size;
+
+    set_fd(fd, index as i16);
+    set_fd_flags(
+        fd,
+        if flags & O_CLOEXEC != 0 { FD_CLOEXEC } else { 0 },
+    );
+    fd as i32
+}
+
 fn open_from_location(mut location: FileLocation, flags: u32, mode: u32) -> i32 {
+    if procfs::is_proc_path(location.path()) {
+        return open_proc(location.path(), flags);
+    }
+
     let credentials = current_credentials();
     let create = flags & O_CREAT != 0;
     let exclusive = flags & O_EXCL != 0;
@@ -1073,6 +1127,7 @@ fn open_from_location(mut location: FileLocation, flags: u32, mode: u32) -> i32 
     file.sync = if directory { 0 } else { flags & (O_SYNC | O_DSYNC) };
     file.console = false;
     file.dirty = false;
+    file.proc = false;
     file.directory = directory;
     file.pipe = -1;
     file.kind = location.kind;
@@ -1792,6 +1847,16 @@ pub fn read(fd: u32, pointer: u32, count: u32) -> i32 {
         core::slice::from_raw_parts_mut(pointer as *mut u8, count)
     };
 
+    if file.proc {
+        return match procfs::read(&file.path[..file.path_len], file.offset, output) {
+            Ok(read) => {
+                file.offset += read as u64;
+                read as i32
+            }
+            Err(error) => error,
+        };
+    }
+
     let available = file.length.saturating_sub(file.offset);
 
     if available == 0 {
@@ -2368,8 +2433,19 @@ fn resolve_at_path(dirfd: i32, path: &[u8]) -> Result<FileLocation, i32> {
 
     if path[0] == b'/' || dirfd == AT_FDCWD {
         let mut resolved_path = [0u8; PATH_MAX];
-        return shell::parse_file_location(path, &mut resolved_path)
-            .map_err(path_parse_error);
+        let location = shell::parse_file_location(path, &mut resolved_path)
+            .map_err(path_parse_error)?;
+        if procfs::is_proc_path(location.path()) {
+            return FileLocation::new(
+                FsKind::Other,
+                0,
+                0,
+                0,
+                location.path(),
+            )
+            .ok_or(errno::ENAMETOOLONG);
+        }
+        return Ok(location);
     }
 
     let base = fd_directory_location(dirfd as u32)?;
@@ -2400,6 +2476,17 @@ fn resolve_at_path(dirfd: i32, path: &[u8]) -> Result<FileLocation, i32> {
     let normalized_len =
         shell::normalize_absolute(&combined[..combined_len], &mut normalized)
             .ok_or(errno::ENAMETOOLONG)?;
+
+    if procfs::is_proc_path(&normalized[..normalized_len]) {
+        return FileLocation::new(
+            FsKind::Other,
+            0,
+            0,
+            0,
+            &normalized[..normalized_len],
+        )
+        .ok_or(errno::ENAMETOOLONG);
+    }
 
     base.with_path(&normalized[..normalized_len])
         .ok_or(errno::ENAMETOOLONG)
@@ -2435,6 +2522,13 @@ fn stat_from_location(
     follow_final: bool,
     legacy: bool,
 ) -> i32 {
+    if procfs::is_proc_path(location.path()) {
+        return match procfs::metadata(location.path(), follow_final) {
+            Ok(metadata) => copy_stat(buffer_pointer, &metadata, legacy),
+            Err(error) => error,
+        };
+    }
+
     let credentials = current_credentials();
     let location = match resolve_location(
             location,
@@ -2573,6 +2667,10 @@ fn resolved_metadata(
     location: FileLocation,
     follow_final: bool,
 ) -> Result<fs::Metadata, i32> {
+    if procfs::is_proc_path(location.path()) {
+        return procfs::metadata(location.path(), follow_final);
+    }
+
     let credentials = current_credentials();
     let location = resolve_location(
            location,
@@ -2716,6 +2814,10 @@ fn fd_metadata(fd: u32) -> Result<fs::Metadata, i32> {
         return Err(-errno::EBADF);
     }
 
+    if file.proc {
+        return procfs::metadata(&file.path[..file.path_len], true);
+    }
+
     if file.pipe >= 0 {
         return Ok(fs::Metadata {
             ino: 0x1000_0000 + file.pipe as u64,
@@ -2798,8 +2900,13 @@ fn getdents_common(fd: u32, pointer: u32, count: u32, legacy: bool) -> i32 {
         return if count == 0 { -errno::EINVAL } else { -errno::EFAULT };
     }
 
-    let Some(location) = file.location() else {
-        return -errno::EIO;
+    let location = if file.proc {
+        None
+    } else {
+        match file.location() {
+            Some(location) => Some(location),
+            None => return -errno::EIO,
+        }
     };
 
     let output = unsafe {
@@ -2808,14 +2915,24 @@ fn getdents_common(fd: u32, pointer: u32, count: u32, legacy: bool) -> i32 {
     let mut written = 0usize;
 
     loop {
-        let entry = match fs::read_directory_entry(&location, file.offset as usize) {
-            Ok(Some(entry)) => entry,
-            Ok(None) => break,
-            Err(error) => {
-                if written > 0 {
-                    break;
+        let entry = if file.proc {
+            match procfs::dirent(&file.path[..file.path_len], file.offset as usize) {
+                Some(entry) => entry,
+                None => break,
+            }
+        } else {
+            match fs::read_directory_entry(
+                location.as_ref().unwrap(),
+                file.offset as usize,
+            ) {
+                Ok(Some(entry)) => entry,
+                Ok(None) => break,
+                Err(error) => {
+                    if written > 0 {
+                        break;
+                    }
+                    return transfer_errno(error);
                 }
-                return transfer_errno(error);
             }
         };
 
@@ -3387,6 +3504,27 @@ pub fn fchdir(fd: u32) -> i32 {
         Ok(location) => location,
         Err(error) => return -error,
     };
+
+    if procfs::is_proc_path(location.path()) {
+        return match procfs::metadata(location.path(), true) {
+            Ok(metadata) if metadata.is_directory() => {
+                #[cfg(target_arch = "x86")]
+                {
+                    if crate::process::set_current_cwd(location.path()) {
+                        0
+                    } else {
+                        -errno::ENAMETOOLONG
+                    }
+                }
+                #[cfg(not(target_arch = "x86"))]
+                {
+                    -errno::ENOSYS
+                }
+            }
+            Ok(_) => -errno::ENOTDIR,
+            Err(error) => error,
+        };
+    }
 
     let credentials = current_credentials();
 
@@ -4000,6 +4138,18 @@ fn access_from_location(
     } else {
         (credentials.uid, credentials.gid)
     };
+    if procfs::is_proc_path(location.path()) {
+        return match procfs::metadata(location.path(), follow_final) {
+            Ok(metadata) => access_from_metadata(
+                &metadata,
+                uid,
+                gid,
+                credentials.group_list(),
+                mode,
+            ),
+            Err(error) => error,
+        };
+    }
     let location = match resolve_location(
             location,
             follow_final,
@@ -4376,6 +4526,19 @@ fn readlink_from_location(
     buffer_pointer: u32,
     size: u32,
 ) -> i32 {
+    if procfs::is_proc_path(location.path()) {
+        let mut target = [0u8; PATH_MAX];
+        let length = match procfs::readlink(location.path(), &mut target) {
+            Ok(length) => length,
+            Err(error) => return error,
+        };
+        let count = core::cmp::min(length, size as usize);
+        if count > 0 && !usercopy::copy_to_user(buffer_pointer, &target[..count]) {
+            return -errno::EFAULT;
+        }
+        return count as i32;
+    }
+
     let credentials = current_credentials();
     let location = match resolve_location(
             location,
@@ -4407,4 +4570,255 @@ fn readlink_from_location(
     }
 
     count as i32
+}
+
+
+/// Статистика файловой системы для `statfs`/`fstatfs` и 64-битных вариантов.
+struct FsStats {
+    f_type: u32,
+    f_bsize: u32,
+    f_blocks: u64,
+    f_bfree: u64,
+    f_bavail: u64,
+    f_files: u64,
+    f_ffree: u64,
+    f_fsid: [u32; 2],
+    f_namelen: u32,
+    f_frsize: u32,
+    f_flags: u32,
+}
+
+fn proc_stats() -> FsStats {
+    FsStats {
+        f_type: 0x9fa0,
+        f_bsize: 4096,
+        f_blocks: 0,
+        f_bfree: 0,
+        f_bavail: 0,
+        f_files: 0,
+        f_ffree: 0,
+        f_fsid: [0, 0],
+        f_namelen: 255,
+        f_frsize: 4096,
+        f_flags: 0,
+    }
+}
+
+fn ext4_stats(location: &FileLocation) -> Result<FsStats, i32> {
+    let device = crate::fs::ext4::AtaDevice::new(location.device);
+    let filesystem = crate::fs::ext4::Ext4::mount(
+        &device,
+        location.start_lba,
+        location.sectors,
+    )
+    .map_err(|_| -errno::EIO)?;
+    let block_size = filesystem.block_size();
+    let uuid = filesystem.uuid();
+    Ok(FsStats {
+        f_type: 0xef53,
+        f_bsize: block_size,
+        f_blocks: filesystem.blocks_count(),
+        f_bfree: filesystem.free_blocks_count(),
+        f_bavail: filesystem.free_blocks_count(),
+        f_files: filesystem.inodes_count() as u64,
+        f_ffree: filesystem.free_inodes_count() as u64,
+        f_fsid: [
+            u32::from_le_bytes([uuid[0], uuid[1], uuid[2], uuid[3]]),
+            u32::from_le_bytes([uuid[4], uuid[5], uuid[6], uuid[7]]),
+        ],
+        f_namelen: 255,
+        f_frsize: block_size,
+        f_flags: 0,
+    })
+}
+
+fn stats_for_location(location: &FileLocation) -> Result<FsStats, i32> {
+    if procfs::is_proc_path(location.path()) {
+        return Ok(proc_stats());
+    }
+    match location.kind {
+        FsKind::Ext4 => ext4_stats(location),
+        FsKind::Exfat => Ok(FsStats {
+            f_type: 0x2011_bab0,
+            f_bsize: 512,
+            f_blocks: 0,
+            f_bfree: 0,
+            f_bavail: 0,
+            f_files: 0,
+            f_ffree: 0,
+            f_fsid: [0, 0],
+            f_namelen: 255,
+            f_frsize: 512,
+            f_flags: 0,
+        }),
+        FsKind::Other => Err(-errno::ENOENT),
+    }
+}
+
+fn resolve_statfs_path(path_pointer: u32) -> Result<FileLocation, i32> {
+    let location = resolve_user_path(path_pointer)?;
+    if procfs::is_proc_path(location.path()) {
+        procfs::metadata(location.path(), true)?;
+        return Ok(location);
+    }
+    let credentials = current_credentials();
+    resolve_location(
+        location,
+        true,
+        credentials.fsuid,
+        credentials.fsgid,
+        credentials.group_list(),
+    )
+}
+
+fn write_statfs(buffer_pointer: u32, stats: &FsStats, wide: bool) -> i32 {
+    if buffer_pointer == 0 {
+        return -errno::EFAULT;
+    }
+    if wide {
+        let mut output = [0u8; 84];
+        put_u32(&mut output, 0, stats.f_type);
+        put_u32(&mut output, 4, stats.f_bsize);
+        put_u64(&mut output, 8, stats.f_blocks);
+        put_u64(&mut output, 16, stats.f_bfree);
+        put_u64(&mut output, 24, stats.f_bavail);
+        put_u64(&mut output, 32, stats.f_files);
+        put_u64(&mut output, 40, stats.f_ffree);
+        put_u32(&mut output, 48, stats.f_fsid[0]);
+        put_u32(&mut output, 52, stats.f_fsid[1]);
+        put_u32(&mut output, 56, stats.f_namelen);
+        put_u32(&mut output, 60, stats.f_frsize);
+        put_u32(&mut output, 64, stats.f_flags);
+        if usercopy::copy_to_user(buffer_pointer, &output) {
+            0
+        } else {
+            -errno::EFAULT
+        }
+    } else {
+        let mut output = [0u8; 64];
+        let clamp = |value: u64| value.min(u32::MAX as u64) as u32;
+        put_u32(&mut output, 0, stats.f_type);
+        put_u32(&mut output, 4, stats.f_bsize);
+        put_u32(&mut output, 8, clamp(stats.f_blocks));
+        put_u32(&mut output, 12, clamp(stats.f_bfree));
+        put_u32(&mut output, 16, clamp(stats.f_bavail));
+        put_u32(&mut output, 20, clamp(stats.f_files));
+        put_u32(&mut output, 24, clamp(stats.f_ffree));
+        put_u32(&mut output, 28, stats.f_fsid[0]);
+        put_u32(&mut output, 32, stats.f_fsid[1]);
+        put_u32(&mut output, 36, stats.f_namelen);
+        put_u32(&mut output, 40, stats.f_frsize);
+        put_u32(&mut output, 44, stats.f_flags);
+        if usercopy::copy_to_user(buffer_pointer, &output) {
+            0
+        } else {
+            -errno::EFAULT
+        }
+    }
+}
+
+/// `statfs(path, buf)` (номер Linux i386 99).
+pub fn statfs(path_pointer: u32, buffer_pointer: u32) -> i32 {
+    let location = match resolve_statfs_path(path_pointer) {
+        Ok(location) => location,
+        Err(error) => return error,
+    };
+    match stats_for_location(&location) {
+        Ok(stats) => write_statfs(buffer_pointer, &stats, false),
+        Err(error) => error,
+    }
+}
+
+/// `fstatfs(fd, buf)` (номер Linux i386 100).
+pub fn fstatfs(fd: u32, buffer_pointer: u32) -> i32 {
+    let Some(description) = fd_description(fd) else {
+        return -errno::EBADF;
+    };
+    if is_console_description(description) || description < 0 {
+        return write_statfs(buffer_pointer, &proc_stats(), false);
+    }
+    let file = slot(description as usize);
+    if !file.used {
+        return -errno::EBADF;
+    }
+    if file.proc {
+        return write_statfs(buffer_pointer, &proc_stats(), false);
+    }
+    if file.pipe >= 0 {
+        return write_statfs(buffer_pointer, &proc_stats(), false);
+    }
+    let Some(location) = file.location() else {
+        return -errno::EIO;
+    };
+    match stats_for_location(&location) {
+        Ok(stats) => write_statfs(buffer_pointer, &stats, false),
+        Err(error) => error,
+    }
+}
+
+/// `statfs64(path, size, buf)` (номер Linux i386 268).
+pub fn statfs64(path_pointer: u32, size: u32, buffer_pointer: u32) -> i32 {
+    if size != 84 {
+        return -errno::EINVAL;
+    }
+    let location = match resolve_statfs_path(path_pointer) {
+        Ok(location) => location,
+        Err(error) => return error,
+    };
+    match stats_for_location(&location) {
+        Ok(stats) => write_statfs(buffer_pointer, &stats, true),
+        Err(error) => error,
+    }
+}
+
+/// `fstatfs64(fd, size, buf)` (номер Linux i386 269).
+pub fn fstatfs64(fd: u32, size: u32, buffer_pointer: u32) -> i32 {
+    if size != 84 {
+        return -errno::EINVAL;
+    }
+    let Some(description) = fd_description(fd) else {
+        return -errno::EBADF;
+    };
+    if is_console_description(description) || description < 0 {
+        return write_statfs(buffer_pointer, &proc_stats(), true);
+    }
+    let file = slot(description as usize);
+    if !file.used {
+        return -errno::EBADF;
+    }
+    if file.proc {
+        return write_statfs(buffer_pointer, &proc_stats(), true);
+    }
+    if file.pipe >= 0 {
+        return write_statfs(buffer_pointer, &proc_stats(), true);
+    }
+    let Some(location) = file.location() else {
+        return -errno::EIO;
+    };
+    match stats_for_location(&location) {
+        Ok(stats) => write_statfs(buffer_pointer, &stats, true),
+        Err(error) => error,
+    }
+}
+
+/// `sysinfo(struct sysinfo *)` (номер Linux i386 116).
+pub fn sysinfo(pointer: u32) -> i32 {
+    if pointer == 0 {
+        return -errno::EFAULT;
+    }
+    let mut output = [0u8; 312];
+    let total_bytes = crate::sysinfo::ram_kb().saturating_mul(1024);
+    let used_bytes = crate::sysinfo::used_kb().saturating_mul(1024);
+    let free_bytes = total_bytes.saturating_sub(used_bytes);
+    put_u32(&mut output, 0, crate::timer::uptime_seconds().min(u32::MAX as u64) as u32);
+    put_u32(&mut output, 16, total_bytes.min(u32::MAX as u64) as u32);
+    put_u32(&mut output, 20, free_bytes.min(u32::MAX as u64) as u32);
+    let procs = crate::process::active_count().min(u16::MAX as u32) as u16;
+    output[40..42].copy_from_slice(&procs.to_le_bytes());
+    put_u32(&mut output, 52, 1);
+    if usercopy::copy_to_user(pointer, &output) {
+        0
+    } else {
+        -errno::EFAULT
+    }
 }

@@ -910,6 +910,39 @@ capabilities/ACL, а управляющий терминал пока один �
   псевдослучайными байтами, `statx` дополнен разбором устройства
   (`stx_rdev_major`/`stx_rdev_minor`).
 
+### Виртуальный `/proc`, `statfs`/`sysinfo` и toybox
+
+- добавлены вызовы `sysinfo` (116), `statfs`/`fstatfs` (99/100) и
+  `statfs64`/`fstatfs64` (268/269); `statfs` ext4 берёт тип, размер
+  блока, число блоков/inode и свободные счётчики из суперблока, а
+  `/proc` отдаёт синтетический тип `0x9fa0`; раскладка 84-байтной
+  структуры совпадает с i386 musl (`f_blocks`/`f_bfree`/`f_bavail`/
+  `f_files`/`f_ffree` — 64-битные);
+- `sysinfo` сообщает uptime, объём RAM и оценку свободной памяти в
+  байтах (`mem_unit=1`), число активных процессов и нулевые нагрузки/
+  swap/highmem; `free` и `ps` toybox получают согласованные значения;
+- в ядре появилась минимальная виртуальная ФС `/proc` (`kernel/src/procfs.rs`):
+  каталоги `/proc/<pid>`, `/proc/self`, `/proc/<pid>/{fd,task}` и файлы
+  `stat`, `status`, `statm`, `cmdline`, `comm`, `exe`, `io`, а также
+  `/proc/{mounts,stat,uptime,meminfo,version,filesystems,self}`,
+  `/proc/sys/kernel/pid_max` и `/proc/tty/drivers`; пути `/proc`
+  перехватываются в VFS-слое через `FsKind::Other` и работают как при
+  абсолютном пути, так и относительно дескриптора каталога (`openat`,
+  `fstatat`, `readlinkat`, `getdents64`, `chdir`/`fchdir`);
+- у процесса появились поля `comm`, `cmdline`, `exe` и `start_time`;
+  они обновляются при `execve`/первичном запуске и наследуются при
+  `fork`; `/proc/<pid>/stat` отдаёт поля, ожидаемые toybox `ps`, включая
+  `utime`/`stime`/`cutime`/`cstime` и `starttime`, а `/proc/<pid>/exe`
+  читается как ELF-файл и отдаётся `readlink` как путь к программе;
+- `getcwd` (183) возвращает длину пути вместе с завершающим NUL, как
+  ожидает musl, а не адрес буфера;
+- `SA_SIGINFO` теперь принимается: обработчик получает на стеке
+  `(sig, siginfo_t *, ucontext_t *)`; для `SIGCHLD` заполняются
+  `si_pid`/`si_uid`/`si_status` и `si_code` (`CLD_EXITED`/`CLD_KILLED`),
+  этого достаточно для `timeout` toybox; для остальных сигналов
+  `si_code` пока равен 0. Кадр `sigreturn` расширен до 256 байт с
+  сохранением обоих соглашений `ESP` plibc/musl.
+
 ## Проверенные сценарии
 
 Тесты запускались в QEMU с ext4-образом, программа запускалась из
@@ -1233,6 +1266,16 @@ capabilities/ACL, а управляющий терминал пока один �
   с копией TLS и `errno`, 70 последовательных `fork`+`execve` без
   исчерпания GDT) — успешно; `e2fsck -fn` после прогонов не находит
   ошибок;
+- статический i386 toybox (44 апплета через один harness, вывод в файл
+  на ext4): `echo`, `cat`, `ls`, `stat`, `id`, `uname`, `free`, `df`,
+  `mount`, `ps`, `ps -ef`, `date`, `sleep`, `mkdir`, `touch`, `cp`, `mv`,
+  `ln -s`, `readlink`, `tar cf`/`tf`, `grep`, `sed`, `head`, `tail`,
+  `wc`, `find`, `sort`, `uniq`, `cut`, `dd`, `rm`, `rmdir`, `chmod`,
+  `od`, `env`, `printf`, `test`, `timeout 0.05 sleep 1` (штатный код
+  124), `kill -l`, `xxd`, `pwd` — успешно; `pgrep toybox` штатно
+  возвращает 1, так как единственный процесс toybox — сам `pgrep`;
+  `which toybox` возвращает 1, потому что в окружении оболочки нет
+  `PATH`; `e2fsck -fn` после прогона чист;
 ## Известные ограничения
 
 - планировщик кооперативный и без таймера: программа, которая не делает
@@ -1274,6 +1317,13 @@ capabilities/ACL, а управляющий терминал пока один �
   capabilities), `execve` применяет set-ID биты всегда (флагов
   `nosuid`, `no_new_privs` и ptrace пока нет); `fsuid`/`fsgid`
   автоматически следуют за effective uid/gid при их смене;
+- `/proc` — минимальная синтетическая прослойка: нет `/proc/<pid>/maps`,
+  `environ`, `cwd`, `root`, `mountinfo`, `/proc/net`, `/proc/sys` кроме
+  `pid_max`, cgroup/sysfs и реальных inode/прав; имена процессов
+  обрезаются до 15 байт, `cmdline` — до 256 байт, путь `exe` — до 256
+  байт; `/proc/mounts` содержит только корневой ext4 и `/proc`;
+  `sysinfo` не сообщает нагрузки/swap/highmem и оценивает занятую память
+  по Multiboot-модулям и видеопамяти; `statfs` для exFAT синтетический;
 - открытый файл помнит путь, а не inode: `fstat64` после `unlink`
   переразрешает путь и может вернуть `-ENOENT`; размер каталога в
   `stat64` отдаётся как 0;
@@ -1291,11 +1341,12 @@ capabilities/ACL, а управляющий терминал пока один �
 - сигналы доставляются кооперативно на границах системных вызовов, без
   аппаратного вытеснения; остановка/продолжение процессов и
   `WUNTRACED`/`WCONTINUED` реализованы, `rt_sigaction`/`rt_sigprocmask`/
-  `rt_sigpending`/`rt_sigsuspend`/`rt_sigreturn`/`sigaltstack` есть, но
-  нет `SA_SIGINFO`/`siginfo_t` (обработчик получает только номер
-  сигнала), `SA_ONSTACK` отклоняется и альтернативный стек доставкой не
-  используется, `SA_RESTART` не перезапускает прерванные вызовы;
-  управляющий терминал один
+  `rt_sigpending`/`rt_sigsuspend`/`rt_sigreturn`/`sigaltstack` есть,
+  `SA_SIGINFO` доставляет `siginfo_t` (для `SIGCHLD` заполняются
+  `si_pid`/`si_uid`/`si_status`/`si_code`, для остальных сигналов
+  `si_code` пока 0), но `SA_ONSTACK` по-прежнему отклоняется и
+  альтернативный стек доставкой не используется, `SA_RESTART` не
+  перезапускает прерванные вызовы; управляющий терминал один
   (системная консоль), нет pty, очередь вывода и приостановка `tcflow`
   отсутствуют, а оболочка ядра ещё не использует line discipline и не
   переключает foreground-группу для команд;
@@ -1339,9 +1390,10 @@ capabilities/ACL, а управляющий терминал пока один �
    операции ядра в отдельные утилиты.
 2. Добавить вытеснение по таймеру, настоящие состояния сна,
    интегрировать line discipline и foreground-группы в оболочку, а также
-   недостающие детали сигналов (`SA_RESTART`, `siginfo_t`/`SA_SIGINFO`,
-   реальный альтернативный стек) и перейти к сборке пользовательских
-   утилит на musl (сначала `/bin/sh`/toybox) вместо `plibc`.
+   недостающие детали сигналов (`SA_RESTART`, реальный альтернативный
+   стек, полноценные `si_code`/`siginfo_t`) и перейти к сборке
+   пользовательских утилит на musl (сначала `/bin/sh`/toybox) вместо
+   `plibc`.
 3. Дополнить VFS и права: снятие ограничения 512 КиБ для
    `truncate`/записываемых файлов и `statx` с `btime`/34-битными
    временами ext4.

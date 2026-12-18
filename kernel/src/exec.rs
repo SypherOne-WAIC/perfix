@@ -673,6 +673,7 @@ fn load_program(
     crate::process::set_stack(pid, kernel_stack);
     crate::process::set_entry(pid, image.entry, image.user_stack);
     crate::process::set_heap_state(pid, HEAP_VADDR, HEAP_VADDR + PAGE_SIZE);
+    crate::process::set_identity(pid, location.path(), argv);
     // Загрузка нового образа эквивалентна успешному execve: родитель
     // больше не может менять группу процессов этого ребёнка, а
     // перехваченные сигналы сбрасываются в обработку по умолчанию.
@@ -961,6 +962,20 @@ pub fn execve_user(path: &[u8], argv_pointer: u32, envp_pointer: u32) -> i32 {
         return -crate::errno::ENOENT;
     };
 
+    if crate::procfs::is_proc_path(location.path()) {
+        return match crate::procfs::metadata(location.path(), true) {
+            Ok(metadata) if metadata.is_directory() => {
+                if crate::process::set_current_cwd(location.path()) {
+                    0
+                } else {
+                    -crate::errno::ENAMETOOLONG
+                }
+            }
+            Ok(_) => -crate::errno::ENOTDIR,
+            Err(error) => error,
+        };
+    }
+
     let credentials = crate::process::current_credentials();
     let location = match fs::resolve_path(
         &location,
@@ -1115,6 +1130,7 @@ fn execve_resolved(
         metadata.gid,
     );
     crate::process::mark_current_executed();
+    crate::process::set_identity(pid, location.path(), &argv_slices[..argv_count]);
     crate::process::reset_current_user_gs();
     crate::signals::reset_current_on_exec();
 
@@ -1208,7 +1224,8 @@ pub fn chdir_user(path: &[u8]) -> i32 {
 
 /// Реализация `getcwd(buf, size)` (номер 183).
 ///
-/// Возвращает адрес буфера, как Linux i386, или отрицательный `errno`.
+/// Возвращает длину пути вместе с завершающим NUL (как Linux-вызов
+/// `getcwd` в musl) или отрицательный `errno`.
 pub fn getcwd_user(buffer: u32, size: u32) -> i32 {
     if size == 0 {
         return -crate::errno::EINVAL;
@@ -1233,7 +1250,7 @@ pub fn getcwd_user(buffer: u32, size: u32) -> i32 {
         return -crate::errno::EFAULT;
     }
 
-    buffer as i32
+    needed as i32
 }
 
 struct Header {

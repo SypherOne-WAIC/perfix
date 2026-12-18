@@ -58,10 +58,12 @@ pub const SIG_UNBLOCK: i32 = 1;
 pub const SIG_SETMASK: i32 = 2;
 
 const SIGFRAME_MAGIC: u32 = 0x5046_5347; // "PFSG"
-const SIGFRAME_MAGIC_OFFSET: usize = 8;
-const SIGFRAME_SAVE_OFFSET: usize = 12;
-const SIGFRAME_TRAMPOLINE_OFFSET: usize = 64;
-const SIGFRAME_TOTAL: usize = 80;
+const SIGFRAME_MAGIC_OFFSET: usize = 80;
+const SIGFRAME_SAVE_OFFSET: usize = 16;
+const SIGFRAME_TRAMPOLINE_OFFSET: usize = 68;
+const SIGFRAME_INFO_OFFSET: usize = 96;
+const SIGFRAME_UCONTEXT_OFFSET: usize = 224;
+const SIGFRAME_TOTAL: usize = 256;
 /// На сколько байт user ESP после `ret` из обработчика выше начала кадра:
 /// [esp] = адрес возврата (restorer), [esp+4] = аргумент `sig`.
 const SIGRETURN_FRAME_BACK: u32 = 4;
@@ -92,6 +94,11 @@ pub struct SignalState {
     pub pending: u32,
     pub blocked: u32,
     pub actions: [SignalAction; NSIG],
+    /// Информация о последнем завершившемся ребёнке для `SA_SIGINFO`.
+    pub child_pid: u32,
+    pub child_code: i32,
+    pub child_status: i32,
+    pub child_uid: u32,
 }
 
 impl SignalState {
@@ -100,6 +107,10 @@ impl SignalState {
             pending: 0,
             blocked: 0,
             actions: [SignalAction::default_action(); NSIG],
+            child_pid: 0,
+            child_code: 0,
+            child_status: 0,
+            child_uid: 0,
         }
     }
 }
@@ -332,9 +343,22 @@ pub fn current_signal_default_stop(signal: u32) -> bool {
 }
 
 /// Уведомляет родителя о завершении ребёнка сигналом `SIGCHLD`.
-pub fn notify_child_exit(parent: u32) {
+pub fn notify_child_exit(parent: u32, child_pid: u32, code: i32, term_signal: u32) {
     if parent == 0 || parent == process::KERNEL_PID {
         return;
+    }
+
+    let child_code = if term_signal != 0 { 2 } else { 1 };
+    let child_status = if term_signal != 0 { term_signal as i32 } else { code };
+    if let Some(index) = process::index_of(parent) {
+        if let Some(entry) = process::process_at(index) {
+            unsafe {
+                (*entry).signals.child_pid = child_pid;
+                (*entry).signals.child_code = child_code;
+                (*entry).signals.child_status = child_status;
+                (*entry).signals.child_uid = (*entry).uid;
+            }
+        }
     }
 
     let _ = queue_signal_pid(parent, SIGCHLD);
@@ -520,7 +544,7 @@ pub fn sigaction(signal: i32, act: u32, oldact: u32) -> i32 {
             return -errno::EFAULT;
         };
 
-        if flags & (SA_SIGINFO | SA_ONSTACK) != 0 {
+        if flags & SA_ONSTACK != 0 {
             return -errno::EINVAL;
         }
 
@@ -693,7 +717,7 @@ pub fn rt_sigaction(
             return -errno::EFAULT;
         };
 
-        if flags & (SA_SIGINFO | SA_ONSTACK) != 0 {
+        if flags & SA_ONSTACK != 0 {
             return -errno::EINVAL;
         }
 
@@ -1069,7 +1093,7 @@ fn put_word(buffer: &mut [u8; 128], index: usize, value: u32) {
     buffer[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
 
-fn put_word_bytes(buffer: &mut [u8; 128], offset: usize, value: u32) {
+fn put_word_bytes(buffer: &mut [u8], offset: usize, value: u32) {
     buffer[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
 
@@ -1094,18 +1118,18 @@ fn setup_signal_frame(
 ) -> bool {
     let old_sp = unsafe { *frame.add(11) };
 
-    if old_sp < 256 {
+    if old_sp < 320 {
         return false;
     }
 
     // Кадр целиком ниже старого user ESP, с выравниванием по 16.
-    let base = old_sp.wrapping_sub(160) & !0x0F;
+    let base = old_sp.wrapping_sub(320) & !0x0F;
 
     if base < 0x1000 || base.wrapping_add(SIGFRAME_TOTAL as u32) > old_sp {
         return false;
     }
 
-    let mut buffer = [0u8; 128];
+    let mut buffer = [0u8; SIGFRAME_TOTAL];
 
     // Заглушка sigreturn: mov eax,119; int 0x80; ud2.
     let trampoline = [
@@ -1121,9 +1145,13 @@ fn setup_signal_frame(
     } else {
         trampoline_address
     };
+    let info_address = base.wrapping_add(SIGFRAME_INFO_OFFSET as u32);
+    let ucontext_address = base.wrapping_add(SIGFRAME_UCONTEXT_OFFSET as u32);
 
     put_word_bytes(&mut buffer, 0, restorer);
     put_word_bytes(&mut buffer, 4, signal);
+    put_word_bytes(&mut buffer, 8, info_address);
+    put_word_bytes(&mut buffer, 12, ucontext_address);
     put_word_bytes(&mut buffer, SIGFRAME_MAGIC_OFFSET, SIGFRAME_MAGIC);
 
     let save = SIGFRAME_SAVE_OFFSET;
@@ -1146,11 +1174,29 @@ fn setup_signal_frame(
     put_saved(11, unsafe { *frame.add(11) }); // user ESP
     put_saved(12, unsafe { *frame.add(12) }); // SS
 
+    // i386 siginfo_t: signo, errno, code, затем pid/uid/status для SIGCHLD.
+    let info = SIGFRAME_INFO_OFFSET;
+    buffer[info..info + 4].copy_from_slice(&signal.to_le_bytes());
+    buffer[info + 4..info + 8].copy_from_slice(&0u32.to_le_bytes());
+    let (si_code, si_pid, si_uid, si_status) = unsafe {
+        let state = &(*process).signals;
+        if signal == SIGCHLD && state.child_code != 0 {
+            (state.child_code as u32, state.child_pid, state.child_uid, state.child_status as u32)
+        } else {
+            (0u32, 0u32, 0u32, 0u32)
+        }
+    };
+    buffer[info + 8..info + 12].copy_from_slice(&si_code.to_le_bytes());
+    buffer[info + 12..info + 16].copy_from_slice(&si_pid.to_le_bytes());
+    buffer[info + 16..info + 20].copy_from_slice(&si_uid.to_le_bytes());
+    buffer[info + 20..info + 24].copy_from_slice(&si_status.to_le_bytes());
+
     if !usercopy::copy_to_user(base, &buffer[..SIGFRAME_TOTAL]) {
         return false;
     }
 
-    // Обработчик получает чистые регистры и стек с аргументом `sig`.
+    // Обработчик получает чистые регистры и стек с аргументами `sig`
+    // (а для SA_SIGINFO также `siginfo_t *` и `ucontext_t *`).
     unsafe {
         let saved_cs = *frame.add(9);
         let saved_ss = *frame.add(12);
@@ -1172,7 +1218,6 @@ fn setup_signal_frame(
         *frame.add(12) = saved_ss;
     }
 
-    let _ = process;
     true
 }
 

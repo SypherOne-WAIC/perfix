@@ -758,6 +758,16 @@ if end_offset > partition_bytes {
         self.superblock.inodes_count
     }
 
+    /// Возвращает количество свободных блоков из суперблока.
+    pub fn free_blocks_count(&self) -> u64 {
+        self.superblock.free_blocks_count
+    }
+
+    /// Возвращает количество свободных inode из суперблока.
+    pub fn free_inodes_count(&self) -> u32 {
+        self.superblock.free_inodes_count
+    }
+
     /// Возвращает UUID файловой системы.
     pub fn uuid(&self) -> &[u8; 16] {
         &self.superblock.uuid
