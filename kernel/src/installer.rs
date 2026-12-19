@@ -899,6 +899,35 @@ fn install_musl(
     result
 }
 
+/// Сверяет содержимое установленного файла с исходными данными.
+fn verify_file_contents(
+    filesystem: &Ext4<'_, AtaDevice>,
+    path: &[u8],
+    expected: &[u8],
+) -> bool {
+    let inode = match filesystem.find_inode_path(path) {
+        Ok(Some(inode)) => inode,
+        _ => return false,
+    };
+    let mut buffer = [0u8; 4096];
+    let mut offset = 0usize;
+
+    while offset < expected.len() {
+        let count = core::cmp::min(buffer.len(), expected.len() - offset);
+        match filesystem.read_file(inode, offset as u64, &mut buffer[..count]) {
+            Ok(read) if read == count => {
+                if buffer[..count] != expected[offset..offset + count] {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+        offset += count;
+    }
+
+    true
+}
+
 /// Устанавливает Perfix, при необходимости сначала форматируя раздел.
 ///
 /// Имя пользователя и пароли записываются в `/etc/users`, а домашний
@@ -970,6 +999,13 @@ pub fn install_with_format(
     filesystem
         .write_file_path(KERNEL_PATH, kernel)
         .map_err(|_| InstallError::KernelWriteFailed)?;
+
+    // Проверяем, что ядро действительно читается из установленной ФС:
+    // повреждённый старый inode не должен дать молча неверный файл,
+    // который GRUB потом откажется загружать.
+    if !verify_file_contents(&filesystem, KERNEL_PATH, kernel) {
+        return Err(InstallError::KernelWriteFailed);
+    }
 
     // Меню установленной системы. Раньше режим задавался только
     // заголовком Multiboot, и на старых видеокартах нельзя было выбрать
