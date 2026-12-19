@@ -484,6 +484,11 @@ impl Terminal {
         changed
     }
 
+    /// Идёт ли сейчас сеанс интерактивной программы в pterm.
+    pub fn is_session_active(&self) -> bool {
+        self.session_active
+    }
+
     /// Начинает сеанс интерактивной программы в окне pterm.
     ///
     /// Экран программы — это отдельная сетка 80x40. В неё переносится
@@ -756,6 +761,15 @@ impl Terminal {
     /// столбцов и строк, сколько помещается, прижимая вывод к нижней
     /// строке ввода.
     pub fn paint(&self, platform: &mut dyn Platform, area: crate::window::Rect) {
+        // Пока в окне работает интерактивная программа, источник содержимого
+        // — экран сеанса, а не обычная прокрутка оболочки. Это важно и для
+        // перерисовки рабочего стола во время сеанса (например, при движении
+        // мыши): иначе окно pterm затиралось бы пустой прокруткой.
+        if self.session_active {
+            self.session_paint(platform, area);
+            return;
+        }
+
         platform.fill_rect(area.x, area.y, area.width, area.height, WINDOW_COLOR);
 
         let columns = (area.width / CHAR_WIDTH).max(1) as usize;

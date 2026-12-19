@@ -2839,6 +2839,19 @@ impl Desktop {
                 let index = app.index();
                 let old = window_rect(&self.windows[index].window);
 
+                // Не закрываем и не сворачиваем терминал, пока в нём
+                // выполняется интерактивная программа: её сеанс привязан
+                // к окну и переживёт нажатие только как обычный клик.
+                if app == App::Terminal
+                    && self.terminal.is_session_active()
+                    && matches!(
+                        control,
+                        window::Control::Close | window::Control::Minimize
+                    )
+                {
+                    return repaint;
+                }
+
                 match control {
                     window::Control::Close => {
                         // Несохранённый документ сначала спрашивает Y/N.
@@ -3321,6 +3334,14 @@ impl Desktop {
         repaint
     }
 
+    /// Фокус на окне терминала с идущим интерактивным сеансом.
+    fn interactive_terminal_focused(&self) -> bool {
+        let index = App::Terminal.index();
+        self.focus == App::Terminal
+            && self.windows[index].open
+            && self.terminal.is_session_active()
+    }
+
     /// Один шаг цикла рабочего стола.
     ///
     /// Используется и основным циклом, и SDK-сессией: пока стороннее
@@ -3408,6 +3429,105 @@ pub(crate) fn pump_desktop(platform: &mut dyn Platform) {
         if !desktop.is_null() {
             let _ = (&mut *desktop).pump(platform);
         }
+    }
+}
+
+/// Обслуживает рабочий стол во время интерактивной программы в pterm.
+///
+/// Программа синхронно занимает ядро и обычно ждёт ввод через терминал,
+/// поэтому обычный цикл `run` в это время стоит. Этот шаг кооперативно
+/// обрабатывает мышь, часы и перерисовку, оставляя клавиатуру терминалу,
+/// пока фокус на окне pterm. Если пользователь переключил фокус на другое
+/// окно, клавиши забирает сам рабочий стол — так окна остаются живыми.
+pub fn pump_interactive(platform: &mut dyn Platform) {
+    unsafe {
+        let desktop = ACTIVE_DESKTOP;
+
+        if desktop.is_null() {
+            return;
+        }
+
+        let desktop = &mut *desktop;
+
+        if !desktop.terminal.is_session_active() {
+            return;
+        }
+
+        let mut repaint = Repaint::None;
+
+        // Клавиатура принадлежит интерактивной программе, только пока
+        // фокус на окне терминала. Иначе обрабатываем её как обычно.
+        if !desktop.interactive_terminal_focused() {
+            while let Some(key) = platform.read_key() {
+                match desktop.handle_key(platform, key) {
+                    KeyOutcome::Ignore => {}
+                    KeyOutcome::Redraw => {
+                        desktop.dirty_app = Some(desktop.focus);
+                        repaint = repaint.max(Repaint::Window);
+                    }
+                    KeyOutcome::Windows => repaint = repaint.max(Repaint::Windows),
+                    KeyOutcome::Fullscreen => repaint = repaint.max(Repaint::Full),
+                    KeyOutcome::Quit => {
+                        desktop.quit_requested = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if desktop.quit_requested {
+            return;
+        }
+
+        let mouse = platform.mouse();
+        repaint = repaint.max(desktop.handle_mouse(platform, mouse));
+        repaint = repaint.max(desktop.tick(platform));
+        repaint = repaint.max(desktop.refresh_clock(platform));
+        desktop.apply(platform, repaint);
+    }
+}
+
+/// Перерисовывает экран интерактивной программы в окне pterm вместе с
+/// указателем мыши и остальным рабочим столом.
+///
+/// Вызывается при каждом выводе программы вместо прямой отрисовки только
+/// клиентской области: так курсор мыши не затирается выводом, а окно pterm
+/// можно двигать и изменять в размере во время сеанса.
+pub fn repaint_interactive(platform: &mut dyn Platform) {
+    unsafe {
+        let desktop = ACTIVE_DESKTOP;
+
+        if desktop.is_null() {
+            return;
+        }
+
+        let desktop = &mut *desktop;
+
+        if !desktop.terminal.is_session_active() {
+            return;
+        }
+
+        let repaint = if desktop.interactive_terminal_focused() {
+            desktop.dirty_app = Some(App::Terminal);
+            Repaint::Window
+        } else {
+            Repaint::Windows
+        };
+
+        desktop.apply(platform, repaint);
+    }
+}
+
+/// Находится ли клавиатурный фокус на активном сеансе pterm.
+pub fn interactive_terminal_focused() -> bool {
+    unsafe {
+        let desktop = ACTIVE_DESKTOP;
+
+        if desktop.is_null() {
+            return false;
+        }
+
+        (&*desktop).interactive_terminal_focused()
     }
 }
 
