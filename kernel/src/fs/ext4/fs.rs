@@ -2645,6 +2645,32 @@ fn build_extent_tree(
     extents: &[ExtentRecord],
     inode_number: u32,
 ) -> Result<usize, Ext4Error> {
+    let mut nodes = [0u64; MAX_INDEX_NODES];
+    let mut node_count = 0usize;
+    let result = self.build_extent_tree_inner(
+        inode,
+        extents,
+        inode_number,
+        &mut nodes,
+        &mut node_count,
+    );
+    if result.is_err() {
+        // Не оставляем в bitmap узлы дерева, выделенные до ошибки.
+        for &block in &nodes[..node_count] {
+            let _ = self.free_block(block);
+        }
+    }
+    result
+}
+
+fn build_extent_tree_inner(
+    &self,
+    inode: &mut [u8],
+    extents: &[ExtentRecord],
+    inode_number: u32,
+    nodes: &mut [u64; MAX_INDEX_NODES],
+    node_count: &mut usize,
+) -> Result<usize, Ext4Error> {
     let block_size = self.block_size() as usize;
     let root_capacity = (60 - EXTENT_HEADER_SIZE) / EXTENT_ENTRY_SIZE;
     let generation = Self::read_u32(inode, INODE_GENERATION)?;
@@ -2679,7 +2705,12 @@ fn build_extent_tree(
 
     while position < extents.len() {
         let count = core::cmp::min(leaf_capacity, extents.len() - position);
+        if ref_count >= refs.len() || *node_count >= nodes.len() {
+            return Err(Ext4Error::UnsupportedFeature);
+        }
         let block = self.allocate_block()?;
+        nodes[*node_count] = block;
+        *node_count += 1;
         allocated += 1;
 
         let mut buffer = [0u8; 4096];
@@ -2699,9 +2730,6 @@ fn build_extent_tree(
         );
         self.write_block(block, &buffer)?;
 
-        if ref_count >= refs.len() {
-            return Err(Ext4Error::UnsupportedFeature);
-        }
         refs[ref_count] = IndexRecord {
             logical: extents[position].logical,
             block,
@@ -2724,7 +2752,12 @@ fn build_extent_tree(
 
         while position < ref_count {
             let count = core::cmp::min(capacity, ref_count - position);
+            if next_count >= next.len() || *node_count >= nodes.len() {
+                return Err(Ext4Error::UnsupportedFeature);
+            }
             let block = self.allocate_block()?;
+            nodes[*node_count] = block;
+            *node_count += 1;
             allocated += 1;
 
             let mut buffer = [0u8; 4096];
@@ -2744,9 +2777,6 @@ fn build_extent_tree(
             );
             self.write_block(block, &buffer)?;
 
-            if next_count >= next.len() {
-                return Err(Ext4Error::UnsupportedFeature);
-            }
             next[next_count] = IndexRecord {
                 logical: refs[position].logical,
                 block,
@@ -2873,11 +2903,39 @@ fn append_extent(
     Ok(())
 }
 
+/// Ищет физический блок по логическому в заранее собранных экстентах.
+fn collected_extent_lookup(extents: &[ExtentRecord], logical: u32) -> Option<u64> {
+    for extent in extents {
+        let start = extent.logical as u64;
+        let end = start + extent.length as u64;
+        if (logical as u64) >= start && (logical as u64) < end {
+            return Some(extent.physical + (logical as u64 - start));
+        }
+    }
+    None
+}
+
+fn block_in_extents(block: u64, extents: &[ExtentRecord]) -> bool {
+    extents.iter().any(|extent| {
+        let start = extent.physical;
+        let end = start + extent.length as u64;
+        block >= start && block < end
+    })
+}
+
+fn block_in_nodes(block: u64, nodes: &[u64]) -> bool {
+    nodes.contains(&block)
+}
+
 /// Освобождает только те блоки новых экстентов, которые не были
 /// взяты из старого файла.
+///
+/// Старое соответствие берётся из собранного до записи снимка, а не
+/// с диска: перезапись данных уже могла изменить блок узла дерева.
 fn free_new_extent_blocks(
     &self,
-    old_inode: &[u8],
+    old_extents: &[ExtentRecord],
+    old_nodes: &[u64],
     extents: &[ExtentRecord],
 ) -> Result<(), Ext4Error> {
     for extent in extents {
@@ -2885,8 +2943,8 @@ fn free_new_extent_blocks(
             let logical = extent.logical as u64 + offset;
             let block = extent.physical + offset;
             let reused = matches!(
-                self.inode_extent_map(old_inode, logical as u32),
-                Ok(ExtentMap::Data(old)) if old == block
+                Self::collected_extent_lookup(old_extents, logical as u32),
+                Some(old) if old == block && !Self::block_in_nodes(old, old_nodes)
             );
 
             if !reused {
@@ -2939,57 +2997,41 @@ fn collect_tree_node_blocks(
     Ok(())
 }
 
-/// Освобождает старые блоки данных за `keep_logical` и все узлы
-/// старого extent-дерева.
-fn free_extent_node_beyond(
+/// Освобождает старые блоки данных за `keep_logical` и старые узлы
+/// extent-дерева, не трогая блоки, которые остались заняты новым файлом.
+fn free_old_extent_blocks_beyond(
     &self,
-    node: &[u8],
+    old_extents: &[ExtentRecord],
+    old_nodes: &[u64],
     keep_logical: u64,
+    new_extents: &[ExtentRecord],
+    new_nodes: &[u64],
 ) -> Result<(), Ext4Error> {
-    let (entries, _, depth) = Self::extent_header(node)?;
-    if depth > 5 {
-        return Err(Ext4Error::InvalidGeometry);
-    }
+    let in_use = |block: u64| {
+        Self::block_in_extents(block, new_extents)
+            || Self::block_in_nodes(block, new_nodes)
+    };
 
-    if depth == 0 {
-        for index in 0..entries {
-            let offset = EXTENT_HEADER_SIZE + index * EXTENT_ENTRY_SIZE;
-            let raw_len = Self::read_u16(node, offset + 4)?;
-            if raw_len == 0 {
-                continue;
-            }
-            let length = if raw_len > EXTENT_INIT_MAX_LEN {
-                raw_len - EXTENT_INIT_MAX_LEN
-            } else {
-                raw_len
-            } as u64;
-            let start_hi = Self::read_u16(node, offset + 6)? as u64;
-            let start_lo = Self::read_u32(node, offset + 8)? as u64;
-            let physical = (start_hi << 32) | start_lo;
-            let logical = Self::read_u32(node, offset)? as u64;
-
-            let keep = if logical < keep_logical {
-                core::cmp::min(length, keep_logical - logical)
-            } else {
-                0
-            };
-            for block in keep..length {
-                self.free_block(physical + block)?;
+    for extent in old_extents {
+        let start = extent.logical as u64;
+        let length = extent.length as u64;
+        let keep = if start < keep_logical {
+            core::cmp::min(length, keep_logical - start)
+        } else {
+            0
+        };
+        for offset in keep..length {
+            let block = extent.physical + offset;
+            if !in_use(block) {
+                self.free_block(block)?;
             }
         }
-        return Ok(());
     }
 
-    let block_size = self.block_size() as usize;
-    for index in 0..entries {
-        let offset = EXTENT_HEADER_SIZE + index * EXTENT_ENTRY_SIZE;
-        let leaf_lo = Self::read_u32(node, offset + 4)? as u64;
-        let leaf_hi = Self::read_u16(node, offset + 8)? as u64;
-        let block = (leaf_hi << 32) | leaf_lo;
-        let mut child = [0u8; 4096];
-        self.read_block(block, &mut child[..block_size])?;
-        self.free_extent_node_beyond(&child[..block_size], keep_logical)?;
-        self.free_block(block)?;
+    for &block in old_nodes {
+        if !in_use(block) {
+            self.free_block(block)?;
+        }
     }
 
     Ok(())
@@ -4015,9 +4057,22 @@ fn create_inode_inner(
     self.set_inode_blocks(&mut inode, blocks)?;
     self.touch_inode_times(&mut inode);
 
+    let mut new_indexes = [0u64; MAX_INDEX_NODES];
+    let mut new_index_count = 0usize;
+    if use_extents {
+        let _ = self.collect_tree_node_blocks(
+            &inode[INODE_BLOCK..INODE_BLOCK + 60],
+            &mut new_indexes,
+            &mut new_index_count,
+        );
+    }
+
     if let Err(error) = self.write_inode_raw(inode_number, &mut inode) {
         if use_extents {
-            let _ = self.free_tree_blocks(&extents[..extent_count], &[]);
+            let _ = self.free_tree_blocks(
+                &extents[..extent_count],
+                &new_indexes[..new_index_count],
+            );
         } else {
             let _ = self.free_classic_tree(&mut inode);
         }
@@ -4417,8 +4472,23 @@ fn rewrite_extent_file(
         .checked_mul(record_size)
         .ok_or(Ext4Error::OutOfBounds)?;
 
+    let old_size_lo = Self::read_u32(old_inode, INODE_SIZE_LO)? as u64;
+    let old_size_hi = Self::read_u32(old_inode, INODE_SIZE_HIGH)? as u64;
+    let old_size = (old_size_hi << 32) | old_size_lo;
+    let old_block_size = block_size as u64;
+    let old_blocks = old_size / old_block_size
+        + if old_size % old_block_size == 0 { 0 } else { 1 };
+    if old_blocks > u32::MAX as u64 {
+        return Err(Ext4Error::OutOfBounds);
+    }
+    let old_capacity = (old_blocks as usize).max(1);
+    let old_bytes = old_capacity
+        .checked_mul(record_size)
+        .ok_or(Ext4Error::OutOfBounds)?;
+
     let mark = crate::arena::mark();
     let Some(buffer) = crate::arena::allocate(bytes, 8) else {
+        crate::arena::release(mark);
         return Err(Ext4Error::NoSpace);
     };
     let pointer = buffer.as_mut_ptr() as *mut ExtentRecord;
@@ -4435,6 +4505,42 @@ fn rewrite_extent_file(
         core::slice::from_raw_parts_mut(pointer, capacity)
     };
 
+    let Some(old_buffer) = crate::arena::allocate(old_bytes, 8) else {
+        crate::arena::release(mark);
+        return Err(Ext4Error::NoSpace);
+    };
+    let old_pointer = old_buffer.as_mut_ptr() as *mut ExtentRecord;
+    for index in 0..old_capacity {
+        unsafe {
+            old_pointer.add(index).write(ExtentRecord {
+                logical: 0,
+                physical: 0,
+                length: 0,
+            });
+        }
+    }
+    let old_extents = unsafe {
+        core::slice::from_raw_parts_mut(old_pointer, old_capacity)
+    };
+
+    let mut old_extent_count = 0usize;
+    let mut old_nodes = [0u64; MAX_INDEX_NODES];
+    let mut old_node_count = 0usize;
+
+    // Снимок старого дерева нужен до первой записи данных: в повреждённом
+    // inode узел дерева может совпадать с блоком данных, и перезапись
+    // блока данных уничтожила бы старую карту.
+    if let Err(error) = self.collect_inode_tree(
+        old_inode,
+        old_extents,
+        &mut old_extent_count,
+        &mut old_nodes,
+        &mut old_node_count,
+    ) {
+        crate::arena::release(mark);
+        return Err(error);
+    }
+
     let result = self.rewrite_extent_file_inner(
         inode_number,
         old_inode,
@@ -4443,38 +4549,58 @@ fn rewrite_extent_file(
         data,
         new_blocks,
         extents,
+        &old_extents[..old_extent_count],
+        &old_nodes[..old_node_count],
     );
     crate::arena::release(mark);
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rewrite_extent_file_inner(
     &self,
     inode_number: u32,
-    old_inode: &[u8],
+    _old_inode: &[u8],
     inode: &mut [u8],
     old_flags: u32,
     data: &[u8],
     new_blocks: usize,
     extents: &mut [ExtentRecord],
+    old_extents: &[ExtentRecord],
+    old_nodes: &[u64],
 ) -> Result<(), Ext4Error> {
     let block_size = self.block_size() as usize;
     let mut extent_count = 0usize;
+    let mut old_cursor = 0usize;
 
     for logical in 0..new_blocks {
-        let old_physical = match self.inode_extent_map(
-            old_inode,
-            logical as u32,
-        ) {
-            Ok(ExtentMap::Data(block)) => Some(block),
-            Ok(ExtentMap::Zero) => None,
-            Err(error) => {
-                let _ = self.free_new_extent_blocks(
-                    old_inode,
-                    &extents[..extent_count],
-                );
-                return Err(error);
+        while old_cursor < old_extents.len() {
+            let extent = &old_extents[old_cursor];
+            let end = extent.logical as u64 + extent.length as u64;
+            if (logical as u64) < end {
+                break;
             }
+            old_cursor += 1;
+        }
+
+        let old_physical = if old_cursor < old_extents.len() {
+            let extent = &old_extents[old_cursor];
+            if (logical as u64) >= extent.logical as u64 {
+                let block =
+                    extent.physical + (logical as u64 - extent.logical as u64);
+                // Если блок данных совпал с узлом дерева, не используем
+                // его как данные: старый узел должен остаться целым до
+                // записи нового inode.
+                if Self::block_in_nodes(block, old_nodes) {
+                    None
+                } else {
+                    Some(block)
+                }
+            } else {
+                None
+            }
+        } else {
+            None
         };
 
         let physical = match old_physical {
@@ -4483,7 +4609,8 @@ fn rewrite_extent_file_inner(
                 Ok(block) => block,
                 Err(error) => {
                     let _ = self.free_new_extent_blocks(
-                        old_inode,
+                        old_extents,
+                        old_nodes,
                         &extents[..extent_count],
                     );
                     return Err(error);
@@ -4501,7 +4628,8 @@ fn rewrite_extent_file_inner(
                 let _ = self.free_block(physical);
             }
             let _ = self.free_new_extent_blocks(
-                old_inode,
+                old_extents,
+                old_nodes,
                 &extents[..extent_count],
             );
             return Err(error);
@@ -4517,7 +4645,8 @@ fn rewrite_extent_file_inner(
                 let _ = self.free_block(physical);
             }
             let _ = self.free_new_extent_blocks(
-                old_inode,
+                old_extents,
+                old_nodes,
                 &extents[..extent_count],
             );
             return Err(error);
@@ -4534,7 +4663,8 @@ fn rewrite_extent_file_inner(
         Ok(blocks) => blocks,
         Err(error) => {
             let _ = self.free_new_extent_blocks(
-                old_inode,
+                old_extents,
+                old_nodes,
                 &extents[..extent_count],
             );
             return Err(error);
@@ -4560,7 +4690,8 @@ fn rewrite_extent_file_inner(
             let _ = self.free_block(block);
         }
         let _ = self.free_new_extent_blocks(
-            old_inode,
+            old_extents,
+            old_nodes,
             &extents[..extent_count],
         );
         return Err(error);
@@ -4569,9 +4700,12 @@ fn rewrite_extent_file_inner(
     // Старые данные за новым концом файла и старые узлы дерева больше
     // не нужны. Блоки, переиспользованные по тем же логическим номерам,
     // здесь не освобождаются.
-    self.free_extent_node_beyond(
-        &old_inode[INODE_BLOCK..INODE_BLOCK + 60],
+    self.free_old_extent_blocks_beyond(
+        old_extents,
+        old_nodes,
         new_blocks as u64,
+        &extents[..extent_count],
+        &new_indexes[..new_index_count],
     )?;
 
     Ok(())
