@@ -4588,13 +4588,21 @@ fn rewrite_extent_file_inner(
             if (logical as u64) >= extent.logical as u64 {
                 let block =
                     extent.physical + (logical as u64 - extent.logical as u64);
-                // Если блок данных совпал с узлом дерева, не используем
-                // его как данные: старый узел должен остаться целым до
-                // записи нового inode.
-                if Self::block_in_nodes(block, old_nodes) {
-                    None
-                } else {
+                // В повреждённом inode блок данных мог совпасть с узлом
+                // дерева или с блоком другого логического блока.
+                // Такой блок не переиспользуем, иначе перезапись
+                // уничтожит дерево или данные одного блока затрут другой.
+                let valid = block >= self.superblock.first_data_block as u64
+                    && block < self.superblock.blocks_count
+                    && !Self::block_in_nodes(block, old_nodes)
+                    && !Self::block_in_extents(
+                        block,
+                        &extents[..extent_count],
+                    );
+                if valid {
                     Some(block)
+                } else {
+                    None
                 }
             } else {
                 None
@@ -5760,8 +5768,36 @@ pub fn write_file_path(
             if inode.is_directory || inode.mode & 0xF000 != 0x8000 {
                 return Err(Ext4Error::InvalidGeometry);
             }
-            self.write_file_contents(inode_number, data)?;
-            Ok(inode_number)
+            match self.write_file_contents(inode_number, data) {
+                Ok(()) => Ok(inode_number),
+                Err(error)
+                    if matches!(
+                        error,
+                        Ext4Error::InvalidGeometry
+                            | Ext4Error::UnsupportedFeature
+                            | Ext4Error::OutOfBounds
+                    ) =>
+                {
+                    // Старый inode настолько повреждён, что его карту
+                    // блоков нельзя прочитать. Отсоединяем запись и
+                    // создаём файл заново; блоки старого inode не
+                    // освобождаем, чтобы не задеть чужие данные.
+                    self.clear_directory_entry(parent, name)?;
+                    let inode_size = self.superblock.inode_size as usize;
+                    if inode_size > INODE_SIZE_MAX {
+                        return Err(Ext4Error::UnsupportedFeature);
+                    }
+                    let mut raw = [0u8; INODE_SIZE_MAX];
+                    self.read_inode_raw(inode_number, &mut raw)?;
+                    for byte in &mut raw[..inode_size] {
+                        *byte = 0;
+                    }
+                    self.write_inode_raw(inode_number, &mut raw)?;
+                    self.free_inode(inode_number, false)?;
+                    self.create_file(parent, name, data)
+                }
+                Err(error) => Err(error),
+            }
         }
         None => self.create_file(parent, name, data),
     }
