@@ -914,6 +914,12 @@ pub fn is_program_command(input: &[u8]) -> bool {
     find_executable(input, &mut candidate).is_some()
 }
 
+/// `cat` без аргументов: на системе без toybox его нужно выполнять как
+/// интерактивный фильтр stdin→stdout прямо в окне pterm.
+pub fn is_interactive_cat(input: &[u8]) -> bool {
+    trim_ascii_space(input) == b"cat"
+}
+
 /// Запускает программу из команды без вывода приглашения оболочки.
 ///
 /// Понимает `exec <файл> [аргументы]`, `run <файл>` и имя программы без

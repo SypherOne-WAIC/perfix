@@ -12,7 +12,7 @@
 //!   получают настоящий экран целиком, после чего pdesk перерисовывается;
 //! * `guinit` из pterm запрещён, чтобы не запустить оболочку рекурсивно.
 
-use crate::{auth, shell, vga};
+use crate::{auth, keyboard, shell, vga};
 use pdesk::terminal::Terminal;
 use pdesk::window::Rect;
 
@@ -21,12 +21,6 @@ static mut CONSOLE: vga::CaptureConsole = vga::CaptureConsole::new();
 
 /// Терминал pdesk, в который выводит интерактивная программа.
 static mut SESSION_TERMINAL: *mut Terminal = core::ptr::null_mut();
-static mut SESSION_AREA: Rect = Rect {
-    x: 0,
-    y: 0,
-    width: 0,
-    height: 0,
-};
 static mut SESSION_ACTIVE: bool = false;
 
 /// Работает ли сейчас интерактивная программа в окне pterm.
@@ -43,7 +37,89 @@ pub fn session_write(bytes: &[u8]) {
     unsafe {
         if let Some(terminal) = SESSION_TERMINAL.as_mut() {
             terminal.session_feed(bytes);
-            crate::gui::paint_terminal_session(terminal, SESSION_AREA);
+        }
+    }
+
+    crate::gui::repaint_interactive_session();
+}
+
+/// Делает кооперативный шаг рабочего стола во время сеанса pterm.
+pub fn pump_desktop_events() {
+    if session_active() {
+        crate::gui::pump_interactive_session();
+    }
+}
+
+/// Должна ли клавиатура сейчас попадать в терминал, а не в рабочий стол.
+pub fn keyboard_for_terminal() -> bool {
+    crate::gui::interactive_terminal_focused()
+}
+
+/// Простой интерактивный `cat` без аргументов для систем без /bin/cat.
+///
+/// Повторяет поведение канонического терминала: печатает вводимые символы,
+/// по Enter выводит строку, по Backspace стирает символ, по Ctrl+D на пустой
+/// строке завершается, а по Ctrl+C прерывается. Мышь при этом продолжает
+/// работать через общий кооперативный шаг pdesk.
+fn run_interactive_cat() {
+    let mut line = [0u8; 256];
+    let mut length = 0usize;
+
+    loop {
+        pump_desktop_events();
+
+        if !keyboard_for_terminal() {
+            crate::process::yield_now();
+            unsafe {
+                core::arch::asm!("pause", options(nomem, nostack, preserves_flags));
+            }
+            continue;
+        }
+
+        match keyboard::read_key() {
+            keyboard::Key::None => {
+                crate::process::yield_now();
+                unsafe {
+                    core::arch::asm!("pause", options(nomem, nostack, preserves_flags));
+                }
+            }
+            keyboard::Key::LayoutChanged | keyboard::Key::PrintScreen => {}
+            keyboard::Key::Enter => {
+                session_write(b"\r\n");
+
+                if length > 0 {
+                    session_write(&line[..length]);
+                }
+
+                session_write(b"\r\n");
+                length = 0;
+            }
+            keyboard::Key::Backspace => {
+                if length > 0 {
+                    length -= 1;
+                    session_write(b"\x08 \x08");
+                }
+            }
+            keyboard::Key::Character(byte) => {
+                if length < line.len() {
+                    line[length] = byte;
+                    length += 1;
+                    session_write(&[byte]);
+                }
+            }
+            keyboard::Key::Control(b'c') => {
+                session_write(b"^C\r\n");
+                break;
+            }
+            keyboard::Key::Control(b'd') => {
+                if length > 0 {
+                    session_write(&line[..length]);
+                    length = 0;
+                } else {
+                    break;
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -59,19 +135,24 @@ pub fn run_interactive(
     terminal: &mut Terminal,
     area: Rect,
 ) -> pdesk::CommandResult {
+    let _ = area;
     let result = pdesk::CommandResult::default();
 
     unsafe {
         SESSION_TERMINAL = terminal as *mut Terminal;
-        SESSION_AREA = area;
         SESSION_ACTIVE = true;
     }
 
     terminal.begin_session();
-    crate::gui::paint_terminal_session(terminal, area);
+    crate::gui::repaint_interactive_session();
 
     if !shell::run_program(command, 0) {
-        terminal.session_feed(b"exec: program not found\n");
+        if shell::is_interactive_cat(command) {
+            run_interactive_cat();
+        } else {
+            terminal.session_feed(b"exec: program not found\n");
+            crate::gui::repaint_interactive_session();
+        }
     }
 
     terminal.end_session();

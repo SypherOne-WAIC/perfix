@@ -113,7 +113,7 @@ impl pdesk::Platform for KernelPlatform {
     }
 
     fn is_interactive_command(&mut self, command: &[u8]) -> bool {
-        shell::is_program_command(command)
+        shell::is_program_command(command) || shell::is_interactive_cat(command)
     }
 
     fn run_interactive(
@@ -537,18 +537,35 @@ impl pdesk::Platform for KernelPlatform {
     }
 }
 
-/// Перерисовывает экран интерактивной программы в окно pterm.
+/// Перерисовывает экран интерактивной программы в окне pterm.
 ///
 /// pdesk вызывает [`pdesk::Platform::run_interactive`] во время работы
 /// программы, поэтому обновить окно можно только через ту же платформу,
-/// которой рисует рабочий стол.
-pub(crate) fn paint_terminal_session(
-    terminal: &pdesk::terminal::Terminal,
-    area: pdesk::window::Rect,
-) {
+/// которой рисует рабочий стол. Перерисовка идёт через pdesk, чтобы
+/// сохранить указатель мыши и актуальную геометрию окна.
+pub(crate) fn repaint_interactive_session() {
     let mut platform = KernelPlatform;
-    terminal.session_paint(&mut platform, area);
-    pdesk::Platform::present(&mut platform);
+    pdesk::repaint_interactive(&mut platform);
+}
+
+/// Делает кооперативный шаг рабочего стола во время интерактивной
+/// программы: мышь, окна и часы продолжают работать.
+pub(crate) fn pump_interactive_session() {
+    if !pterm::session_active() {
+        return;
+    }
+
+    let mut platform = KernelPlatform;
+    pdesk::pump_interactive(&mut platform);
+}
+
+/// Должна ли клавиатура сейчас попадать в терминал, а не в рабочий стол.
+pub(crate) fn interactive_terminal_focused() -> bool {
+    if !pterm::session_active() {
+        return true;
+    }
+
+    pdesk::interactive_terminal_focused()
 }
 
 /// Переводит ошибку установщика ядра в код, который локализует pdesk.

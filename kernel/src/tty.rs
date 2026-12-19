@@ -711,6 +711,15 @@ pub fn input_ready() -> bool {
 /// Забирает накопившиеся события клавиатуры в очередь терминала.
 pub fn poll_input() {
     loop {
+        // Во время интерактивного сеанса в pterm рабочий стол должен
+        // оставаться живым: этот шаг обслуживает мышь и перерисовку, а
+        // клавиатуру оставляет терминалу, пока фокус на окне pterm.
+        crate::pterm::pump_desktop_events();
+
+        if !crate::pterm::keyboard_for_terminal() {
+            return;
+        }
+
         let key = keyboard::read_key();
 
         if let keyboard::Key::None = key {
@@ -773,6 +782,7 @@ fn foreground_gate(signal: u32, block_means_error: bool) -> i32 {
 }
 
 fn wait_slice() {
+    crate::pterm::pump_desktop_events();
     process::yield_now();
     unsafe {
         core::arch::asm!("pause", options(nomem, nostack, preserves_flags));
