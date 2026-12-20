@@ -774,6 +774,9 @@ pub fn ping(argument: &[u8], start_row: usize) -> usize {
 
             loop {
                 poll();
+                // Во время ожидания ответа рабочий стол остаётся живым:
+                // мышь и перерисовка pterm обслуживаются кооперативно.
+                crate::pterm::pump_desktop_events();
 
                 let current = unsafe { LAST_REPLY };
 
