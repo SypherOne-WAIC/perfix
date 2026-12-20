@@ -60,7 +60,7 @@ const PROGRAM_MAX_VADDR: u32 = 0xE000_0000;
 const HEAP_VADDR: u32 = 0x4000_0000;
 const HEAP_SIZE: u32 = 8 * 1024 * 1024;
 
-const FRAME_CEILING: u32 = 0xFC00_0000; // 252 MiB
+const FRAME_CEILING: u32 = 0x0FC0_0000; // 252 MiB (ниже identity-map 256 MiB)
 /// Запас в верхней части RAM; кадры выделяются ниже него.
 const FRAME_TOP_RESERVE: u32 = 0x0010_0000; // 1 MiB
 
