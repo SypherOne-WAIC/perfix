@@ -75,7 +75,21 @@ pub struct Terminal {
     session_col: usize,
     /// Состояние разбора escape-последовательностей вывода программы.
     session_esc: u8,
-    session_param: u32,
+    session_params: [u32; 8],
+    session_param_count: usize,
+    session_private: bool,
+    /// Сохранённый экран для полноэкранных программ (скрытие курсора
+    /// после очистки экрана): при показе курсора экран очищается/возвращается.
+    session_saved_cells: [[u8; COLS]; ROWS],
+    session_saved_row: usize,
+    session_saved_col: usize,
+    session_saved_valid: bool,
+    session_cursor_hidden: bool,
+    session_clear_pending: bool,
+    /// Отдельное сохранение курсора для `ESC[s`/`ESC[u` и `ESC 7`/`ESC 8`.
+    session_cursor_saved: bool,
+    session_cursor_saved_row: usize,
+    session_cursor_saved_col: usize,
     /// Строки буфера, на которых нарисован растровый логотип `fetch`.
     logo_rows: [usize; LOGO_SPANS],
     logo_count: usize,
@@ -104,7 +118,18 @@ impl Terminal {
             session_row: 0,
             session_col: 0,
             session_esc: 0,
-            session_param: 0,
+            session_params: [0; 8],
+            session_param_count: 0,
+            session_private: false,
+            session_saved_cells: [[b' '; COLS]; ROWS],
+            session_saved_row: 0,
+            session_saved_col: 0,
+            session_saved_valid: false,
+            session_cursor_hidden: false,
+            session_clear_pending: false,
+            session_cursor_saved: false,
+            session_cursor_saved_row: 0,
+            session_cursor_saved_col: 0,
             logo_rows: [0; LOGO_SPANS],
             logo_count: 0,
         }
@@ -508,7 +533,13 @@ impl Terminal {
         self.session_row = rows;
         self.session_col = 0;
         self.session_esc = 0;
-        self.session_param = 0;
+        self.session_params = [0; 8];
+        self.session_param_count = 0;
+        self.session_private = false;
+        self.session_saved_valid = false;
+        self.session_cursor_hidden = false;
+        self.session_clear_pending = false;
+        self.session_cursor_saved = false;
 
         // История перенесена в экран сеанса: при завершении программы
         // прокрутка будет собрана из него, без дублирования строк.
@@ -547,9 +578,12 @@ impl Terminal {
     /// Принимает вывод интерактивной программы.
     ///
     /// Поддерживаются перевод строки, возврат каретки, забой и основные
-    /// VT100-последовательности, которые использует readline MicroPython:
-    /// `ESC[<n>D`, `ESC[<n>C`, `ESC[K`, `ESC[J`. Ничего не поддерживается
-    /// вслепую: всё, что не разобрано, отбрасывается и не попадает в текст.
+    /// VT100-последовательности: позиционирование курсора с параметрами,
+    /// `ESC[K`/`ESC[J`, `ESC[s`/`ESC[u`, SGR и private-режимы `?25l/h`
+    /// (скрытие/показ курсора). Полноэкранные программы вроде toybox
+    /// `top` очищают экран и скрывают курсор, а при выходе показывают его:
+    /// в этот момент экран возвращается к состоянию до запуска программы,
+    /// чтобы после выхода не оставался кадр `top`.
     pub fn session_feed(&mut self, bytes: &[u8]) {
         for &byte in bytes {
             self.session_feed_byte(byte);
@@ -568,11 +602,7 @@ impl Terminal {
                     self.session_move_forward(next - self.session_col);
                 }
                 7 => {}
-                0x0b | 0x0c => {
-                    self.session_cells = [[b' '; COLS]; ROWS];
-                    self.session_row = 0;
-                    self.session_col = 0;
-                }
+                0x0b | 0x0c => self.session_clear_all(),
                 0..=31 => {}
                 _ => {
                     if self.session_col >= COLS {
@@ -583,56 +613,187 @@ impl Terminal {
                     self.session_col += 1;
                 }
             },
-            1 => {
-                if byte == b'[' {
+            1 => match byte {
+                b'[' => {
                     self.session_esc = 2;
-                    self.session_param = 0;
-                } else {
+                    self.session_params = [0; 8];
+                    self.session_param_count = 0;
+                    self.session_private = false;
+                }
+                b'7' => {
+                    self.session_cursor_saved = true;
+                    self.session_cursor_saved_row = self.session_row;
+                    self.session_cursor_saved_col = self.session_col;
                     self.session_esc = 0;
                 }
-            }
-            2 | 3 => {
-                if byte.is_ascii_digit() {
-                    self.session_param = self
-                        .session_param
-                        .saturating_mul(10)
-                        .saturating_add((byte - b'0') as u32);
-                    self.session_esc = 3;
-                } else {
-                    let param = self.session_param;
+                b'8' => {
+                    if self.session_cursor_saved {
+                        self.session_row = self.session_cursor_saved_row;
+                        self.session_col = self.session_cursor_saved_col;
+                    }
                     self.session_esc = 0;
-                    self.session_param = 0;
-                    self.session_command(byte, param);
+                }
+                _ => self.session_esc = 0,
+            },
+            2 => {
+                if byte == b'?' && self.session_param_count == 0 {
+                    self.session_private = true;
+                } else if byte.is_ascii_digit() {
+                    if self.session_param_count == 0 {
+                        self.session_param_count = 1;
+                    }
+
+                    let index = self.session_param_count - 1;
+
+                    if index < self.session_params.len() {
+                        self.session_params[index] = self.session_params[index]
+                            .saturating_mul(10)
+                            .saturating_add((byte - b'0') as u32);
+                    }
+                } else if byte == b';' {
+                    if self.session_param_count == 0 {
+                        self.session_param_count = 1;
+                    }
+
+                    if self.session_param_count < self.session_params.len() {
+                        self.session_param_count += 1;
+                        self.session_params[self.session_param_count - 1] = 0;
+                    }
+                } else if (0x40..=0x7e).contains(&byte) {
+                    if self.session_param_count == 0 {
+                        self.session_param_count = 1;
+                        self.session_params[0] = 0;
+                    }
+
+                    self.session_esc = 0;
+                    let private = self.session_private;
+
+                    if private {
+                        self.session_private_command(byte);
+                    } else {
+                        self.session_command(byte);
+                    }
+
+                    self.session_params = [0; 8];
+                    self.session_param_count = 0;
+                    self.session_private = false;
+                } else if byte == 27 {
+                    self.session_esc = 1;
+                    self.session_params = [0; 8];
+                    self.session_param_count = 0;
+                    self.session_private = false;
+                } else {
+                    self.session_esc = 0;
+                    self.session_params = [0; 8];
+                    self.session_param_count = 0;
+                    self.session_private = false;
                 }
             }
             _ => self.session_esc = 0,
         }
     }
 
-    fn session_command(&mut self, command: u8, param: u32) {
+    fn session_param(&self, index: usize) -> u32 {
+        if index < self.session_param_count {
+            self.session_params[index]
+        } else {
+            0
+        }
+    }
+
+    fn session_clear_all(&mut self) {
+        self.session_cells = [[b' '; COLS]; ROWS];
+        self.session_row = 0;
+        self.session_col = 0;
+        self.session_clear_pending = true;
+    }
+
+    fn session_private_command(&mut self, command: u8) {
+        let mode = self.session_param(0);
+
+        match (command, mode) {
+            (b'l', 25) => {
+                self.session_cursor_hidden = true;
+
+                if self.session_cursor_hidden
+                    && self.session_clear_pending
+                    && !self.session_saved_valid
+                {
+                    self.session_saved_cells = self.session_cells;
+                    self.session_saved_row = self.session_row;
+                    self.session_saved_col = self.session_col;
+                    self.session_saved_valid = true;
+                }
+
+                self.session_clear_pending = false;
+            }
+            (b'h', 25) => {
+                self.session_cursor_hidden = false;
+
+                if self.session_saved_valid {
+                    self.session_cells = self.session_saved_cells;
+                    self.session_row = self.session_saved_row;
+                    self.session_col = self.session_saved_col;
+                    self.session_saved_valid = false;
+                }
+
+                self.session_clear_pending = false;
+            }
+            (b'h', 1049) | (b'h', 1047) | (b'h', 47) => {
+                if !self.session_saved_valid {
+                    self.session_saved_cells = self.session_cells;
+                    self.session_saved_row = self.session_row;
+                    self.session_saved_col = self.session_col;
+                    self.session_saved_valid = true;
+                }
+
+                self.session_clear_all();
+            }
+            (b'l', 1049) | (b'l', 1047) | (b'l', 47) => {
+                if self.session_saved_valid {
+                    self.session_cells = self.session_saved_cells;
+                    self.session_row = self.session_saved_row;
+                    self.session_col = self.session_saved_col;
+                    self.session_saved_valid = false;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn session_command(&mut self, command: u8) {
         match command {
-            b'D' => self.session_move_back(param.max(1) as usize),
-            b'C' => self.session_move_forward(param.max(1) as usize),
+            b'D' => {
+                let step = self.session_param(0).max(1) as usize;
+                self.session_col = self.session_col.saturating_sub(step);
+            }
+            b'C' => {
+                let step = self.session_param(0).max(1) as usize;
+                self.session_col = (self.session_col + step).min(COLS - 1);
+            }
             b'A' => {
-                let step = param.max(1) as usize;
+                let step = self.session_param(0).max(1) as usize;
                 self.session_row = self.session_row.saturating_sub(step);
             }
             b'B' => {
-                let step = param.max(1) as usize;
-
-                for _ in 0..step {
-                    if self.session_row + 1 < ROWS {
-                        self.session_row += 1;
-                    } else {
-                        self.session_scroll();
-                    }
-                }
+                let step = self.session_param(0).max(1) as usize;
+                self.session_row = (self.session_row + step).min(ROWS - 1);
+            }
+            b'G' => {
+                let column = self.session_param(0).max(1) as usize;
+                self.session_col = column.saturating_sub(1).min(COLS - 1);
+            }
+            b'd' => {
+                let row = self.session_param(0).max(1) as usize;
+                self.session_row = row.saturating_sub(1).min(ROWS - 1);
             }
             b'H' | b'f' => {
-                self.session_row = 0;
-                self.session_col = 0;
+                let row = self.session_param(0).max(1) as usize;
+                let column = self.session_param(1).max(1) as usize;
+                self.session_row = row.saturating_sub(1).min(ROWS - 1);
+                self.session_col = column.saturating_sub(1).min(COLS - 1);
             }
-            b'K' => match param {
+            b'K' => match self.session_param(0) {
                 0 => self.session_erase_to_end(),
                 1 => {
                     for col in 0..=self.session_col.min(COLS - 1) {
@@ -641,12 +802,16 @@ impl Terminal {
                 }
                 _ => self.session_cells[self.session_row] = [b' '; COLS],
             },
-            b'J' => match param {
+            b'J' => match self.session_param(0) {
                 0 => {
-                    self.session_erase_to_end();
+                    if self.session_row == 0 && self.session_col == 0 {
+                        self.session_clear_all();
+                    } else {
+                        self.session_erase_to_end();
 
-                    for row in self.session_row + 1..ROWS {
-                        self.session_cells[row] = [b' '; COLS];
+                        for row in self.session_row + 1..ROWS {
+                            self.session_cells[row] = [b' '; COLS];
+                        }
                     }
                 }
                 1 => {
@@ -658,12 +823,19 @@ impl Terminal {
                         self.session_cells[self.session_row][col] = b' ';
                     }
                 }
-                _ => {
-                    self.session_cells = [[b' '; COLS]; ROWS];
-                    self.session_row = 0;
-                    self.session_col = 0;
-                }
+                _ => self.session_clear_all(),
             },
+            b's' => {
+                self.session_cursor_saved = true;
+                self.session_cursor_saved_row = self.session_row;
+                self.session_cursor_saved_col = self.session_col;
+            }
+            b'u' => {
+                if self.session_cursor_saved {
+                    self.session_row = self.session_cursor_saved_row;
+                    self.session_col = self.session_cursor_saved_col;
+                }
+            }
             _ => {}
         }
     }
