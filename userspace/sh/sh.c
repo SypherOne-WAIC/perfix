@@ -19,6 +19,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pwd.h>
+#include "perfix.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -35,6 +36,7 @@
 #define RAW_LIMIT 4096
 #define EXPAND_LIMIT 8192
 #define HISTORY_DEPTH 32
+#define KERNEL_OUTPUT_LIMIT 4096
 
 enum token_kind {
     TOK_WORD,
@@ -1187,6 +1189,116 @@ static int read_line_interactive(int fd, char *buffer, size_t size,
     return status;
 }
 
+static int is_kernel_command(const char *name)
+{
+    static const char *const commands[] = {
+        "elev", "ping", "man", "pfpak", "net", "usb", "mtrr",
+        "time", "timezone", "fetch", "calc", "write", "diskinfo",
+        "listpart", "rootdir", "charset", "sound", "speaker",
+        "version", "about", "help", "lspci", "pci", "sata",
+        "mount", "mkfs.ext4", "cdpart", "halt", "reboot",
+        NULL
+    };
+
+    for (int i = 0; commands[i] != NULL; i++) {
+        if (strcmp(name, commands[i]) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int read_kernel_password(char *buffer, size_t size)
+{
+    struct termios original;
+    struct termios hidden;
+    int hidden_active = 0;
+
+    if (isatty(STDIN_FILENO) &&
+        tcgetattr(STDIN_FILENO, &original) == 0) {
+        hidden = original;
+        hidden.c_lflag &= ~(tcflag_t)(ECHO | ECHOE | ECHOK | ECHONL);
+        if (tcsetattr(STDIN_FILENO, TCSANOW, &hidden) == 0) {
+            hidden_active = 1;
+        }
+    }
+
+    write_all(STDERR_FILENO, "password: ", 10);
+    int result = read_line(STDIN_FILENO, buffer, size);
+    write_all(STDERR_FILENO, "\n", 1);
+
+    if (hidden_active) {
+        tcsetattr(STDIN_FILENO, TCSANOW, &original);
+    }
+
+    if (result <= 0) {
+        return -1;
+    }
+    return 0;
+}
+
+static int run_kernel_command(int argc, char *const argv[])
+{
+    static char command[LINE_LIMIT];
+    static char output[KERNEL_OUTPUT_LIMIT];
+    size_t length = 0;
+
+    for (int i = 0; i < argc; i++) {
+        size_t arg_len = strlen(argv[i]);
+
+        if (i > 0) {
+            if (length + 1 >= sizeof(command)) {
+                fprintf(stderr, "sh: command too long\n");
+                return 1;
+            }
+            command[length++] = ' ';
+        }
+
+        if (length + arg_len >= sizeof(command)) {
+            fprintf(stderr, "sh: command too long\n");
+            return 1;
+        }
+
+        memcpy(command + length, argv[i], arg_len);
+        length += arg_len;
+    }
+    command[length] = '\0';
+
+    char password[128];
+    int status = 1;
+    int result = perfix_kernel_command(command, NULL, output,
+                                       (int)sizeof(output), &status);
+
+    if (result == -EACCES) {
+        if (read_kernel_password(password, sizeof(password)) != 0) {
+            fprintf(stderr, "elev: incorrect password\n");
+            return 1;
+        }
+
+        result = perfix_kernel_command(command, password, output,
+                                       (int)sizeof(output), &status);
+        if (result == -EACCES) {
+            fprintf(stderr, "elev: incorrect password\n");
+            return 1;
+        }
+    }
+
+    if (result < 0) {
+        errno = -result;
+        fprintf(stderr, "sh: %s: %s\n", argv[0], strerror(errno));
+        return 126;
+    }
+
+    if (result > 0) {
+        write_all(STDOUT_FILENO, output, (size_t)result);
+        if (output[result - 1] != '\n') {
+            write_all(STDOUT_FILENO, "\n", 1);
+        }
+    }
+
+    return status & 0xff;
+}
+
 static int is_builtin(const char *name)
 {
     return strcmp(name, "cd") == 0 || strcmp(name, "pwd") == 0 ||
@@ -1194,7 +1306,8 @@ static int is_builtin(const char *name)
            strcmp(name, "exec") == 0 || strcmp(name, "export") == 0 ||
            strcmp(name, "unset") == 0 || strcmp(name, ":") == 0 ||
            strcmp(name, "true") == 0 || strcmp(name, "false") == 0 ||
-           strcmp(name, "history") == 0 || strcmp(name, "ls") == 0;
+           strcmp(name, "history") == 0 || strcmp(name, "ls") == 0 ||
+           is_kernel_command(name);
 }
 
 static int run_builtin(int argc, char *const argv[])
@@ -1309,6 +1422,9 @@ static int run_builtin(int argc, char *const argv[])
     }
     if (strcmp(name, "ls") == 0) {
         return run_ls(argc, argv);
+    }
+    if (is_kernel_command(name)) {
+        return run_kernel_command(argc, argv);
     }
 
     return 127;

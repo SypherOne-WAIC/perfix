@@ -19,6 +19,11 @@ use pdesk::window::Rect;
 /// Виртуальная консоль, в которую пишет вывод команд pterm.
 static mut CONSOLE: vga::CaptureConsole = vga::CaptureConsole::new();
 
+/// Отдельная виртуальная консоль для команд, вызванных из `/bin/sh`
+/// через системный вызов: pterm в этот момент ждёт интерактивную программу
+/// и не использует CONSOLE.
+static mut SYSCALL_CONSOLE: vga::CaptureConsole = vga::CaptureConsole::new();
+
 /// Терминал pdesk, в который выводит интерактивная программа.
 static mut SESSION_TERMINAL: *mut Terminal = core::ptr::null_mut();
 static mut SESSION_ACTIVE: bool = false;
@@ -122,6 +127,102 @@ fn run_interactive_cat() {
             _ => {}
         }
     }
+}
+
+
+/// Команды, которые нельзя выполнять через syscall из ring-3 оболочки:
+/// им нужен настоящий экран или они запускают вложенный рабочий стол.
+fn is_syscall_forbidden(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"guinit"
+            | b"tedit"
+            | b"mouse"
+            | b"divzero"
+            | b"pagefault"
+            | b"browse"
+            | b"perfbrowse"
+            | b"install"
+            | b"setup"
+            | b"exec"
+            | b"run"
+    )
+}
+
+fn execute_syscall_command(
+    command: &[u8],
+    output: &mut [u8],
+) -> Result<(usize, i32), i32> {
+    let console = unsafe { &mut *core::ptr::addr_of_mut!(SYSCALL_CONSOLE) };
+
+    vga::begin_capture(console);
+    shell::set_syscall_mode(true);
+    let mut row = 0usize;
+    let status = shell::execute(command, &mut row);
+    shell::set_syscall_mode(false);
+    vga::end_capture();
+
+    let length = copy_screen(console.cells(), output);
+    Ok((length, status))
+}
+
+/// Выполняет команду консольной оболочки по запросу ring-3 программы.
+///
+/// `password` передаётся только для `elev`: без него или с неверным
+/// паролем возвращается `Err(-EACCES)`, чтобы оболочка могла спросить
+/// пароль и повторить вызов. Возвращает длину вывода и код возврата.
+pub fn run_kernel_command(
+    command: &[u8],
+    password: Option<&[u8]>,
+    output: &mut [u8],
+) -> Result<(usize, i32), i32> {
+    let command = trim(command);
+
+    if command.is_empty() {
+        return Ok((0, 0));
+    }
+
+    let name = command_name(command);
+
+    if is_syscall_forbidden(name) {
+        let length = copy_message(output, b"command is not available from sh");
+        return Ok((length, 1));
+    }
+
+    if name == b"elev" {
+        let argument = trim(&command[name.len()..]);
+
+        if argument.is_empty() {
+            let length = copy_message(output, b"Usage: elev <command>");
+            return Ok((length, 1));
+        }
+
+        let argument_name = command_name(argument);
+
+        if is_syscall_forbidden(argument_name) {
+            let length =
+                copy_message(output, b"command is not available from sh");
+            return Ok((length, 1));
+        }
+
+        if !auth::is_elevated() {
+            let Some(password) = password else {
+                return Err(-crate::errno::EACCES);
+            };
+
+            if !auth::authorize_password(password) {
+                return Err(-crate::errno::EACCES);
+            }
+        }
+
+        let previous = auth::is_elevated();
+        auth::set_elevated(true);
+        let result = execute_syscall_command(argument, output);
+        auth::set_elevated(previous);
+        return result;
+    }
+
+    execute_syscall_command(command, output)
 }
 
 /// Выполняет ELF-программу в окне pterm.

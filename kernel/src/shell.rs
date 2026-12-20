@@ -1040,13 +1040,29 @@ fn find_executable(input: &[u8], out: &mut [u8; PATH_MAX]) -> Option<usize> {
     None
 }
 
-pub fn execute(input: &[u8], row: &mut usize) {
+/// Режим выполнения команды через syscall из ring-3 оболочки: запрещает
+/// полноэкранные команды и запуск ELF-файлов в обход перенаправлений sh.
+static mut SYSCALL_MODE: bool = false;
+
+pub fn set_syscall_mode(value: bool) {
+    unsafe {
+        SYSCALL_MODE = value;
+    }
+}
+
+fn syscall_mode() -> bool {
+    unsafe { SYSCALL_MODE }
+}
+
+pub fn execute(input: &[u8], row: &mut usize) -> i32 {
     // elev <команда>: спрашивает пароль суперпользователя и выполняет
     // ровно одну команду с повышенными правами.
     if let Some(argument) = command_arg(input, b"elev") {
         if argument.is_empty() {
             vga::print_at(*row + 1, 0, b"Usage: elev <command>");
             *row += 2;
+            prompt(*row);
+            return 1;
         } else if vga::is_capturing() {
             vga::print_at(
                 *row + 1,
@@ -1054,6 +1070,8 @@ pub fn execute(input: &[u8], row: &mut usize) {
                 b"elev: run this command in the console shell",
             );
             *row += 2;
+            prompt(*row);
+            return 1;
         } else {
             // Пароль не нужен, если сеанс уже имеет права суперпользователя.
             let prompted =
@@ -1068,23 +1086,22 @@ pub fn execute(input: &[u8], row: &mut usize) {
                     *row += 1;
                 }
 
-                execute(argument, row);
+                let status = execute(argument, row);
                 crate::auth::set_elevated(false);
-                return;
+                return status;
             }
 
             vga::print_at(*row + 1, 0, b"elev: incorrect password");
             *row += 2;
+            prompt(*row);
+            return 1;
         }
-
-        prompt(*row);
-        return;
     }
 
     if input == b"clear" {
         show_screen(None);
         *row = 6;
-        return;
+        return 0;
     }
 
     if input == b"guinit" {
@@ -1095,7 +1112,7 @@ pub fn execute(input: &[u8], row: &mut usize) {
         }
 
         *row = 6;
-        return;
+        return 0;
     }
 
     if let Some(argument) = command_arg(input, b"sound") {
@@ -1233,7 +1250,7 @@ pub fn execute(input: &[u8], row: &mut usize) {
 
         *row = output_row + used;
         prompt(*row);
-        return;
+        return 0;
     }
 
     if let Some(argument) = command_arg(input, b"speaker") {
@@ -1260,6 +1277,7 @@ pub fn execute(input: &[u8], row: &mut usize) {
             let deadline = crate::timer::deadline_millis(ms);
 
             while !crate::timer::expired(deadline) {
+                crate::pterm::pump_desktop_events();
                 core::hint::spin_loop();
             }
 
@@ -1269,7 +1287,7 @@ pub fn execute(input: &[u8], row: &mut usize) {
 
         *row = output_row + 2;
         prompt(*row);
-        return;
+        return 0;
     }
 
     if input == b"mouse" {
@@ -1285,7 +1303,7 @@ pub fn execute(input: &[u8], row: &mut usize) {
         }
 
         prompt(*row);
-        return;
+        return 0;
     }
 
     if let Some(argument) = command_arg(input, b"timezone") {
@@ -1315,7 +1333,7 @@ pub fn execute(input: &[u8], row: &mut usize) {
         vga::print_at(output_row, 0, &line[..len]);
         *row = output_row + 1;
         prompt(*row);
-        return;
+        return 0;
     }
 
     if let Some(argument) = command_arg(input, b"time") {
@@ -1350,7 +1368,7 @@ pub fn execute(input: &[u8], row: &mut usize) {
             vga::print_at(output_row, 0, &line[..len]);
             *row = output_row + 1;
             prompt(*row);
-            return;
+            return 0;
         }
 
         match parse_datetime(argument) {
@@ -1387,7 +1405,7 @@ pub fn execute(input: &[u8], row: &mut usize) {
         vga::print_at(output_row, 0, &line[..len]);
         *row = output_row + 1;
         prompt(*row);
-        return;
+        return 0;
     }
 
     if input == b"divzero" {
@@ -1433,7 +1451,7 @@ pub fn execute(input: &[u8], row: &mut usize) {
 
         show_screen(Some(&message[..len]));
         *row = 6;
-        return;
+        return 0;
     }
 
     let exec_argument = command_arg(input, b"exec")
@@ -1450,7 +1468,7 @@ pub fn execute(input: &[u8], row: &mut usize) {
             vga::print_at(output_row, 0, b"Usage: exec <file> [args]");
             *row = output_row + 1;
             prompt(*row);
-            return;
+            return 0;
         }
 
         let (program, program_args) = split_first_space(argument);
@@ -1494,7 +1512,7 @@ pub fn execute(input: &[u8], row: &mut usize) {
         }
 
         prompt(*row);
-        return;
+        return 0;
     }
 
     if input == b"usb" {
@@ -1502,7 +1520,7 @@ pub fn execute(input: &[u8], row: &mut usize) {
         let output_row = *row + 1;
         *row = output_row + crate::drivers::usb::print_info(output_row);
         prompt(*row);
-        return;
+        return 0;
     }
 
     if input == b"mtrr" {
@@ -1510,7 +1528,7 @@ pub fn execute(input: &[u8], row: &mut usize) {
         let output_row = *row + 1;
         *row = output_row + crate::mtrr::print_info(output_row);
         prompt(*row);
-        return;
+        return 0;
     }
 
     if input == b"lspci" || input == b"pci" {
@@ -1519,7 +1537,7 @@ pub fn execute(input: &[u8], row: &mut usize) {
         let output_row = *row + 1;
         *row = output_row + crate::pci::print_list(output_row);
         prompt(*row);
-        return;
+        return 0;
     }
 
     if input == b"net" {
@@ -1527,7 +1545,7 @@ pub fn execute(input: &[u8], row: &mut usize) {
         let output_row = *row + 1;
         *row = output_row + crate::net::print_info(output_row);
         prompt(*row);
-        return;
+        return 0;
     }
 
     if let Some(argument) = command_arg(input, b"ping") {
@@ -1535,7 +1553,7 @@ pub fn execute(input: &[u8], row: &mut usize) {
         let output_row = *row + 1;
         *row = output_row + crate::net::ping(argument, output_row);
         prompt(*row);
-        return;
+        return 0;
     }
 
     if let Some(argument) =
@@ -1544,7 +1562,7 @@ pub fn execute(input: &[u8], row: &mut usize) {
         let output_row = *row + 1;
         *row = crate::browser::browse(argument, output_row);
         prompt(*row);
-        return;
+        return 0;
     }
 
     if let Some(argument) = command_arg(input, b"pfpak") {
@@ -1560,7 +1578,7 @@ pub fn execute(input: &[u8], row: &mut usize) {
         }
 
         prompt(*row);
-        return;
+        return 0;
     }
 
     // man: встроенные man-страницы команд.
@@ -1577,7 +1595,7 @@ pub fn execute(input: &[u8], row: &mut usize) {
                     vga::print_at(output_row + 1, 0, b"Try 'man' without arguments.");
                     *row = output_row + 1;
                     prompt(*row);
-                    return;
+                    return 0;
                 }
             }
         };
@@ -1598,7 +1616,7 @@ pub fn execute(input: &[u8], row: &mut usize) {
 
         *row = line_row.saturating_sub(1);
         prompt(*row);
-        return;
+        return 0;
     }
 
     let lines = command_lines(input);
@@ -1676,7 +1694,7 @@ pub fn execute(input: &[u8], row: &mut usize) {
         
         *row = output_row + 6;
         prompt(*row);
-        return;
+        return 0;
     } else if input == b"version" {
         vga::print_at(output_row, 0, version::KERNEL_NAME);
         vga::print_at(output_row + 1, 0, b"OS version: ");
@@ -1719,12 +1737,12 @@ pub fn execute(input: &[u8], row: &mut usize) {
         let used = crate::fetch::show(output_row);
         *row = output_row + used;
         prompt(*row);
-        return;
+        return 0;
     } else if input == b"diskinfo" {
         let used = crate::disk::print_disk_info(output_row);
         *row = output_row + used;
         prompt(*row);
-        return;
+        return 0;
     } else if input == b"sata" {
         use crate::drivers::sata::ahci;
         let mut line = [b' '; 80];
@@ -1791,7 +1809,7 @@ pub fn execute(input: &[u8], row: &mut usize) {
 
         *row = output_row + used;
         prompt(*row);
-        return;
+        return 0;
     } else if input == b"mount" {
         for_each_fs(output_row, |fs, r| fs.print_volume_info(r));
     } else if input == b"charset" {
@@ -1837,14 +1855,14 @@ pub fn execute(input: &[u8], row: &mut usize) {
 
     *row = output_row + count + 1;
     prompt(*row);
-    return;
+    return 0;
 
 
     } else if let Some(argument) = command_arg(input, b"mkfs.ext4") {
         let used = crate::installer::mkfs_shell_command(argument, output_row);
         *row = output_row + used;
         prompt(*row);
-        return;
+        return 0;
     } else if crate::installer::available()
         && command_arg(input, b"setup").is_some()
     {
@@ -1852,7 +1870,7 @@ pub fn execute(input: &[u8], row: &mut usize) {
         let used = crate::installer::shell_command(argument, output_row);
         *row = output_row + used;
         prompt(*row);
-        return;
+        return 0;
     } else if crate::installer::available()
         && command_arg(input, b"install").is_some()
     {
@@ -1860,7 +1878,7 @@ pub fn execute(input: &[u8], row: &mut usize) {
         let used = crate::installer::shell_command(argument, output_row);
         *row = output_row + used;
         prompt(*row);
-        return;
+        return 0;
     } else if let Some(argument) = command_arg(input, b"cdpart") {
     let partition = crate::disk::parse_partition_reference(argument);
     let mut used_rows = 1usize;
@@ -2030,7 +2048,7 @@ entries += 1;
 
     *row = output_row + used_rows;
     prompt(*row);
-    return;
+    return 0;
     } else if input == b"pwd" {
         vga::print_at(output_row, 0, cwd());
     } else if let Some(argument) = command_arg(input, b"cd") {
@@ -2039,7 +2057,7 @@ entries += 1;
         let used = with_path_fs(b"/", output_row, false, |fs| fs.shell_list(b"/", output_row));
         *row = output_row + used;
         prompt(*row);
-        return;
+        return 0;
     } else if let Some(argument) = command_arg(input, b"ls") {
         let mut path = [0u8; PATH_MAX];
 
@@ -2056,13 +2074,13 @@ entries += 1;
                 vga::print_at(output_row, 0, RESERVED_DSK);
                 *row = output_row + 1;
                 prompt(*row);
-                return;
+                return 0;
             }
 
             let used = with_path_fs(&path[..target_len], output_row, false, |fs| fs.shell_list(&path[..target_len], output_row));
             *row = output_row + used;
             prompt(*row);
-            return;
+            return 0;
         }
 
         path_too_long(output_row);
@@ -2076,7 +2094,7 @@ entries += 1;
                 Some(len) => len,
                 None => {
                     path_too_long(output_row);
-                    return;
+                    return 0;
                 }
             }
         };
@@ -2085,7 +2103,7 @@ entries += 1;
             vga::print_at(output_row, 0, RESERVED_DSK);
             *row = output_row + 1;
             prompt(*row);
-            return;
+            return 0;
         }
 
         let filesystems = fs::directory_filesystems();
@@ -2096,14 +2114,14 @@ entries += 1;
             crate::disk::FsKind::Other => {
                 vga::print_at(output_row, 0, b"Unsupported filesystem");
                 prompt(output_row + 1);
-                return;
+                return 0;
             }
         };
 
         let used = filesystem.shell_cat(&path[..len], output_row);
         *row = output_row + used;
         prompt(*row);
-        return;
+        return 0;
     } else if let Some(argument) = command_arg(input, b"write") {
         let (name, text) = split_first_space(argument);
         let mut path = [0u8; PATH_MAX];
@@ -2121,7 +2139,7 @@ entries += 1;
                 vga::print_at(output_row, 0, RESERVED_DSK);
                 *row = output_row + 1;
                 prompt(*row);
-                return;
+                return 0;
             }
 
             if !write_path.is_empty()
@@ -2129,7 +2147,7 @@ entries += 1;
             {
                 *row = output_row + 1;
                 prompt(*row);
-                return;
+                return 0;
             }
 
             match crate::disk::selected_kind() {
@@ -2147,12 +2165,12 @@ entries += 1;
                     );
                     *row = output_row + used;
                     prompt(*row);
-                    return;
+                    return 0;
                 }
                 crate::disk::FsKind::Other => {
                     vga::print_at(output_row, 0, b"Unsupported filesystem");
                     prompt(output_row + 1);
-                    return;
+                    return 0;
                 }
             }
         } else {
@@ -2168,20 +2186,20 @@ entries += 1;
                 vga::print_at(output_row, 0, RESERVED_DSK);
                 *row = output_row + 1;
                 prompt(*row);
-                return;
+                return 0;
             }
 
             if !check_write_permission(&path[..len], output_row) {
                 *row = output_row + 1;
                 prompt(*row);
-                return;
+                return 0;
             }
 
             if !confirm_system_delete(&path[..len], output_row) {
                 vga::print_at(output_row + 1, 0, b"rm: cancelled");
                 *row = output_row + 2;
                 prompt(*row);
-                return;
+                return 0;
             }
 
             for_selected_fs(output_row, |fs, row| {
@@ -2200,13 +2218,13 @@ entries += 1;
                 vga::print_at(output_row, 0, RESERVED_DSK);
                 *row = output_row + 1;
                 prompt(*row);
-                return;
+                return 0;
             }
 
             if !check_write_permission(&path[..len], output_row) {
                 *row = output_row + 1;
                 prompt(*row);
-                return;
+                return 0;
             }
 
             for_selected_fs(output_row, |fs, row| {
@@ -2225,20 +2243,20 @@ entries += 1;
                 vga::print_at(output_row, 0, RESERVED_DSK);
                 *row = output_row + 1;
                 prompt(*row);
-                return;
+                return 0;
             }
 
             if !check_write_permission(&path[..len], output_row) {
                 *row = output_row + 1;
                 prompt(*row);
-                return;
+                return 0;
             }
 
             if !confirm_system_delete(&path[..len], output_row) {
                 vga::print_at(output_row + 1, 0, b"rmdir: cancelled");
                 *row = output_row + 2;
                 prompt(*row);
-                return;
+                return 0;
             }
 
             for_selected_fs(output_row, |fs, row| {
@@ -2251,12 +2269,12 @@ entries += 1;
         let used = transfer_command(argument, output_row, false);
         *row = output_row + used;
         prompt(*row);
-        return;
+        return 0;
     } else if let Some(argument) = command_arg(input, b"mv") {
         let used = transfer_command(argument, output_row, true);
         *row = output_row + used;
         prompt(*row);
-        return;
+        return 0;
     } else if input == b"halt" {
         vga::print_at(output_row, 0, b"Shutting down...");
         if !power::shutdown() {
@@ -2309,7 +2327,7 @@ entries += 1;
                     vga::print_at(output_row, 0, b"Invalid number.");
                     *row = output_row + 1;
                     prompt(*row);
-                    return;
+                    return 0;
                 }
             };
             let n2 = match parse_i32(n2_str) {
@@ -2318,7 +2336,7 @@ entries += 1;
                     vga::print_at(output_row, 0, b"Invalid number.");
                     *row = output_row + 1;
                     prompt(*row);
-                    return;
+                    return 0;
                 }
             };
 
@@ -2331,7 +2349,7 @@ entries += 1;
                         vga::print_at(output_row, 0, b"Division by zero.");
                         *row = output_row + 1;
                         prompt(*row);
-                        return;
+                        return 0;
                     }
                     n1.wrapping_div(n2)
                 }
@@ -2339,7 +2357,7 @@ entries += 1;
                     vga::print_at(output_row, 0, b"Unknown operator. Use + - * /");
                     *row = output_row + 1;
                     prompt(*row);
-                    return;
+                    return 0;
                 }
             };
 
@@ -2369,7 +2387,7 @@ entries += 1;
         }
         *row = output_row + 1;
         prompt(*row);
-        return;
+        return 0;
     } else if input.is_empty() {
         *row += 1;
 
@@ -2380,8 +2398,15 @@ entries += 1;
         }
 
         prompt(*row);
-        return;
+        return 0;
     } else {
+        if syscall_mode() {
+            vga::print_at(output_row, 0, b"Unknown command. Type help.");
+            *row = output_row + lines;
+            prompt(*row);
+            return 127;
+        }
+
         // Имя программы или путь без `exec`: ищем в стандартных каталогах
         // и запускаем найденный ELF-файл.
         let mut candidate = [0u8; PATH_MAX];
@@ -2405,15 +2430,19 @@ entries += 1;
                     program_args,
                 );
                 prompt(*row);
-                return;
+                return 0;
             }
         }
 
         vga::print_at(output_row, 0, b"Unknown command. Type help.");
+        *row = output_row + lines;
+        prompt(*row);
+        return 127;
     }
 
     *row = output_row + lines;
     prompt(*row);
+    0
 }
 
 /// Парсит срез байт как целое i32. Возвращает None при ошибке.

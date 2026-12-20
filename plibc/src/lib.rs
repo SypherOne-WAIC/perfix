@@ -20,6 +20,7 @@ pub mod dirent;
 pub mod errno;
 pub mod fcntl;
 pub mod fs;
+pub mod kernel;
 pub mod pdesk;
 pub mod process;
 pub mod signal;

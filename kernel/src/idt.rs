@@ -901,6 +901,96 @@ pub extern "C" fn syscall_handler(frame: *mut u32) {
 
             registers[7] = crate::exec::spawn_async(&path[..length]) as u32;
         }
+        // Выполнение команды консольной оболочки из ring-3 программы:
+        // EBX — команда (NUL-строка), ECX — пароль (NUL-строка или NULL),
+        // EDX — буфер вывода, ESI — его ёмкость, EDI — необязательный
+        // указатель на код возврата. Возвращает длину вывода или
+        // отрицательный errno (-EACCES, если elev требует пароль).
+        0x504 => {
+            let result = (|| -> i32 {
+                let mut command = [0u8; 1024];
+                let Some(command_len) = crate::usercopy::copy_c_string(
+                    &mut command,
+                    registers[4],
+                ) else {
+                    return -crate::errno::EFAULT;
+                };
+
+                if command_len == 0 {
+                    return -crate::errno::EINVAL;
+                }
+
+                let mut password = [0u8; 128];
+                let password_slice = if registers[6] == 0 {
+                    None
+                } else {
+                    let Some(password_len) = crate::usercopy::copy_c_string(
+                        &mut password,
+                        registers[6],
+                    ) else {
+                        return -crate::errno::EFAULT;
+                    };
+
+                    Some(&password[..password_len])
+                };
+
+                let output_pointer = registers[5];
+                let capacity = (registers[1] as usize).min(4096);
+
+                if capacity > 0
+                    && (output_pointer == 0
+                        || !crate::usercopy::access(
+                            output_pointer,
+                            capacity,
+                            true,
+                        ))
+                {
+                    return -crate::errno::EFAULT;
+                }
+
+                let mut output = [0u8; 4096];
+
+                match crate::pterm::run_kernel_command(
+                    &command[..command_len],
+                    password_slice,
+                    &mut output[..capacity],
+                ) {
+                    Ok((length, status)) => {
+                        if length > 0
+                            && !crate::usercopy::copy_to_user(
+                                output_pointer,
+                                &output[..length],
+                            )
+                        {
+                            return -crate::errno::EFAULT;
+                        }
+
+                        if registers[0] != 0
+                            && !crate::usercopy::write_u32(
+                                registers[0],
+                                status as u32,
+                            )
+                        {
+                            return -crate::errno::EFAULT;
+                        }
+
+                        length as i32
+                    }
+                    Err(error) => {
+                        if registers[0] != 0 {
+                            let _ = crate::usercopy::write_u32(
+                                registers[0],
+                                1,
+                            );
+                        }
+
+                        error
+                    }
+                }
+            })();
+
+            registers[7] = result as u32;
+        }
         // PCM-вывод: EBX — буфер с чередующимися i16, ECX — размер.
         // EBX = 0 останавливает поток. Вызов неблокирующий.
         0x502 => {
