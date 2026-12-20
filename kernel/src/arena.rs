@@ -21,7 +21,7 @@ const PAGE_SIZE: u32 = 4096;
 const TOP_RESERVE: u32 = 0x0004_0000; // 256 KiB
 
 /// Верхняя граница адресуемой памяти, как в `exec` и `paging`.
-const MEMORY_CEILING: u32 = 0xFC00_0000; // 252 MiB
+const MEMORY_CEILING: u32 = 0x0FC0_0000; // 252 MiB (ниже identity-map 256 MiB)
 
 static mut BASE: u32 = 0;
 static mut NEXT: u32 = 0;
