@@ -83,6 +83,8 @@ static mut OUT_COL: usize = 0;
 /// Разбор escape-последовательностей в выводе программы.
 static mut ESC_STATE: u8 = 0;
 static mut ESC_PARAM: u32 = 0;
+static mut ESC_PARAM2: u32 = 0;
+static mut ESC_HAS_PARAM2: bool = false;
 static mut FRAME_NEXT: u32 = 0;
 static mut FRAME_FLOOR_CURRENT: u32 = 0;
 /// Освобождённые физические кадры, которые можно выдать повторно.
@@ -2801,24 +2803,41 @@ fn emit(bytes: &[u8]) {
                     if byte == b'[' {
                         ESC_STATE = 2;
                         ESC_PARAM = 0;
+                        ESC_PARAM2 = 0;
+                        ESC_HAS_PARAM2 = false;
                     } else {
                         ESC_STATE = 0;
                     }
                 }
                 2 | 3 => {
                     if byte.is_ascii_digit() {
-                        ESC_PARAM = ESC_PARAM
-                            .saturating_mul(10)
-                            .saturating_add((byte - b'0') as u32);
+                        if ESC_HAS_PARAM2 {
+                            ESC_PARAM2 = ESC_PARAM2
+                                .saturating_mul(10)
+                                .saturating_add((byte - b'0') as u32);
+                        } else {
+                            ESC_PARAM = ESC_PARAM
+                                .saturating_mul(10)
+                                .saturating_add((byte - b'0') as u32);
+                        }
                         ESC_STATE = 3;
                     } else if byte == b';' {
+                        ESC_HAS_PARAM2 = true;
+                        ESC_PARAM2 = 0;
+                        ESC_STATE = 2;
+                    } else if byte == b'?' {
+                        // Private-режимы (?25l и т.п.) на консоли не нужны.
                         ESC_PARAM = 0;
                         ESC_STATE = 2;
                     } else {
                         let param = ESC_PARAM;
+                        let param2 = ESC_PARAM2;
+                        let has2 = ESC_HAS_PARAM2;
                         ESC_STATE = 0;
                         ESC_PARAM = 0;
-                        escape_command(byte, param);
+                        ESC_PARAM2 = 0;
+                        ESC_HAS_PARAM2 = false;
+                        escape_command(byte, param, param2, has2);
                     }
                 }
                 _ => ESC_STATE = 0,
@@ -2829,7 +2848,7 @@ fn emit(bytes: &[u8]) {
 
 /// Выполняет простую VT100-последовательность, которую использует
 /// readline MicroPython и другие консольные программы.
-unsafe fn escape_command(command: u8, param: u32) {
+unsafe fn escape_command(command: u8, param: u32, param2: u32, has2: bool) {
     unsafe {
         match command {
             b'D' => move_cursor_back(param.max(1) as usize),
@@ -2843,9 +2862,13 @@ unsafe fn escape_command(command: u8, param: u32) {
                 }
             }
             b'H' | b'f' => {
-                OUT_ROW = 0;
-                OUT_COL = 0;
+                let row = param.max(1) as usize - 1;
+                let col = if has2 { param2.max(1) as usize - 1 } else { 0 };
+                OUT_ROW = row.min(vga::height().saturating_sub(1));
+                OUT_COL = col.min(vga::width().saturating_sub(1));
             }
+            b'm' => {}
+            b'h' | b'l' => {}
             b'K' => match param {
                 0 => erase_to_end(),
                 1 => {

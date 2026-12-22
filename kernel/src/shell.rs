@@ -1415,7 +1415,11 @@ pub fn execute(input: &[u8], row: &mut usize) -> i32 {
         crate::paging::test_page_fault();
     }
 
-    if let Some(argument) = command_arg(input, b"tedit") {
+    // Если установлен userspace-редактор /bin/tedit, запускаем его как
+    // обычную ELF-программу; встроенный редактор остаётся для live-режима.
+    if let Some(argument) = command_arg(input, b"tedit")
+        .filter(|_| !executable_exists(b"/bin/tedit"))
+    {
         let mut message = [b' '; 80];
         let mut len = 0usize;
         let mut path = [0u8; PATH_MAX];
@@ -1565,7 +1569,9 @@ pub fn execute(input: &[u8], row: &mut usize) -> i32 {
         return 0;
     }
 
-    if let Some(argument) = command_arg(input, b"pfpak") {
+    if let Some(argument) = command_arg(input, b"pfpak")
+        .filter(|_| !executable_exists(b"/bin/pfpak"))
+    {
         // pfpak печатает переменное число строк; запас в две строки
         // оставляет место для сообщения об ошибке и приглашения.
         make_room(row, 3);

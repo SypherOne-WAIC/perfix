@@ -1299,8 +1299,16 @@ static int run_kernel_command(int argc, char *const argv[])
     return status & 0xff;
 }
 
+static int external_pfpak_available(void)
+{
+    return access("/bin/pfpak", X_OK) == 0;
+}
+
 static int is_builtin(const char *name)
 {
+    if (strcmp(name, "pfpak") == 0 && external_pfpak_available()) {
+        return 0;
+    }
     return strcmp(name, "cd") == 0 || strcmp(name, "pwd") == 0 ||
            strcmp(name, "echo") == 0 || strcmp(name, "exit") == 0 ||
            strcmp(name, "exec") == 0 || strcmp(name, "export") == 0 ||
