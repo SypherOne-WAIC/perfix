@@ -56,7 +56,7 @@ const F_SETFL: u32 = 4;
 const F_DUPFD_CLOEXEC: u32 = 1030;
 
 /// Максимальный размер файла, открытого на запись.
-pub const FILE_BUFFER_SIZE: usize = 512 * 1024;
+pub const FILE_BUFFER_SIZE: usize = 2 * 1024 * 1024;
 
 /// Максимальная длина пути, принимаемого от программы.
 const PATH_MAX: usize = 512;
@@ -369,6 +369,23 @@ impl Caller {
 #[cfg(target_arch = "x86")]
 fn current_credentials() -> Caller {
     let credentials = crate::process::current_credentials();
+
+    // Временное повышение прав из `elev`: одна команда в консоли/pterm
+    // выполняется с эффективными правами суперпользователя, включая
+    // запущенные из неё ring-3 программы (например, pfpak).
+    if crate::auth::is_elevated() {
+        return Caller {
+            uid: credentials.uid,
+            euid: 0,
+            gid: credentials.gid,
+            egid: 0,
+            fsuid: 0,
+            fsgid: 0,
+            groups: credentials.groups,
+            group_count: credentials.group_count,
+        };
+    }
+
     Caller {
         uid: credentials.uid,
         euid: credentials.euid,
@@ -821,6 +838,13 @@ fn release_description(index: usize) -> i32 {
     }
 
     let result = flush_file(file);
+    let buffer = file.buffer as u32;
+    let capacity = file.capacity;
+
+    if !file.buffer.is_null() {
+        arena::release_if_top(buffer, capacity as u32);
+    }
+
     *file = EMPTY_FILE;
     result
 }
@@ -1143,8 +1167,9 @@ fn open_from_location(mut location: FileLocation, flags: u32, mode: u32) -> i32 
     file.buffer = core::ptr::null_mut();
     file.capacity = 0;
 
-    if writable && !directory {
-        let buffer = match arena::allocate(FILE_BUFFER_SIZE, 16) {
+    if writable && !directory && size > 0 {
+        let capacity = size as usize;
+        let buffer = match arena::allocate(capacity, 16) {
             Some(buffer) => buffer,
             None => {
                 file.used = false;
@@ -1152,15 +1177,13 @@ fn open_from_location(mut location: FileLocation, flags: u32, mode: u32) -> i32 
             }
         };
 
-        if size > 0 {
-            if let Err(error) = fs::read_file(&location, &mut buffer[..size as usize]) {
-                file.used = false;
-                return transfer_errno(error);
-            }
+        if let Err(error) = fs::read_file(&location, &mut buffer[..capacity]) {
+            file.used = false;
+            return transfer_errno(error);
         }
 
         file.buffer = buffer.as_mut_ptr();
-        file.capacity = FILE_BUFFER_SIZE;
+        file.capacity = capacity;
     }
 
     if file.append {
@@ -1889,6 +1912,45 @@ pub fn read(fd: u32, pointer: u32, count: u32) -> i32 {
     read as i32
 }
 
+/// Обеспечивает буфер файла ёмкостью не меньше `needed` байт.
+fn ensure_file_capacity(file: &mut File, needed: usize) -> Result<(), i32> {
+    if needed > FILE_BUFFER_SIZE {
+        return Err(-errno::EFBIG);
+    }
+
+    if needed <= file.capacity && !file.buffer.is_null() {
+        return Ok(());
+    }
+
+    let mut capacity = needed.max(4096);
+
+    if file.capacity > 0 {
+        capacity = capacity.max(file.capacity.saturating_mul(2));
+    }
+
+    capacity = capacity.min(FILE_BUFFER_SIZE);
+
+    let Some(buffer) = arena::allocate(capacity, 16) else {
+        return Err(-errno::ENOMEM);
+    };
+
+    let old = file.buffer;
+    let old_capacity = file.capacity;
+
+    if !old.is_null() {
+        let copy = (file.length as usize).min(old_capacity).min(capacity);
+        if copy > 0 {
+            unsafe {
+                core::ptr::copy_nonoverlapping(old, buffer.as_mut_ptr(), copy);
+            }
+        }
+    }
+
+    file.buffer = buffer.as_mut_ptr();
+    file.capacity = capacity;
+    Ok(())
+}
+
 /// `write(fd, buffer, count)`.
 pub fn write(fd: u32, pointer: u32, count: u32) -> i32 {
     let Some(description) = fd_description(fd) else {
@@ -1913,10 +1975,6 @@ pub fn write(fd: u32, pointer: u32, count: u32) -> i32 {
         return pipe_write(description as usize, pointer, count);
     }
 
-    if file.buffer.is_null() {
-        return -errno::EBADF;
-    }
-
     if count == 0 {
         return 0;
     }
@@ -1931,19 +1989,19 @@ pub fn write(fd: u32, pointer: u32, count: u32) -> i32 {
 
     let count = count as usize;
 
-    if file.offset > file.capacity as u64
-        || count > file.capacity
-        || file.offset as usize + count > file.capacity
-    {
-        return -errno::EFBIG;
-    }
-
     if file.append {
         file.offset = file.length;
     }
 
     let start = file.offset as usize;
-    let end = start + count;
+    let end = match start.checked_add(count) {
+        Some(end) => end,
+        None => return -errno::EFBIG,
+    };
+
+    if let Err(error) = ensure_file_capacity(file, end) {
+        return error;
+    }
 
     let source = unsafe {
         core::slice::from_raw_parts(pointer as *const u8, count)
@@ -3943,14 +4001,12 @@ fn ftruncate_common(fd: u32, length: u64) -> i32 {
         return -errno::EBADF;
     }
 
-    if file.buffer.is_null() {
-        return -errno::EINVAL;
-    }
-
     let length = length as usize;
 
-    if length > file.capacity {
-        return -errno::EFBIG;
+    if length > file.capacity || file.buffer.is_null() {
+        if let Err(error) = ensure_file_capacity(file, length) {
+            return error;
+        }
     }
 
     if length as u64 != file.length {

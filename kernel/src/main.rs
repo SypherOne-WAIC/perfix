@@ -61,6 +61,7 @@ mod timer;
 mod browser;
 mod http;
 mod pfpak;
+mod host;
 
 
 #[unsafe(no_mangle)]

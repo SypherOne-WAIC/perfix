@@ -991,6 +991,17 @@ pub extern "C" fn syscall_handler(frame: *mut u32) {
 
             registers[7] = result as u32;
         }
+        // Хост-вызовы ring-3 программам: EBX — операция, ECX — аргумент.
+        // 0 — проверка elevation, 1 — HTTP-загрузка (см. host.rs).
+        0x505 => {
+            registers[7] = crate::host::syscall(
+                registers[4] as usize,
+                registers[6] as usize,
+                registers[5] as usize,
+                registers[1] as usize,
+                registers[0] as usize,
+            ) as u32;
+        }
         // PCM-вывод: EBX — буфер с чередующимися i16, ECX — размер.
         // EBX = 0 останавливает поток. Вызов неблокирующий.
         0x502 => {
