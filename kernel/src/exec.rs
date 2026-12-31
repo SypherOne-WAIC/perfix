@@ -32,7 +32,7 @@ use crate::vga;
 /// памяти, сколько нужно, из [`arena`], поэтому на машине с малым
 /// объёмом RAM загрузка маленькой программы не требует мегабайтов.
 const ELF_BUFFER_SIZE: usize = 4 * 1024 * 1024;
-const PROGRAM_STACK_SIZE: usize = 256 * 1024;
+const PROGRAM_STACK_SIZE: usize = 512 * 1024;
 
 const PAGE_SIZE: u32 = 4096;
 
@@ -58,7 +58,7 @@ const PROGRAM_MAX_VADDR: u32 = 0xE000_0000;
 /// блок TLS. Физические страницы выделяются по мере роста `brk`, а не все
 /// 8 МиБ сразу — на машинах с малым объёмом RAM это критично.
 const HEAP_VADDR: u32 = 0x4000_0000;
-const HEAP_SIZE: u32 = 8 * 1024 * 1024;
+const HEAP_SIZE: u32 = 32 * 1024 * 1024;
 
 const FRAME_CEILING: u32 = 0x0FC0_0000; // 252 MiB (ниже identity-map 256 MiB)
 /// Запас в верхней части RAM; кадры выделяются ниже него.
@@ -74,15 +74,31 @@ static mut LAST_EXIT_CODE: i32 = 0;
 static mut SPAWN_DEPTH: usize = 0;
 /// Запустился ли дочерний ELF (а не упал на загрузке).
 static mut SPAWN_ENTERED: bool = false;
+/// Последний запуск `run_loaded` не смог загрузить ELF.
+static mut LOAD_FAILED: bool = false;
 /// Максимальная глубина вложенного запуска.
 const SPAWN_MAX_DEPTH: usize = 8;
 /// Программа запущена из графической оболочки: вывод в VGA не нужен.
 static mut SILENT: bool = false;
+/// Синхронный запуск выполняется внутри системного вызова пользовательского
+/// pdesk: кадры родителя уже заняты, поэтому нельзя сбрасывать аллокатор.
+static mut NESTED_FRAMES: bool = false;
+
+/// Включает/выключает сохранение кадров для вложенного синхронного запуска.
+pub fn set_nested_frames(value: bool) -> bool {
+    unsafe {
+        let previous = NESTED_FRAMES;
+        NESTED_FRAMES = value;
+        previous
+    }
+}
 static mut OUT_ROW: usize = 0;
 static mut OUT_COL: usize = 0;
 /// Разбор escape-последовательностей в выводе программы.
 static mut ESC_STATE: u8 = 0;
 static mut ESC_PARAM: u32 = 0;
+static mut ESC_PARAM2: u32 = 0;
+static mut ESC_HAS_PARAM2: bool = false;
 static mut FRAME_NEXT: u32 = 0;
 static mut FRAME_FLOOR_CURRENT: u32 = 0;
 /// Освобождённые физические кадры, которые можно выдать повторно.
@@ -381,7 +397,12 @@ pub fn run_path(path: &[u8]) -> i32 {
     }
 
     let _ = result;
-    0
+
+    if unsafe { LOAD_FAILED } {
+        -2
+    } else {
+        0
+    }
 }
 
 /// Запускает дочернюю ELF-программу синхронно (syscall 0x501).
@@ -492,9 +513,18 @@ fn run_loaded(
     // не проходя через POSIX execve. Раскрываем конечную ссылку в
     // отдельном кадре стека, чтобы `exec uname` находил
     // `/bin/uname -> toybox`, а argv[0] сохранял исходное имя программы.
+    unsafe {
+        LOAD_FAILED = false;
+    }
+
     let source = match fs::resolve_path(location, true, 0, 0, &[0]) {
         Ok(resolved) => resolved,
-        Err(error) => return fail(start_row, error.message()),
+        Err(error) => {
+            unsafe {
+                LOAD_FAILED = true;
+            }
+            return fail(start_row, error.message());
+        }
     };
     let loaded = match load_program(
         &source,
@@ -504,7 +534,12 @@ fn run_loaded(
         crate::process::Style::Sync,
     ) {
         Ok(loaded) => loaded,
-        Err(error) => return fail(start_row, error.message),
+        Err(error) => {
+            unsafe {
+                LOAD_FAILED = true;
+            }
+            return fail(start_row, error.message);
+        }
     };
 
     let parent_pid = crate::process::current_pid();
@@ -597,7 +632,7 @@ fn load_image(
 
     // Вложенный запуск не должен сбрасывать аллокатор кадров к верху
     // RAM: иначе дочерний ELF получит те же кадры, что и родитель.
-    if nested {
+    if nested || unsafe { NESTED_FRAMES } {
         let floor = arena::next();
 
         unsafe {
@@ -763,15 +798,18 @@ pub fn spawn_async(path: &[u8]) -> i32 {
     ) else {
         return -2;
     };
+    let Ok(source) = fs::resolve_path(&location, true, 0, 0, &[0]) else {
+        return -2;
+    };
 
-    if fs::file_size(&location).is_err() {
+    if fs::file_size(&source).is_err() {
         return -2;
     }
 
     let parent_space = crate::process::space_of(crate::process::current_pid());
     let mark = arena::mark();
     let result = load_program(
-        &location,
+        &source,
         &[],
         &[],
         true,
@@ -780,6 +818,60 @@ pub fn spawn_async(path: &[u8]) -> i32 {
     arena::release(mark);
 
     // Загрузка шла в адресном пространстве ребёнка.
+    if parent_space >= 0 {
+        paging::activate_space(parent_space as usize);
+    } else {
+        paging::activate_kernel_space();
+    }
+
+    match result {
+        Ok(loaded) => loaded.pid as i32,
+        Err(error) => error.errno,
+    }
+}
+
+/// Запускает ELF-команду оболочки асинхронно, передавая ей аргументы.
+///
+/// Возвращает PID ребёнка или отрицательный errno. Используется
+/// пользовательским pdesk для сеанса интерактивной программы в pterm.
+pub fn spawn_async_command(command: &[u8]) -> i32 {
+    let mut resolved_path = [0u8; 512];
+    let Some((path_length, arguments)) =
+        crate::shell::resolve_program_command(command, &mut resolved_path)
+    else {
+        return -2;
+    };
+
+    let mut resolved = [0u8; 512];
+    let Ok(location) = crate::shell::parse_file_location(
+        &resolved_path[..path_length],
+        &mut resolved,
+    ) else {
+        return -2;
+    };
+    let Ok(source) = fs::resolve_path(&location, true, 0, 0, &[0]) else {
+        return -2;
+    };
+
+    if fs::file_size(&source).is_err() {
+        return -2;
+    }
+
+    let parent_space = crate::process::space_of(crate::process::current_pid());
+    let mark = arena::mark();
+    let mut argv_storage: [&[u8]; 64] = [&[]; 64];
+    // argv[0] — имя из команды (например, `/bin/echo`), а не цель
+    // символической ссылки: toybox выбирает апплет по argv[0].
+    let argv_count = split_program_argv(location.path(), arguments, &mut argv_storage);
+    let result = load_program(
+        &source,
+        &argv_storage[..argv_count],
+        &[],
+        true,
+        crate::process::Style::Scheduled,
+    );
+    arena::release(mark);
+
     if parent_space >= 0 {
         paging::activate_space(parent_space as usize);
     } else {
@@ -2768,7 +2860,14 @@ fn emit(bytes: &[u8]) {
         return;
     }
 
-    if unsafe { SILENT } {
+    // Сеанс пользовательского pdesk: вывод копится в кольце, которое
+    // забирает ring-3 оболочка.
+    if crate::pterm::userspace_session_active() {
+        crate::pterm::userspace_session_write(bytes);
+        return;
+    }
+
+    if unsafe { SILENT } && !vga::is_capturing() {
         return;
     }
 
@@ -2801,24 +2900,41 @@ fn emit(bytes: &[u8]) {
                     if byte == b'[' {
                         ESC_STATE = 2;
                         ESC_PARAM = 0;
+                        ESC_PARAM2 = 0;
+                        ESC_HAS_PARAM2 = false;
                     } else {
                         ESC_STATE = 0;
                     }
                 }
                 2 | 3 => {
                     if byte.is_ascii_digit() {
-                        ESC_PARAM = ESC_PARAM
-                            .saturating_mul(10)
-                            .saturating_add((byte - b'0') as u32);
+                        if ESC_HAS_PARAM2 {
+                            ESC_PARAM2 = ESC_PARAM2
+                                .saturating_mul(10)
+                                .saturating_add((byte - b'0') as u32);
+                        } else {
+                            ESC_PARAM = ESC_PARAM
+                                .saturating_mul(10)
+                                .saturating_add((byte - b'0') as u32);
+                        }
                         ESC_STATE = 3;
                     } else if byte == b';' {
+                        ESC_HAS_PARAM2 = true;
+                        ESC_PARAM2 = 0;
+                        ESC_STATE = 2;
+                    } else if byte == b'?' {
+                        // Private-режимы (?25l и т.п.) на консоли не нужны.
                         ESC_PARAM = 0;
                         ESC_STATE = 2;
                     } else {
                         let param = ESC_PARAM;
+                        let param2 = ESC_PARAM2;
+                        let has2 = ESC_HAS_PARAM2;
                         ESC_STATE = 0;
                         ESC_PARAM = 0;
-                        escape_command(byte, param);
+                        ESC_PARAM2 = 0;
+                        ESC_HAS_PARAM2 = false;
+                        escape_command(byte, param, param2, has2);
                     }
                 }
                 _ => ESC_STATE = 0,
@@ -2829,7 +2945,7 @@ fn emit(bytes: &[u8]) {
 
 /// Выполняет простую VT100-последовательность, которую использует
 /// readline MicroPython и другие консольные программы.
-unsafe fn escape_command(command: u8, param: u32) {
+unsafe fn escape_command(command: u8, param: u32, param2: u32, has2: bool) {
     unsafe {
         match command {
             b'D' => move_cursor_back(param.max(1) as usize),
@@ -2843,9 +2959,13 @@ unsafe fn escape_command(command: u8, param: u32) {
                 }
             }
             b'H' | b'f' => {
-                OUT_ROW = 0;
-                OUT_COL = 0;
+                let row = param.max(1) as usize - 1;
+                let col = if has2 { param2.max(1) as usize - 1 } else { 0 };
+                OUT_ROW = row.min(vga::height().saturating_sub(1));
+                OUT_COL = col.min(vga::width().saturating_sub(1));
             }
+            b'm' => {}
+            b'h' | b'l' => {}
             b'K' => match param {
                 0 => erase_to_end(),
                 1 => {

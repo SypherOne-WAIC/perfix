@@ -235,6 +235,19 @@ pub fn current_foreground() -> u32 {
     foreground_pgrp()
 }
 
+/// Меняет foreground-группу терминала и возвращает прежнюю.
+///
+/// Используется ядром для сеанса интерактивной программы в пользовательском
+/// pdesk, чтобы управляющие символы терминала (Ctrl+C) адресовались только
+/// этой программе, а не группе оболочки.
+pub fn set_foreground_pgrp(pgrp: u32) -> u32 {
+    unsafe {
+        let previous = FOREGROUND;
+        FOREGROUND = pgrp;
+        previous
+    }
+}
+
 fn current_pgrp() -> u32 {
     process::current_pgrp().max(0) as u32
 }
@@ -580,7 +593,7 @@ fn raw_input(byte: u8) {
 
 /// Применяет входные флаги (`IGNCR`, `ICRNL`, `INLCR`) и передаёт байт
 /// line discipline.
-fn feed_byte(mut byte: u8) {
+pub(crate) fn feed_byte(mut byte: u8) {
     let state = termios();
 
     unsafe {
@@ -629,7 +642,7 @@ fn feed_byte(mut byte: u8) {
     }
 }
 
-fn key_to_bytes(key: keyboard::Key) -> ([u8; 8], usize) {
+pub(crate) fn key_to_bytes(key: keyboard::Key) -> ([u8; 8], usize) {
     use keyboard::Key;
 
     let mut bytes = [0u8; 8];
@@ -710,6 +723,12 @@ pub fn input_ready() -> bool {
 
 /// Забирает накопившиеся события клавиатуры в очередь терминала.
 pub fn poll_input() {
+    // В сеансе пользовательского pdesk клавиатуру забирает сама
+    // оболочка через хост-вызов и передаёт сюда через `feed_key`.
+    if crate::pterm::userspace_session_active() {
+        return;
+    }
+
     loop {
         // Во время интерактивного сеанса в pterm рабочий стол должен
         // оставаться живым: этот шаг обслуживает мышь и перерисовку, а
@@ -782,7 +801,10 @@ fn foreground_gate(signal: u32, block_means_error: bool) -> i32 {
 }
 
 fn wait_slice() {
-    crate::pterm::pump_desktop_events();
+    if !crate::pterm::userspace_session_active() {
+        crate::pterm::pump_desktop_events();
+    }
+
     process::yield_now();
     unsafe {
         core::arch::asm!("pause", options(nomem, nostack, preserves_flags));

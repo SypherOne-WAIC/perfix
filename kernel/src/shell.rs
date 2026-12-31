@@ -981,6 +981,36 @@ pub(crate) fn resolve_program(input: &[u8], out: &mut [u8; PATH_MAX]) -> Option<
     find_executable(input, out)
 }
 
+/// Разбирает команду так же, как [`run_program`], но не запускает её.
+///
+/// Возвращает длину пути программы в `out` и срез аргументов после имени.
+pub(crate) fn resolve_program_command<'a>(
+    input: &'a [u8],
+    out: &mut [u8; PATH_MAX],
+) -> Option<(usize, &'a [u8])> {
+    let input = trim_ascii_space(input);
+
+    if let Some(argument) = command_arg(input, b"exec")
+        .or_else(|| command_arg(input, b"run"))
+    {
+        if argument.is_empty() {
+            return None;
+        }
+
+        let (program, program_args) = split_first_space(argument);
+        let length = find_executable(program, out)?;
+        return Some((length, program_args));
+    }
+
+    let length = find_executable(input, out)?;
+    let split = input
+        .iter()
+        .position(|&byte| byte == b' ' || byte == b'\t')
+        .unwrap_or(input.len());
+    let arguments = trim_ascii_space(&input[split..]);
+    Some((length, arguments))
+}
+
 fn find_executable(input: &[u8], out: &mut [u8; PATH_MAX]) -> Option<usize> {
     let name = match input.iter().position(|&byte| byte == b' ' || byte == b'\t') {
         Some(index) => &input[..index],
@@ -1415,7 +1445,11 @@ pub fn execute(input: &[u8], row: &mut usize) -> i32 {
         crate::paging::test_page_fault();
     }
 
-    if let Some(argument) = command_arg(input, b"tedit") {
+    // Если установлен userspace-редактор /bin/tedit, запускаем его как
+    // обычную ELF-программу; встроенный редактор остаётся для live-режима.
+    if let Some(argument) = command_arg(input, b"tedit")
+        .filter(|_| !executable_exists(b"/bin/tedit"))
+    {
         let mut message = [b' '; 80];
         let mut len = 0usize;
         let mut path = [0u8; PATH_MAX];
@@ -1565,7 +1599,9 @@ pub fn execute(input: &[u8], row: &mut usize) -> i32 {
         return 0;
     }
 
-    if let Some(argument) = command_arg(input, b"pfpak") {
+    if let Some(argument) = command_arg(input, b"pfpak")
+        .filter(|_| !executable_exists(b"/bin/pfpak"))
+    {
         // pfpak печатает переменное число строк; запас в две строки
         // оставляет место для сообщения об ошибке и приглашения.
         make_room(row, 3);

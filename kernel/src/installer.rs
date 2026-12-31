@@ -15,9 +15,13 @@ use crate::disk::{self, DiskPartition, FsKind};
 use crate::fs::ext4::{AtaDevice, Ext4};
 
 /// Сколько Multiboot-модулей запоминаем.
-const MAX_MODULES: usize = 8;
+const MAX_MODULES: usize = 16;
 /// Маркер сжатого Multiboot-модуля `/bin/toybox`.
 const TOYBOX_MAGIC: &[u8] = b"PERFTOY1";
+/// Маркеры пользовательских ELF-модулей установщика.
+const TEDIT_MAGIC: &[u8] = b"PERFTED1";
+const PFPAK_MAGIC: &[u8] = b"PERFPFK1";
+const PDESK_MAGIC: &[u8] = b"PERFDSK1";
 /// Маркер сжатого tar-архива musl (`/usr/include` и `/usr/lib`).
 const MUSL_MAGIC: &[u8] = b"PERFMUS1";
 /// Предел размера файла при распаковке встроенного musl: `libc.a`
@@ -393,6 +397,11 @@ fn toybox_payload() -> Option<&'static [u8]> {
 fn musl_payload() -> Option<&'static [u8]> {
     find_module(|bytes| payload_after_magic(MUSL_MAGIC, bytes).is_some())
         .and_then(|bytes| payload_after_magic(MUSL_MAGIC, bytes))
+}
+
+fn marked_payload(magic: &[u8]) -> Option<&'static [u8]> {
+    find_module(|bytes| payload_after_magic(magic, bytes).is_some())
+        .and_then(|bytes| payload_after_magic(magic, bytes))
 }
 
 fn boot_image_payload() -> Option<&'static [u8]> {
@@ -947,6 +956,9 @@ pub fn install_with_format(
     let shell = shell_payload();
     let toybox = toybox_payload();
     let musl = musl_payload();
+    let tedit = marked_payload(TEDIT_MAGIC);
+    let pfpak = marked_payload(PFPAK_MAGIC);
+    let pdesk = marked_payload(PDESK_MAGIC);
 
     if boot_image.len() < 512 {
         return Err(InstallError::NoPayload);
@@ -1094,6 +1106,25 @@ pub fn install_with_format(
     if let Some(musl) = musl {
         install_musl(&filesystem, musl)
             .map_err(|_| InstallError::SystemFilesWriteFailed)?;
+    }
+
+    // Пользовательские программы Perfix: tedit, pfpak и pdesk.
+    for (path, data) in [
+        (&b"/bin/tedit"[..], tedit),
+        (&b"/bin/pfpak"[..], pfpak),
+        (&b"/bin/pdesk"[..], pdesk),
+    ] {
+        if let Some(data) = data {
+            filesystem
+                .ensure_directory_path(b"/bin")
+                .map_err(|_| InstallError::SystemFilesWriteFailed)?;
+            filesystem
+                .write_file_path(path, data)
+                .map_err(|_| InstallError::SystemFilesWriteFailed)?;
+            filesystem
+                .set_mode_path(path, 0o755)
+                .map_err(|_| InstallError::SystemFilesWriteFailed)?;
+        }
     }
 
     // Часовой пояс, выбранный при установке. Ядро читает его при

@@ -1,0 +1,14 @@
+[package]
+name = "pfpak"
+version = "0.4.2"
+edition = "2024"
+
+[lib]
+name = "pfpak"
+crate-type = ["staticlib"]
+path = "src/lib.rs"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = false

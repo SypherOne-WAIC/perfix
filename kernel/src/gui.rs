@@ -14,7 +14,7 @@ use core::arch::asm;
 use crate::{keyboard, mouse, pterm, shell, vga};
 
 /// Реализация платформы pdesk на железе Perfix.
-struct KernelPlatform;
+pub(crate) struct KernelPlatform;
 
 impl pdesk::Platform for KernelPlatform {
     fn screen_size(&mut self) -> (i32, i32) {
@@ -272,8 +272,30 @@ impl pdesk::Platform for KernelPlatform {
     ) -> Result<usize, &'static [u8]> {
         let mut resolved = [0u8; 512];
         let location = shell::parse_file_location(path, &mut resolved)?;
-        let mut entries = [crate::fileops::Entry::EMPTY; 160];
-        let count = crate::fileops::list(&location, &mut entries)?;
+        // Список каталога может занимать десятки КиБ: держим его в арене,
+        // чтобы не переполнить 32-КиБ стек ядра при вызове из ring 3.
+        let mark = crate::arena::mark();
+        let size = 160 * core::mem::size_of::<crate::fileops::Entry>();
+        let Some(bytes) = crate::arena::allocate(size, 4) else {
+            return Err(b"not enough memory");
+        };
+        let entries = unsafe {
+            core::slice::from_raw_parts_mut(
+                bytes.as_mut_ptr() as *mut crate::fileops::Entry,
+                160,
+            )
+        };
+        for entry in entries.iter_mut() {
+            *entry = crate::fileops::Entry::EMPTY;
+        }
+        let result = crate::fileops::list(&location, entries);
+        let count = match result {
+            Ok(count) => count,
+            Err(message) => {
+                crate::arena::release(mark);
+                return Err(message);
+            }
+        };
         let copy = count.min(out.len());
 
         for index in 0..copy {
@@ -285,6 +307,7 @@ impl pdesk::Platform for KernelPlatform {
             out[index].size = entries[index].size;
         }
 
+        crate::arena::release(mark);
         Ok(copy)
     }
 

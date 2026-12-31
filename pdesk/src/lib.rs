@@ -30,6 +30,7 @@ pub mod cursor;
 pub mod dock;
 pub mod editor;
 pub mod fmgr;
+pub mod hostabi;
 pub mod installer;
 pub mod store;
 pub mod mp3;
@@ -2232,8 +2233,12 @@ impl Desktop {
         }
 
         // tedit в pterm открывает графический редактор, а не консольный.
+        // Если /bin/tedit установлен (ring 3), команда идёт обычным путём
+        // интерактивной программы и работает в окне терминала.
         if let Some(argument) = command_argument(command, b"tedit") {
-            return self.open_editor(platform, argument);
+            if !platform.is_interactive_command(command) {
+                return self.open_editor(platform, argument);
+            }
         }
 
         // pview в pterm открывает графический просмотрщик изображений.
@@ -3420,6 +3425,11 @@ static mut ACTIVE_DESKTOP: *mut Desktop = core::ptr::null_mut();
 /// Поэтому состояние оболочки хранится вне стека.
 static mut DESKTOP_STORAGE: core::mem::MaybeUninit<Desktop> =
     core::mem::MaybeUninit::uninit();
+
+/// Активен ли рабочий стол в этом экземпляре pdesk.
+pub(crate) fn desktop_active() -> bool {
+    unsafe { !ACTIVE_DESKTOP.is_null() }
+}
 
 /// Выполняет один шаг рабочего стола из SDK-сессии.
 pub(crate) fn pump_desktop(platform: &mut dyn Platform) {

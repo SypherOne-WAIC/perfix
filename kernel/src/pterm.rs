@@ -33,6 +33,140 @@ pub fn session_active() -> bool {
     unsafe { SESSION_ACTIVE }
 }
 
+/// Буфер вывода интерактивной программы пользовательского pdesk.
+///
+/// Пока ring-3 pdesk показывает сеанс pterm, вывод дочерней программы
+/// попадает сюда, а оболочка забирает его через хост-вызов `0x510`.
+const USERS_RING_SIZE: usize = 64 * 1024;
+static mut USERS_ACTIVE: bool = false;
+static mut USERS_PID: u32 = 0;
+static mut USERS_PARENT: u32 = 0;
+static mut USERS_RING: [u8; USERS_RING_SIZE] = [0; USERS_RING_SIZE];
+static mut USERS_HEAD: usize = 0;
+static mut USERS_TAIL: usize = 0;
+static mut USERS_LEN: usize = 0;
+static mut USERS_PREV_FOREGROUND: u32 = 0;
+
+/// Идёт ли сейчас сеанс интерактивной программы пользовательского pdesk.
+pub fn userspace_session_active() -> bool {
+    unsafe { USERS_ACTIVE }
+}
+
+/// Запускает сеанс: дочерний процесс уже создан (или это локальный cat).
+pub fn userspace_session_begin(pid: u32) {
+    unsafe {
+        USERS_ACTIVE = true;
+        USERS_PID = pid;
+        USERS_PARENT = crate::process::current_pid();
+        USERS_HEAD = 0;
+        USERS_TAIL = 0;
+        USERS_LEN = 0;
+        USERS_PREV_FOREGROUND = 0;
+    }
+}
+
+/// Делает группу дочерней программы foreground-группой терминала на время
+/// сеанса и запоминает прежнюю для восстановления в `userspace_session_end`.
+pub fn userspace_session_set_foreground(pgrp: u32) {
+    unsafe {
+        USERS_PREV_FOREGROUND = crate::tty::set_foreground_pgrp(pgrp);
+    }
+}
+
+/// Завершает сеанс пользовательского pdesk.
+pub fn userspace_session_end() {
+    unsafe {
+        if USERS_PREV_FOREGROUND != 0 {
+            crate::tty::set_foreground_pgrp(USERS_PREV_FOREGROUND);
+            USERS_PREV_FOREGROUND = 0;
+        }
+
+        USERS_ACTIVE = false;
+        USERS_PID = 0;
+        USERS_PARENT = 0;
+        USERS_HEAD = 0;
+        USERS_TAIL = 0;
+        USERS_LEN = 0;
+    }
+}
+
+/// PID дочерней программы сеанса; 0 — локальный `cat`.
+pub fn userspace_session_pid() -> u32 {
+    unsafe { USERS_PID }
+}
+
+/// Отмечает, что дочерняя программа сеанса завершилась, сохраняя
+/// накопленный вывод до вызова [`userspace_session_end`].
+pub fn userspace_session_done() {
+    unsafe {
+        USERS_PID = 0;
+    }
+}
+
+/// Забирает накопленный вывод программы.
+pub fn userspace_session_read(out: &mut [u8]) -> usize {
+    unsafe {
+        let mut written = 0usize;
+
+        while written < out.len() && USERS_LEN > 0 {
+            out[written] = USERS_RING[USERS_HEAD];
+            USERS_HEAD = (USERS_HEAD + 1) % USERS_RING_SIZE;
+            USERS_LEN -= 1;
+            written += 1;
+        }
+
+        written
+    }
+}
+
+/// Принимает вывод программы в кольцевой буфер.
+pub fn userspace_session_write(bytes: &[u8]) {
+    if !userspace_session_active() {
+        return;
+    }
+
+    let mut consumed = 0usize;
+
+    while consumed < bytes.len() {
+        let (space, tail, active_parent) = unsafe {
+            (
+                USERS_RING_SIZE - USERS_LEN,
+                USERS_TAIL,
+                crate::process::current_pid() == USERS_PARENT,
+            )
+        };
+
+        if space == 0 {
+            // Буфер заполнен: отдаём процессор оболочке, чтобы она
+            // забрала накопленный вывод. Сама оболочка писать сюда не
+            // должна, иначе получится взаимная блокировка.
+            if active_parent || !userspace_session_active() {
+                return;
+            }
+
+            crate::process::yield_now();
+            continue;
+        }
+
+        let chunk = (bytes.len() - consumed).min(space);
+        let first = chunk.min(USERS_RING_SIZE - tail);
+        unsafe {
+            USERS_RING[tail..tail + first]
+                .copy_from_slice(&bytes[consumed..consumed + first]);
+
+            if chunk > first {
+                USERS_RING[..chunk - first]
+                    .copy_from_slice(&bytes[consumed + first..consumed + chunk]);
+            }
+
+            USERS_TAIL = (tail + chunk) % USERS_RING_SIZE;
+            USERS_LEN += chunk;
+        }
+
+        consumed += chunk;
+    }
+}
+
 /// Принимает вывод интерактивной программы и перерисовывает окно.
 pub fn session_write(bytes: &[u8]) {
     if !session_active() {

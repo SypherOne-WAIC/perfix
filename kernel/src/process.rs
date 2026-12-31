@@ -553,6 +553,30 @@ pub fn setsid() -> i32 {
     unsafe { CURRENT as i32 }
 }
 
+/// Выделяет процессу собственную группу процессов (`pgrp = pid`).
+///
+/// Нужно для интерактивных программ, запущенных из пользовательского
+/// pdesk: они не должны делить группу с оболочкой, иначе Ctrl+C через
+/// терминал завершит и саму оболочку.
+pub fn create_process_group(pid: u32) -> bool {
+    unsafe {
+        let Some(index) = find(pid) else {
+            return false;
+        };
+        let process = slot(index);
+
+        if matches!((*process).state, State::Free | State::Zombie) {
+            return false;
+        }
+
+        (*process).pgrp = pid;
+        (*process).group_orphaned = false;
+    }
+
+    refresh_orphaned_groups();
+    true
+}
+
 /// `setpgid(pid, pgid)` (номер Linux i386 57).
 pub fn setpgid(pid: i32, pgid: i32) -> i32 {
     if pgid < 0 {
