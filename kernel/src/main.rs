@@ -62,7 +62,7 @@ mod browser;
 mod http;
 mod pfpak;
 mod host;
-
+mod pdesk_host;
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn memset(
@@ -382,7 +382,32 @@ auth::init();
 // установленной системе pdesk сам показывает экран входа; если графика
 // недоступна или пользователь нажал Esc, ниже остаётся текстовый login.
 if vga::is_graphics() {
-    let _ = gui::run();
+    // Графическая оболочка живёт в ring 3 (/bin/pdesk). Если её нет на
+    // диске (установочный носитель) или ELF не загрузился, остаётся
+    // встроенная копия gui::run().
+    vga::hide_cursor();
+    mouse::set_bounds(vga::pixel_width(), vga::pixel_height());
+    let mark = arena::mark();
+    let width = vga::pixel_width();
+    let height = vga::pixel_height();
+    let shadow_size = width
+        .checked_mul(height)
+        .and_then(|pixels| pixels.checked_mul(4));
+    let mut shadow_active = false;
+    if let Some(size) = shadow_size {
+        if let Some(buffer) = arena::allocate(size, 4) {
+            shadow_active = vga::gui_shadow_begin(width, height, buffer);
+        }
+    }
+    let started = exec::run_path(b"/bin/pdesk");
+    if shadow_active {
+        vga::gui_shadow_end();
+    }
+    arena::release(mark);
+    vga::clear_screen();
+    if started != 0 {
+        let _ = gui::run();
+    }
 }
 
 if auth::login_required() && !auth::logged_in() {

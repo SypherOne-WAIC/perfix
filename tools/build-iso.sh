@@ -146,6 +146,7 @@ bash "$ROOT/tools/build-plibc-csrc.sh"
 SKIP_PLIBC=1 bash "$ROOT/tools/build-sh.sh"
 SKIP_PLIBC=1 bash "$ROOT/tools/build-tedit.sh"
 SKIP_PLIBC=1 bash "$ROOT/tools/build-pfpak.sh"
+SKIP_PLIBC=1 bash "$ROOT/tools/build-pdesk.sh"
 
 echo "[4/6] Подготовка каталога ISO и установщика"
 cp "$ELF" "$BUILD_DIR/iso/boot/perfix.elf"
@@ -159,6 +160,7 @@ cp "$BOOT_IMG" "$BUILD_DIR/iso/boot/boot.img"
 cp "$BUILD_DIR/bin/sh.elf" "$BUILD_DIR/iso/boot/sh.elf"
 { printf 'PERFTED1'; cat "$BUILD_DIR/bin/tedit.elf"; } > "$BUILD_DIR/iso/boot/tedit.elf"
 { printf 'PERFPFK1'; cat "$BUILD_DIR/bin/pfpak.elf"; } > "$BUILD_DIR/iso/boot/pfpak.elf"
+{ printf 'PERFDSK1'; cat "$BUILD_DIR/bin/pdesk.elf"; } > "$BUILD_DIR/iso/boot/pdesk.elf"
 
 # Полезная нагрузка установщика: toybox (сжатый gzip) и статический
 # тулчейн musl (include + lib в tar.gz). Маркеры позволяют ядру
@@ -215,6 +217,7 @@ menuentry "Perfix" {
     module /boot/musl.tar.gz
     module /boot/tedit.elf
     module /boot/pfpak.elf
+    module /boot/pdesk.elf
     boot
 }
 
@@ -230,6 +233,7 @@ menuentry "Perfix (1920x1080)" {
     module /boot/musl.tar.gz
     module /boot/tedit.elf
     module /boot/pfpak.elf
+    module /boot/pdesk.elf
     boot
 }
 
@@ -245,6 +249,7 @@ menuentry "Perfix (800x600)" {
     module /boot/musl.tar.gz
     module /boot/tedit.elf
     module /boot/pfpak.elf
+    module /boot/pdesk.elf
     boot
 }
 
@@ -260,6 +265,7 @@ menuentry "Perfix (1024x768, 16-bit)" {
     module /boot/musl.tar.gz
     module /boot/tedit.elf
     module /boot/pfpak.elf
+    module /boot/pdesk.elf
     boot
 }
 
@@ -275,6 +281,7 @@ menuentry "Perfix (1024x768, 24-bit)" {
     module /boot/musl.tar.gz
     module /boot/tedit.elf
     module /boot/pfpak.elf
+    module /boot/pdesk.elf
     boot
 }
 
@@ -290,6 +297,7 @@ menuentry "Perfix (800x600, 16-bit)" {
     module /boot/musl.tar.gz
     module /boot/tedit.elf
     module /boot/pfpak.elf
+    module /boot/pdesk.elf
     boot
 }
 
@@ -305,6 +313,7 @@ menuentry "Perfix (VGA text mode)" {
     module /boot/musl.tar.gz
     module /boot/tedit.elf
     module /boot/pfpak.elf
+    module /boot/pdesk.elf
     boot
 }
 EOF

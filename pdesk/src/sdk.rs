@@ -743,6 +743,26 @@ pub fn run(
     result
 }
 
+/// Запускает программу по пути, когда манифест приложения неизвестен.
+///
+/// Используется хост-вызовом `0x510`: ring-3 pdesk передаёт только путь
+/// ELF, а ядро создаёт для него такую же графическую сессию SDK.
+pub fn run_executable(
+    platform: &mut dyn Platform,
+    executable: &[u8],
+    screen_width: i32,
+    screen_height: i32,
+) -> i32 {
+    let mut app = ExternalApp::EMPTY;
+    let name = basename(executable);
+    app.name_len = copy_into(&mut app.name, name);
+    app.id_len = copy_into(&mut app.id, name);
+    app.executable_len = copy_into(&mut app.executable, executable);
+    app.show_in_dock = false;
+    app.show_in_perforator = false;
+    run(platform, &app, screen_width, screen_height)
+}
+
 /// Обработчик системного вызова `int 0x80` с номером [`SYS_PDESK`].
 ///
 /// # Safety
@@ -1401,7 +1421,10 @@ impl Session {
         self.mouse = mouse;
 
         // Нажатие мимо окна передаёт управление рабочему столу.
-        if ((left_is && !left_was) || (right_is && !right_was))
+        // Если рабочий стол ещё не активен (сессия запущена из ring-3
+        // pdesk через хост-вызов), окно остаётся модальным.
+        if crate::desktop_active()
+            && ((left_is && !left_was) || (right_is && !right_was))
             && !self.window.contains(mouse.x, mouse.y)
         {
             self.focused = false;

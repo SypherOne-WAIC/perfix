@@ -981,6 +981,36 @@ pub(crate) fn resolve_program(input: &[u8], out: &mut [u8; PATH_MAX]) -> Option<
     find_executable(input, out)
 }
 
+/// Разбирает команду так же, как [`run_program`], но не запускает её.
+///
+/// Возвращает длину пути программы в `out` и срез аргументов после имени.
+pub(crate) fn resolve_program_command<'a>(
+    input: &'a [u8],
+    out: &mut [u8; PATH_MAX],
+) -> Option<(usize, &'a [u8])> {
+    let input = trim_ascii_space(input);
+
+    if let Some(argument) = command_arg(input, b"exec")
+        .or_else(|| command_arg(input, b"run"))
+    {
+        if argument.is_empty() {
+            return None;
+        }
+
+        let (program, program_args) = split_first_space(argument);
+        let length = find_executable(program, out)?;
+        return Some((length, program_args));
+    }
+
+    let length = find_executable(input, out)?;
+    let split = input
+        .iter()
+        .position(|&byte| byte == b' ' || byte == b'\t')
+        .unwrap_or(input.len());
+    let arguments = trim_ascii_space(&input[split..]);
+    Some((length, arguments))
+}
+
 fn find_executable(input: &[u8], out: &mut [u8; PATH_MAX]) -> Option<usize> {
     let name = match input.iter().position(|&byte| byte == b' ' || byte == b'\t') {
         Some(index) => &input[..index],

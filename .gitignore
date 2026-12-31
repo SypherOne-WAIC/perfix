@@ -4,6 +4,8 @@
 /pdesk/target/
 /plibc/target/
 /pdesk/Cargo.lock
+/userspace/pdesk/Cargo.lock
+/userspace/pdesk/target/
 /tools/exfat-check/target/
 /tools/__pycache__/
 /tools/crypto-check/target/
@@ -14,3 +16,6 @@
 /arch/amd64/target/
 /arch/aarch64/target/
 /arch/aarch64-efi/target/
+
+# Рабочие файлы сессий/проверок
+/.opencode/

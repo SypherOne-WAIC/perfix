@@ -1002,6 +1002,11 @@ pub extern "C" fn syscall_handler(frame: *mut u32) {
                 registers[0] as usize,
             ) as u32;
         }
+        // Хост-вызовы пользовательского pdesk: EBX — указатель на
+        // pdesk::hostabi::HostCall.
+        0x510 => {
+            registers[7] = crate::pdesk_host::syscall(registers[4]) as u32;
+        }
         // PCM-вывод: EBX — буфер с чередующимися i16, ECX — размер.
         // EBX = 0 останавливает поток. Вызов неблокирующий.
         0x502 => {

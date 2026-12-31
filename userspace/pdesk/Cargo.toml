@@ -1,0 +1,17 @@
+[package]
+name = "pdesk-user"
+version = "0.4.2"
+edition = "2024"
+
+[lib]
+name = "pdesk_user"
+crate-type = ["staticlib"]
+path = "src/lib.rs"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = false
+
+[dependencies]
+pdesk = { path = "../../pdesk" }
